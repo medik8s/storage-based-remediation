@@ -454,4 +454,4 @@ spec:
   - image: quay.io/medik8s/storage-based-remediation-agent:v99.9.9
     name: agent
   version: 99.9.9
-  replaces: storage-based-remediation.v5.8.0
+  replaces: medik8s-storage-based-remediation.v0.3.1
