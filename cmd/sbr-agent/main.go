@@ -83,6 +83,7 @@ import (
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list
 
 var (
+	blockPerNode   = flag.Bool("block-per-node", false, "Run the per-node probe monitor")
 	watchdogPath   = flag.String(agent.FlagWatchdogPath, agent.DefaultWatchdogPath, "Path to the watchdog device")
 	sbrDevice      = flag.String(agent.FlagSBRDevice, agent.DefaultSBRDevice, "Path to the SBR block device")
 	sbrFileLocking = flag.Bool(agent.FlagSBRFileLocking, agent.DefaultSBRFileLocking,
@@ -3081,6 +3082,13 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 
 func main() {
 	flag.Parse()
+	if *blockPerNode {
+		if err := runPerNodeAgent(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *bootUnitEnabled && *bootUnitTimeoutFlag <= 0 {
 		fmt.Fprintln(os.Stderr, "boot-unit-enabled requires a positive boot-unit-timeout")
 		os.Exit(1)
