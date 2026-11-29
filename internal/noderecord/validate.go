@@ -29,6 +29,41 @@ var (
 	ErrInvalid = errors.New("invalid node record")
 )
 
+func (p *Policy) validate(c *checker, path string) {
+	// The offer saves these fields. RebootDeadline is OfferedAt plus
+	// RebootGracePeriod, so it cannot precede OfferedAt.
+	c.require(p.OOSTaintPolicy == OOSTaintPolicyOnTimeout || p.OOSTaintPolicy == OOSTaintPolicyOnReboot,
+		"%s.oosTaintPolicy: unknown value %q", path, p.OOSTaintPolicy)
+	c.require(p.RebootGracePeriod.Duration > 0, "%s.rebootGracePeriod: must be positive", path)
+	c.require(!p.OfferedAt.IsZero(), "%s.offeredAt: required", path)
+	c.require(!p.RebootDeadline.Before(&p.OfferedAt), "%s.rebootDeadline: must not precede offeredAt", path)
+
+	// Taint is nil until a peer confirms the taint.
+	t := p.Taint
+	if t == nil {
+		return
+	}
+	switch t.Result {
+	// Boot evidence permits the taint under both policies, at any time.
+	case PolicyResultBootChangeVerified:
+	// Only OnTimeout permits the taint when the deadline passes. The
+	// window starts when the taint is confirmed, so it cannot start
+	// before the deadline.
+	case PolicyResultRebootGraceExpired:
+		c.require(p.OOSTaintPolicy == OOSTaintPolicyOnTimeout,
+			"%s.taint.result: RebootGraceExpired requires OnTimeout", path)
+		c.require(!t.CleanupStartedAt.Before(&p.RebootDeadline),
+			"%s.taint.result: RebootGraceExpired before rebootDeadline", path)
+	default:
+		c.fail("%s.taint.result: unknown value %q", path, t.Result)
+	}
+	// The update that confirms the taint saves the window, and the window
+	// cannot end before it starts.
+	c.require(!t.CleanupStartedAt.IsZero(), "%s.taint.cleanupStartedAt: required", path)
+	c.require(!t.CleanupDeadline.Before(&t.CleanupStartedAt),
+		"%s.taint.cleanupDeadline: must not precede cleanupStartedAt", path)
+}
+
 func (s *Restrictions) validate(c *checker) {
 	// Releasing a CR removes its UID once. A duplicate UID would keep the
 	// restrictions after that CR is released.
