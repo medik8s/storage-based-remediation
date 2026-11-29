@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,17 +101,6 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 		}
 	}
 	reconcile()
-	wantAgent := perNodeDaemonSetSettings{true, "2m0s", "7m0s", "10s", "24s", "11"}
-	checkStoredAgent := func() {
-		t.Helper()
-		daemon := &appsv1.DaemonSet{}
-		key := client.ObjectKey{Name: "sbr-agent-" + config.Name, Namespace: config.Namespace}
-		if err := c.Get(ctx, key, daemon); err != nil {
-			t.Fatalf("read API-persisted agent DaemonSet: %v", err)
-		}
-		checkPerNodeDaemonSet(t, daemon, config.UID, wantAgent)
-	}
-	checkStoredAgent()
 	deployments := &appsv1.DeploymentList{}
 	if err := c.List(ctx, deployments, client.InNamespace(config.Namespace), client.MatchingLabels{blockpernode.ConfigurationUIDLabel: string(config.UID)}); err != nil {
 		t.Fatalf("list watcher Deployments: %v", err)
@@ -183,8 +173,8 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 				t.Fatalf("%s lost current Pod: current=%t error=%v", description, current, err)
 			}
 			result := newStructuralResult()
-			if ready, err := r.watcherGroupReadiness(ctx, deployment, []string{host.Name}, result); err != nil || !ready {
-				t.Fatalf("%s current Pod readiness: ready=%t failures=%+v error=%v", description, ready, result.failures, err)
+			if ready, err := r.readyWatcherUID(ctx, deployment, []string{host.Name}, result); err != nil || ready == "" {
+				t.Fatalf("%s current Pod readiness: ready=%s failures=%+v error=%v", description, ready, result.failures, err)
 			}
 		}
 		t.Logf("%s: reconciles=%d Deployment Update attempts=%d persisted template changes=0", description, iterations, counted.updates-requests)
@@ -192,7 +182,7 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	checkStable("defaulted workload", 3)
 	beforeRepair := deployment.DeepCopy()
 	requests := counted.updates
-	if _, err := r.watcherGroupReadiness(ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
+	if _, err := r.readyWatcherUID(ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
 		t.Fatalf("repair disallowed placement after API read: %v", err)
 	}
 	if counted.updates != requests+1 {
@@ -204,7 +194,7 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	if deployment.Generation != beforeRepair.Generation+1 {
 		t.Fatalf("placement repair generation: previous=%d current=%d", beforeRepair.Generation, deployment.Generation)
 	}
-	if _, err := r.watcherGroupReadiness(ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
+	if _, err := r.readyWatcherUID(ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
 		t.Fatalf("repeat old Pod evaluation: %v", err)
 	}
 	if counted.updates != requests+1 {
@@ -221,6 +211,104 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 		t.Fatalf("disable the boot unit in the API configuration: %v", err)
 	}
 	reconcile()
-	wantAgent.bootEnabled, wantAgent.bootTimeout = false, ""
-	checkStoredAgent()
+	daemons := &appsv1.DaemonSetList{}
+	if err := c.List(ctx, daemons, client.InNamespace(config.Namespace)); err != nil || len(daemons.Items) != 0 {
+		t.Fatalf("watcher reconciliation created an agent: daemons=%d error=%v", len(daemons.Items), err)
+	}
+}
+
+func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is required for real API checks")
+	}
+	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
+	apiConfig, err := environment.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := environment.Stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, rbacv1.AddToScheme, storagev1.AddToScheme, api.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := client.New(apiConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	config := watcherConfig()
+	config.UID, config.Generation = "", 0
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.Namespace}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	node := watcherNode("legacy-target")
+	node.UID = ""
+	if err := c.Create(ctx, &node); err != nil {
+		t.Fatal(err)
+	}
+	ownerFor(config, &node, "group")
+	owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Phase = blockpernode.Shutdown
+	value, _ := json.Marshal(owner)
+	node.Annotations[blockpernode.OwnerAnnotation] = string(value)
+	if err := c.Update(ctx, &node); err != nil {
+		t.Fatal(err)
+	}
+	config.Status.Retirement = &api.RetirementStatus{Phase: blockpernode.Shutdown, InventoryComplete: true,
+		ReleaseChecks:     []api.RetirementReleaseCheck{{NodeName: node.Name, NodeUID: string(node.UID), OwnershipGeneration: owner.OwnershipGeneration}},
+		ShutdownChecks:    []api.RetirementShutdownCheck{{PodNamespace: config.Namespace, PodName: "legacy-agent", PodUID: "legacy-pod", NodeUID: string(node.UID), ContainerName: "sbr-agent", ContainerID: "runtime://legacy", DisarmRequired: ptr.To(true)}},
+		OutstandingChecks: []string{"legacy watchdog disarm"},
+	}
+	records := config.Status.Retirement.DeepCopy()
+	if err := c.Status().Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(records, config.Status.Retirement) {
+		t.Fatal("API schema removed legacy retirement fields")
+	}
+	if err := c.Delete(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	r := &StorageBasedRemediationConfigReconciler{Client: c, APIReader: c, Scheme: scheme}
+	for range 2 {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Finalizers) != 1 || !reflect.DeepEqual(records, config.Status.Retirement) {
+		t.Fatal("watcher cleanup removed legacy records or the finalizer")
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(&node), &node); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
+	if err != nil || retained != owner {
+		t.Fatalf("watcher cleanup changed legacy shutdown ownership: %+v %v", retained, err)
+	}
+	condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
+	if condition == nil || condition.Reason != "RetirementPending" {
+		t.Fatalf("legacy retirement not reported: %+v", condition)
+	}
 }

@@ -1017,7 +1017,7 @@ func (r *StorageBasedRemediationConfigReconciler) handleDeletion(
 		if !controllerutil.ContainsFinalizer(sbrConfig, StorageBasedRemediationConfigFinalizerName) {
 			return ctrl.Result{}, nil
 		}
-		return r.retireBlockPerNode(ctx, sbrConfig, true)
+		return r.cleanupWatcherConfiguration(ctx, sbrConfig, true)
 	}
 	logger.Info("Starting StorageBasedRemediationConfig cleanup")
 
@@ -1718,47 +1718,43 @@ func (r *StorageBasedRemediationConfigReconciler) warnIfMetricsNamespaceLabelMis
 
 // buildSBRAgentArgs builds the command line arguments for the sbr-agent container
 func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) []string {
-	// BlockPerNode reads fixed probe timing from the owning Pod's environment.
-	args := []string{"--block-per-node=true"}
-	if !sbrConfig.Spec.IsBlockPerNodeMode() {
-		sbrTimeoutSeconds := sbrConfig.Spec.GetSBRTimeoutSeconds()
-		maxConsecutiveFailures := sbrConfig.Spec.GetMaxConsecutiveFailures()
-		sbrUpdateInterval := sbrConfig.Spec.GetSBRUpdateInterval()
-		peerCheckInterval := sbrConfig.Spec.GetPeerCheckInterval()
-		args = []string{
-			fmt.Sprintf("--%s=%s", agent.FlagWatchdogPath, getEffectiveWatchdogPath(sbrConfig)),
-			fmt.Sprintf("--%s=%s", agent.FlagLogLevel, agent.LogLevel),
-			fmt.Sprintf("--%s=%s", agent.FlagClusterName, sbrConfig.Name),
-			fmt.Sprintf("--%s=%s", agent.FlagSBRConfigName, sbrConfig.Name),
-			fmt.Sprintf("--%s=%s", agent.FlagStaleNodeTimeout, agent.StaleNodeTimeout),
-			fmt.Sprintf("--%s=%s", agent.FlagIOTimeout, agent.IoTimeout),
-			fmt.Sprintf("--%s=%s", agent.FlagRebootMethod, agent.RebootMethod),
-			fmt.Sprintf("--%s=%d", agent.FlagSBRTimeoutSeconds, sbrTimeoutSeconds),
-			fmt.Sprintf("--%s=%d", agent.FlagMaxConsecutiveFailures, maxConsecutiveFailures),
-			fmt.Sprintf("--%s=%s", agent.FlagSBRUpdateInterval, sbrUpdateInterval.String()),
-			fmt.Sprintf("--%s=%s", agent.FlagPeerCheckInterval, peerCheckInterval.String()),
-		}
+	sbrTimeoutSeconds := sbrConfig.Spec.GetSBRTimeoutSeconds()
+	maxConsecutiveFailures := sbrConfig.Spec.GetMaxConsecutiveFailures()
+	sbrUpdateInterval := sbrConfig.Spec.GetSBRUpdateInterval()
+	peerCheckInterval := sbrConfig.Spec.GetPeerCheckInterval()
+	args := []string{
+		fmt.Sprintf("--%s=%s", agent.FlagWatchdogPath, getEffectiveWatchdogPath(sbrConfig)),
+		fmt.Sprintf("--%s=%s", agent.FlagLogLevel, agent.LogLevel),
+		fmt.Sprintf("--%s=%s", agent.FlagClusterName, sbrConfig.Name),
+		fmt.Sprintf("--%s=%s", agent.FlagSBRConfigName, sbrConfig.Name),
+		fmt.Sprintf("--%s=%s", agent.FlagStaleNodeTimeout, agent.StaleNodeTimeout),
+		fmt.Sprintf("--%s=%s", agent.FlagIOTimeout, agent.IoTimeout),
+		fmt.Sprintf("--%s=%s", agent.FlagRebootMethod, agent.RebootMethod),
+		fmt.Sprintf("--%s=%d", agent.FlagSBRTimeoutSeconds, sbrTimeoutSeconds),
+		fmt.Sprintf("--%s=%d", agent.FlagMaxConsecutiveFailures, maxConsecutiveFailures),
+		fmt.Sprintf("--%s=%s", agent.FlagSBRUpdateInterval, sbrUpdateInterval.String()),
+		fmt.Sprintf("--%s=%s", agent.FlagPeerCheckInterval, peerCheckInterval.String()),
+	}
 
-		// Add shared storage arguments if configured
-		if sbrConfig.Spec.HasSharedStorage() {
-			if sbrConfig.Spec.IsBlockMode() {
-				// Block mode: use the raw block device path directly
-				args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, agent.SharedStorageBlockDevicePath))
-				// Block mode uses direct I/O — no file locking needed
-				args = append(args, fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking))
-			} else {
-				// Filesystem mode: heartbeat device is a file within the shared storage mount
-				heartbeatDevicePath := fmt.Sprintf("%s/%s",
-					sbrConfig.Spec.GetSharedStorageMountPath(), agent.SharedStorageSBRDeviceFile)
-				args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, heartbeatDevicePath))
-				// Enable file locking for shared storage safety
-				args = append(args, fmt.Sprintf("--%s=true", agent.FlagSBRFileLocking))
-			}
+	// Add shared storage arguments if configured
+	if sbrConfig.Spec.HasSharedStorage() {
+		if sbrConfig.Spec.IsBlockMode() {
+			// Block mode: use the raw block device path directly
+			args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, agent.SharedStorageBlockDevicePath))
+			// Block mode uses direct I/O — no file locking needed
+			args = append(args, fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking))
+		} else {
+			// Filesystem mode: heartbeat device is a file within the shared storage mount
+			heartbeatDevicePath := fmt.Sprintf("%s/%s",
+				sbrConfig.Spec.GetSharedStorageMountPath(), agent.SharedStorageSBRDeviceFile)
+			args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, heartbeatDevicePath))
+			// Enable file locking for shared storage safety
+			args = append(args, fmt.Sprintf("--%s=true", agent.FlagSBRFileLocking))
 		}
+	}
 
-		if sbrConfig.Spec.GetDetectOnlyMode() {
-			args = append(args, fmt.Sprintf("--%s=true", agent.FlagDetectOnlyMode))
-		}
+	if sbrConfig.Spec.GetDetectOnlyMode() {
+		args = append(args, fmt.Sprintf("--%s=true", agent.FlagDetectOnlyMode))
 	}
 
 	// Node-local host state (journal, boot unit) is enabled per volume mode.
@@ -1816,15 +1812,17 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumeMounts(sbrConfig *m
 		{Name: "proc", MountPath: "/proc", ReadOnly: true},
 	}
 
-	// Both block modes use /host-dev because a /dev mount hides CSI devices.
-	if sbrConfig.Spec.IsBlockMode() || sbrConfig.Spec.IsBlockPerNodeMode() {
+	// A bind mount at destination /dev makes the OCI runtime skip creating the CSI-mapped block device
+	// node, so in block mode mount the host /dev at a side path (/host-dev); the agent resolves the
+	// watchdog under it and softdog's runtime-created device appears via the live directory mount.
+	if sbrConfig.Spec.IsBlockMode() {
 		mounts = append(mounts, corev1.VolumeMount{Name: "host-dev", MountPath: BlockModeHostDevMountPath})
 	} else {
 		mounts = append(mounts, corev1.VolumeMount{Name: "dev", MountPath: "/dev"})
 	}
 
 	// Add shared storage mount for filesystem mode only; block mode uses volumeDevices
-	if sbrConfig.Spec.HasSharedStorage() && !sbrConfig.Spec.IsBlockMode() && !sbrConfig.Spec.IsBlockPerNodeMode() {
+	if sbrConfig.Spec.HasSharedStorage() && !sbrConfig.Spec.IsBlockMode() {
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      "shared-storage",
 			MountPath: sbrConfig.Spec.GetSharedStorageMountPath(),
@@ -1886,8 +1884,10 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumes(sbrConfig *medik8
 		},
 	}
 
-	// Both block modes expose the host watchdog directory without hiding CSI devices under /dev.
-	if sbrConfig.Spec.IsBlockMode() || sbrConfig.Spec.IsBlockPerNodeMode() {
+	// See buildVolumeMounts: block mode mounts the host watchdog directory at /host-dev (a bind mount
+	// at /dev makes the runtime skip the CSI block-device node). The host path is derived from the
+	// configured watchdog path so no /dev location is assumed; filesystem mode mounts the whole host /dev.
+	if sbrConfig.Spec.IsBlockMode() {
 		volumes = append(volumes, corev1.Volume{
 			Name: "host-dev",
 			VolumeSource: corev1.VolumeSource{
@@ -1963,7 +1963,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumes(sbrConfig *medik8
 	}
 
 	// Add shared storage volume if configured
-	if sbrConfig.Spec.HasSharedStorage() && !sbrConfig.Spec.IsBlockPerNodeMode() {
+	if sbrConfig.Spec.HasSharedStorage() {
 		volumes = append(volumes, corev1.Volume{
 			Name: "shared-storage",
 			VolumeSource: corev1.VolumeSource{

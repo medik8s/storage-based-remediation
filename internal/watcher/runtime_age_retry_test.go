@@ -95,7 +95,7 @@ func TestTransitionConflictsKeepOriginalSampleDeadline(t *testing.T) {
 		counted := &retryAgeClient{Client: base, t: t}
 		r.Client = counted
 		sampled := time.Now()
-		r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", sampled)
+		r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", sampled, testFrame(100))
 		if counted.conflicts != 2 || len(counted.patchVersions) != 2 || len(counted.liveVersions) != 2 || counted.successes != 0 {
 			t.Fatalf("transition operations: conflicts=%d patches=%d live GETs=%d successful patches=%d", counted.conflicts, len(counted.patchVersions), len(counted.liveVersions), counted.successes)
 		}
@@ -134,7 +134,7 @@ func TestTransitionConflictsKeepOriginalSampleDeadline(t *testing.T) {
 			t.Fatalf("unrelated conflicts changed authority: available=%t epoch=%d expected=%d", available, currentEpoch, epoch)
 		}
 		time.Sleep(target.Timing.Gap())
-		r.transition(context.Background(), target, current, epoch, corev1.ConditionFalse, "Recovered", sampled)
+		r.transition(context.Background(), target, current, epoch, corev1.ConditionFalse, "Recovered", sampled, testFrame(100))
 		if len(counted.patchVersions) != 2 || len(counted.liveVersions) != 2 || counted.successes != 0 {
 			t.Fatalf("expired sample was reused: patches=%d live GETs=%d successes=%d", len(counted.patchVersions), len(counted.liveVersions), counted.successes)
 		}

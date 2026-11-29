@@ -2,9 +2,12 @@ package blockpernode
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -12,6 +15,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
 
 func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
@@ -30,7 +35,7 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	}()
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
-	c, err := client.New(config, client.Options{Scheme: scheme})
+	c, err := client.NewWithWatch(config, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,31 +130,125 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 			}
 		}
 	}
-	if err := PatchCondition(ctx, c, current, corev1.ConditionTrue, "StorageProbeFailed", "local failure", time.Now()); err != nil {
-		t.Fatal(err)
-	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
 		t.Fatal(err)
 	}
-	version = current.ResourceVersion
+	writer := assignTestWriter(current)
+	if err := c.Update(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := c.Watch(ctx, &corev1.NodeList{}, &client.ListOptions{Raw: &metav1.ListOptions{ResourceVersion: current.ResourceVersion, FieldSelector: "metadata.name=" + node.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	record := AgentStorageObservation{Revision: "failure-42", Unhealthy: true, Sequence: 42}
+	if err := PatchAgentObservation(ctx, c, current, record, record.Sequence, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	assertAtomic := func(expected AgentStorageObservation) {
+		t.Helper()
+		select {
+		case event := <-stream.ResultChan():
+			changed, ok := event.Object.(*corev1.Node)
+			if !ok {
+				t.Fatalf("unexpected watch object: %+v", event)
+			}
+			var observation AgentStorageObservation
+			order, valid := CurrentOrder(changed)
+			if !valid || order.FailureRevision != expected.Revision || order.FailureSequence != expected.Sequence || order.FailureProducer != writer.Producer {
+				t.Fatalf("missing failure boundary in watch event: %+v", order)
+			}
+			if err := json.Unmarshal([]byte(AgentObservation(changed)), &observation); err != nil || observation != expected || Condition(changed).Status != corev1.ConditionTrue {
+				t.Fatalf("annotation and condition were not atomic: record=%+v condition=%+v error=%v", observation, Condition(changed), err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("atomic update did not reach the Node watch")
+		}
+	}
+	assertAtomic(record)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+		t.Fatal(err)
+	}
+	stale = current.DeepCopy()
 	transition = Condition(current).LastTransitionTime
-	if err := PatchCondition(ctx, otherWriter, current, corev1.ConditionTrue, "StorageProbeFailed", "later local failure", time.Now()); err != nil {
+	record.Revision, record.Sequence = "failure-45", 45
+	if err := PatchAgentObservation(ctx, c, current, record, record.Sequence, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertAtomic(record)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+		t.Fatal(err)
+	}
+	if !Condition(current).LastTransitionTime.Equal(&transition) || current.ResourceVersion == stale.ResourceVersion {
+		t.Fatal("same-status failure did not change the revision while preserving transition time")
+	}
+	if current.Annotations["example.test/unrelated"] != "keep" || len(current.Status.Conditions) != 2 {
+		t.Fatal("atomic patch changed unrelated Node data")
+	}
+	if err := PatchCondition(ctx, otherWriter, stale, corev1.ConditionFalse, "Recovered", "earlier watcher progress", time.Now()); !apierrors.IsConflict(err) {
+		t.Fatalf("new same-status failure did not reject earlier watcher recovery: %v", err)
+	}
+	annotation := AgentObservation(current)
+	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", time.Now(), 41); err == nil {
+		t.Fatal("accepted completion before failure sequence 45")
+	}
+	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", time.Now(), 46); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
 		t.Fatal(err)
 	}
-	if current.ResourceVersion != version || !Condition(current).LastTransitionTime.Equal(&transition) {
-		t.Fatal("same-status local failure created a visible transition")
+	if AgentObservation(current) != annotation || Condition(current).Status != corev1.ConditionFalse {
+		t.Fatal("watcher patch changed the agent annotation")
 	}
-	// A current version cannot order recovery against an unpublished same-status failure.
-	if err := PatchCondition(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", "watcher progress", time.Now()); err != nil {
+	// Restart the writer container in the same Pod on the same claim.
+	beforeRestart := current.DeepCopy()
+	producer := writer.Producer
+	producer.Incarnation = uuid.New()
+	owner := ConfigurationOwner{ConfigUID: writer.ConfigUID}
+	if _, err := RegisterWriter(ctx, c, current, owner, "retired-pod", producer); err == nil {
+		t.Fatal("registered a retired Pod")
+	}
+	if _, err := RegisterWriter(ctx, c, current, owner, writer.AgentPodUID, producer); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+	nowOrder, ok := CurrentOrder(current)
+	if !ok || nowOrder.FailureRevision != record.Revision || nowOrder.FailureSequence != 45 || nowOrder.FailureProducer != writer.Producer || nowOrder.Writer.Producer != producer {
+		t.Fatalf("startup lost failure history: %+v", nowOrder)
+	}
+	if AgentObservation(current) != "" || Condition(current).Status != corev1.ConditionFalse {
+		t.Fatal("startup changed health or reused the retired producer's observation")
+	}
+	if err := PatchWatcherObservation(ctx, c, beforeRestart, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), 47); !apierrors.IsConflict(err) {
+		t.Fatalf("accepted a retired writer snapshot: %v", err)
+	}
+	if err := PatchAgentObservation(ctx, c, current, AgentStorageObservation{Revision: "new-process-failure", Unhealthy: true, Sequence: 2}, 2, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if Condition(current).Status != corev1.ConditionFalse || Condition(current).Reason != "Recovered" {
-		t.Fatal("matching current recovery was rejected")
+	newOrder, ok := CurrentOrder(current)
+	if !ok || newOrder.FailureSequence != 2 || newOrder.FailureProducer != producer || newOrder.FailureRevision == record.Revision {
+		t.Fatalf("new writer compared against retired sequence: %+v", newOrder)
 	}
+	if err := PatchWatcherObservation(ctx, c, current, corev1.ConditionFalse, "Recovered", time.Now(), 1); err == nil {
+		t.Fatal("old completion cleared the new writer failure")
+	}
+
+}
+
+func assignTestWriter(node *corev1.Node) ProbeWriter {
+	w := ProbeWriter{NodeUID: node.UID, ConfigUID: "config-uid", AgentPodUID: "pod", ClaimUID: "claim", Producer: sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}}
+	assignment, _ := json.Marshal(HeartbeatAssignment{NodeUID: node.UID, ConfigUID: w.ConfigUID, AgentPodUID: w.AgentPodUID, ClaimUID: w.ClaimUID, Generation: "first", WatcherPodUID: "watcher"})
+	order, _ := json.Marshal(StorageOrder{Writer: w, FailureRevision: "startup"})
+	node.Annotations[AssignmentAnnotation] = string(assignment)
+	node.Annotations[StorageOrderAnnotation] = string(order)
+	return w
+}
+
+// PatchCondition preserves other Node fields and rejects a changed resource version.
+func PatchCondition(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason, message string, now time.Time) error {
+	if old := Condition(node); old != nil && old.Status == status {
+		return nil
+	}
+	return patchStorageState(ctx, c, node, status, reason, message, now, nil)
 }

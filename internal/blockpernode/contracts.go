@@ -11,8 +11,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+// The controller and future agent identify producer workloads with ConfigurationUIDLabel.
+// Both the agent and watcher use the same Node metadata keys, condition type and ownership phases.
+// The controller reads the three probe timing variables from the owning Pod for the watcher.
 const (
 	OwnerAnnotation       = "sbr.medik8s.io/configuration-owner"
+	AssignmentAnnotation  = "sbr.medik8s.io/heartbeat-assignment"
+	PodUIDEnv             = "SBR_POD_UID"
 	GroupAnnotation       = "sbr.medik8s.io/heartbeat-group"
 	ConfigurationUIDLabel = "sbr.medik8s.io/configuration-uid"
 	TargetsEnv            = "SBR_WATCHER_TARGETS"
@@ -29,6 +34,7 @@ const (
 	Released              = "Released"
 )
 
+// ConfigurationOwner binds the watcher and future agent to one lifetime of the configuration on the Node.
 type ConfigurationOwner struct {
 	Version             int       `json:"version"`
 	NodeUID             types.UID `json:"nodeUID"`
@@ -42,7 +48,7 @@ func DecodeOwner(value string) (ConfigurationOwner, error) {
 	if err := json.Unmarshal([]byte(value), &owner); err != nil {
 		return owner, err
 	}
-	if owner.Version != 1 || owner.NodeUID == "" || owner.ConfigUID == "" || owner.OwnershipGeneration == "" {
+	if (owner.Version != 1 && owner.Version != 2) || owner.NodeUID == "" || owner.ConfigUID == "" || owner.OwnershipGeneration == "" {
 		return owner, fmt.Errorf("incomplete configuration owner")
 	}
 	switch owner.Phase {
@@ -68,6 +74,7 @@ type WatcherTarget struct {
 	Probe               *ProbeMapping `json:"probe,omitempty"`
 }
 
+// ProbeTiming describes the settings fixed at future agent startup. The watcher derives its deadlines from those settings.
 type ProbeTiming struct {
 	ProbeInterval          metav1.Duration `json:"probeInterval"`
 	IOTimeout              metav1.Duration `json:"ioTimeout"`
@@ -100,6 +107,7 @@ func ParseTiming(values map[string]string) (*ProbeTiming, error) {
 	return t, t.Validate()
 }
 
+// ProbeMapping identifies the future agent Pod and its PVC at the device path assigned to the watcher.
 type ProbeMapping struct {
 	AgentPodUID types.UID `json:"agentPodUID"`
 	ClaimName   string    `json:"claimName"`
@@ -136,14 +144,38 @@ func (w WatcherTargets) Validate(host string) error {
 	return nil
 }
 
-func (w WatcherTargets) Matches(node *corev1.Node, target WatcherTarget) bool {
+// HeartbeatAssignment is the controller record checked by the watcher and future agent before reporting.
+// An empty WatcherPodUID grants no watcher permission to publish.
+type HeartbeatAssignment struct {
+	NodeUID       types.UID `json:"nodeUID"`
+	ConfigUID     types.UID `json:"configUID"`
+	AgentPodUID   types.UID `json:"agentPodUID"`
+	ClaimUID      types.UID `json:"pvcUID"`
+	WatcherPodUID types.UID `json:"watcherPodUID,omitempty"`
+	Generation    string    `json:"generation"`
+}
+
+func AssignedProbe(node *corev1.Node) HeartbeatAssignment {
+	var a HeartbeatAssignment
+	if node == nil || json.Unmarshal([]byte(node.Annotations[AssignmentAnnotation]), &a) != nil || a.Generation == "" || a.NodeUID != node.UID {
+		return HeartbeatAssignment{}
+	}
+	return a
+}
+
+func (w WatcherTargets) Matches(node *corev1.Node, target WatcherTarget, podUID types.UID) bool {
 	if node == nil || node.Name != target.Name || node.UID != target.UID || node.Annotations[GroupAnnotation] != w.Group {
+		return false
+	}
+	a := AssignedProbe(node)
+	if podUID == "" || target.Probe == nil || a.WatcherPodUID != podUID || a.ConfigUID != w.ConfigUID || a.AgentPodUID != target.Probe.AgentPodUID || a.ClaimUID != target.Probe.ClaimUID {
 		return false
 	}
 	o, err := DecodeOwner(node.Annotations[OwnerAnnotation])
 	return err == nil && o.NodeUID == target.UID && o.ConfigUID == w.ConfigUID && o.OwnershipGeneration == target.OwnershipGeneration && o.Phase == Active
 }
 
+// Condition reads the storage condition shared by the watcher and future agent.
 func Condition(node *corev1.Node) *corev1.NodeCondition {
 	if node != nil {
 		for i := range node.Status.Conditions {

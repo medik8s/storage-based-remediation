@@ -49,8 +49,6 @@ func TestPerNodePermissionsCreation(t *testing.T) {
 	}{
 		{"watcher", watcherAccountName, (*StorageBasedRemediationConfigReconciler).ensureWatcherPermissions,
 			"sbr-operator-sbr-watcher-role", "watcher service account belongs to another owner", "watcher binding belongs to another owner"},
-		{"peer", perNodeAgentAccountName, (*StorageBasedRemediationConfigReconciler).ensurePeerPermissions,
-			"sbr-operator-sbr-agent-role", "peer service account identity does not match", "peer binding identity does not match"},
 	} {
 		t.Run(entry.name, func(t *testing.T) {
 			ctx := context.Background()

@@ -47,7 +47,8 @@ const (
 
 	// FlagPeerCheckInterval specifies the interval for checking peer heartbeats
 	FlagPeerCheckInterval = "peer-check-interval"
-	FlagIOTimeout         = "io-timeout"
+	// The future per-node agent and existing shared agents use the same I/O timeout flag name.
+	FlagIOTimeout = "io-timeout"
 
 	// FlagMaxConsecutiveFailures caps consecutive failures before self-fence and peer timing.
 	FlagMaxConsecutiveFailures = "max-consecutive-failures"

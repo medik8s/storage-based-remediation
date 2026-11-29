@@ -52,14 +52,17 @@ func TestOwnerAndAssignmentChecks(t *testing.T) {
 	o := ConfigurationOwner{Version: 1, NodeUID: "a-uid", ConfigUID: w.ConfigUID, OwnershipGeneration: "generation", Phase: Active}
 	b, _ := json.Marshal(o)
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "a", UID: "a-uid", Annotations: map[string]string{OwnerAnnotation: string(b), GroupAnnotation: w.Group}}}
-	if !w.Matches(n, w.Targets[0]) {
+	assignment := HeartbeatAssignment{NodeUID: n.UID, ConfigUID: w.ConfigUID, AgentPodUID: "pod", ClaimUID: "claim-uid", WatcherPodUID: "watcher", Generation: "first"}
+	raw, _ := json.Marshal(assignment)
+	n.Annotations[AssignmentAnnotation] = string(raw)
+	if !w.Matches(n, w.Targets[0], "watcher") {
 		t.Fatal("valid owner rejected")
 	}
 	for _, phase := range []string{Retiring, Shutdown, Released} {
 		o.Phase = phase
 		b, _ = json.Marshal(o)
 		n.Annotations[OwnerAnnotation] = string(b)
-		if w.Matches(n, w.Targets[0]) {
+		if w.Matches(n, w.Targets[0], "watcher") {
 			t.Fatalf("accepted phase %s", phase)
 		}
 	}

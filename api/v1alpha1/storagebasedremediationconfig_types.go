@@ -119,7 +119,7 @@ type StorageBasedRemediationConfigSpec struct {
 	// SharedStorageClass names the StorageClass for SBR storage.
 	// Filesystem and Block require ReadWriteMany (RWX) storage.
 	// BlockPerNode requires one ReadWriteMany (RWX) Block claim per node with read-only watchers.
-	// BlockPerNode provisions probes and watchers. Remediation integration remains incomplete.
+	// BlockPerNode provisions watchers that read existing per-node probes.
 	// +optional
 	SharedStorageClass string `json:"sharedStorageClass,omitempty"`
 
@@ -133,7 +133,7 @@ type StorageBasedRemediationConfigSpec struct {
 	SharedStorageVolumeMode *SharedStorageVolumeModeType `json:"sharedStorageVolumeMode,omitempty"`
 
 	// IOTimeout limits a storage I/O operation. The API default is 15s for BlockPerNode and 2s for existing modes.
-	// BlockPerNode applies this value at agent Pod startup. Existing modes retain their current timeout path.
+	// The watcher reads the actual timeout from the producer Pod. Existing modes retain their current timeout path.
 	// +optional
 	IOTimeout *metav1.Duration `json:"ioTimeout,omitempty"`
 
@@ -591,7 +591,7 @@ type StorageBasedRemediationConfigStatus struct {
 	// check and the concurrent write check).
 	// +optional
 	StorageValidation *StorageValidationStatus `json:"storageValidation,omitempty"`
-	// Retirement retains release and process checks before workload removal.
+	// Retirement preserves release and process checks recorded by earlier per-node controllers.
 	// +optional
 	Retirement *RetirementStatus `json:"retirement,omitempty"`
 }

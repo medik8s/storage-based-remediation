@@ -10,6 +10,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 )
 
 type NodeState struct {
@@ -17,6 +19,8 @@ type NodeState struct {
 	nodes     map[string]*corev1.Node
 	available bool
 	epoch     uint64
+	serial    uint64
+	versions  map[string]uint64
 	restart   chan struct{}
 }
 
@@ -27,13 +31,19 @@ func NewNodeState() *NodeState {
 func (s *NodeState) Snapshot(name string) (*corev1.Node, uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.nodes[name].DeepCopy(), s.epoch, s.available
+	version := s.epoch
+	if s.versions[name] > version {
+		version = s.versions[name]
+	}
+	return s.nodes[name].DeepCopy(), version, s.available
 }
 
 func (s *NodeState) Invalidate() {
 	s.mu.Lock()
 	s.available = false
-	s.epoch++
+	s.serial = max(s.serial, s.epoch) + 1
+	s.epoch = s.serial
+	s.versions = nil
 	s.mu.Unlock()
 	select {
 	case s.restart <- struct{}{}:
@@ -51,7 +61,9 @@ func (s *NodeState) Synchronize(ctx context.Context, c kubernetes.Interface) {
 		err := s.listAndWatch(ctx, c)
 		s.mu.Lock()
 		s.available = false
-		s.epoch++
+		s.serial = max(s.serial, s.epoch) + 1
+		s.epoch = s.serial
+		s.versions = nil
 		s.mu.Unlock()
 		if ctx.Err() != nil {
 			return
@@ -82,7 +94,9 @@ func (s *NodeState) listAndWatch(ctx context.Context, c kubernetes.Interface) er
 		s.nodes[n.Name] = n.DeepCopy()
 	}
 	s.available = true
-	s.epoch++
+	s.serial = max(s.serial, s.epoch) + 1
+	s.epoch = s.serial
+	s.versions = nil
 	s.mu.Unlock()
 	for {
 		select {
@@ -102,6 +116,13 @@ func (s *NodeState) listAndWatch(ctx context.Context, c kubernetes.Interface) er
 				return fmt.Errorf("unexpected Node watch object")
 			}
 			s.mu.Lock()
+			if event.Type == watch.Deleted || !blockpernode.SameStorageState(s.nodes[n.Name], n) {
+				s.serial = max(s.serial, s.epoch) + 1
+				if s.versions == nil {
+					s.versions = map[string]uint64{}
+				}
+				s.versions[n.Name] = s.serial
+			}
 			if event.Type == watch.Deleted {
 				delete(s.nodes, n.Name)
 			} else {

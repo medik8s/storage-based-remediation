@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/uuid"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -22,19 +23,26 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
+	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
+
+var testProducer = sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+
+func testFrame(sequence uint64) sbdprotocol.PerNodeHeartbeat {
+	return sbdprotocol.PerNodeHeartbeat{Producer: testProducer, Sequence: sequence + 1, CompletedSequence: sequence}
+}
 
 type testReader struct {
 	calls atomic.Int32
 	block chan struct{}
 }
 
-func (r *testReader) Read() (uint64, error) {
+func (r *testReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	n := r.calls.Add(1)
 	if r.block != nil {
 		<-r.block
 	}
-	return uint64(n), nil
+	return testFrame(uint64(n)), nil
 }
 
 func runtimeFixture(names ...string) (*Runtime, client.Client) {
@@ -44,10 +52,15 @@ func runtimeFixture(names ...string) (*Runtime, client.Client) {
 	state.epoch = 1
 	var objects []client.Object
 	for index, name := range names {
-		target := blockpernode.WatcherTarget{Name: name, UID: types.UID(name + "-uid"), OwnershipGeneration: "generation", Timing: &blockpernode.ProbeTiming{ProbeInterval: metav1.Duration{Duration: 10 * time.Millisecond}, IOTimeout: metav1.Duration{Duration: 5 * time.Millisecond}, MaxConsecutiveFailures: 2}, Probe: &blockpernode.ProbeMapping{DevicePath: blockpernode.DevicePath(index)}}
+		target := blockpernode.WatcherTarget{Name: name, UID: types.UID(name + "-uid"), OwnershipGeneration: "generation", Timing: &blockpernode.ProbeTiming{ProbeInterval: metav1.Duration{Duration: 10 * time.Millisecond}, IOTimeout: metav1.Duration{Duration: 5 * time.Millisecond}, MaxConsecutiveFailures: 2}, Probe: &blockpernode.ProbeMapping{AgentPodUID: "pod", ClaimUID: "claim", DevicePath: blockpernode.DevicePath(index)}}
 		owner := blockpernode.ConfigurationOwner{Version: 1, NodeUID: target.UID, ConfigUID: w.ConfigUID, OwnershipGeneration: target.OwnershipGeneration, Phase: blockpernode.Active}
 		value, _ := json.Marshal(owner)
 		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, UID: target.UID, ResourceVersion: "1", Annotations: map[string]string{blockpernode.OwnerAnnotation: string(value), blockpernode.GroupAnnotation: w.Group}}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeConditionType(blockpernode.StorageCondition), Status: corev1.ConditionTrue}}}}
+		assignment := blockpernode.HeartbeatAssignment{NodeUID: node.UID, ConfigUID: w.ConfigUID, AgentPodUID: "pod", ClaimUID: "claim", WatcherPodUID: "watcher", Generation: "first"}
+		raw, _ := json.Marshal(assignment)
+		node.Annotations[blockpernode.AssignmentAnnotation] = string(raw)
+		raw, _ = json.Marshal(blockpernode.StorageOrder{Writer: blockpernode.ProbeWriter{NodeUID: node.UID, ConfigUID: w.ConfigUID, AgentPodUID: "pod", ClaimUID: "claim", Producer: testProducer}, FailureRevision: "startup"})
+		node.Annotations[blockpernode.StorageOrderAnnotation] = string(raw)
 		state.nodes[name] = node
 		objects = append(objects, node)
 		w.Targets = append(w.Targets, target)
@@ -55,7 +68,7 @@ func runtimeFixture(names ...string) (*Runtime, client.Client) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Node{}).WithObjects(objects...).Build()
-	return &Runtime{Assignment: w, Nodes: state, Client: c, Readers: map[types.UID]Reader{}, Log: logr.Discard()}, c
+	return &Runtime{PodUID: "watcher", Assignment: w, Nodes: state, Client: c, Readers: map[types.UID]Reader{}, Log: logr.Discard()}, c
 }
 
 type countedClient struct {
@@ -101,7 +114,7 @@ func TestBlockedReaderDoesNotPreventOtherTargetTransition(t *testing.T) {
 	r.Readers["a-uid"], r.Readers["b-uid"] = blocked, advancing
 	counted := &countedClient{Client: c, changed: make(chan string, 8)}
 	r.Client = counted
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
@@ -135,16 +148,16 @@ type lateCompletionReader struct {
 	release  chan struct{}
 }
 
-func (r *lateCompletionReader) Read() (uint64, error) {
+func (r *lateCompletionReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	switch r.calls.Add(1) {
 	case 1:
-		return 1, nil
+		return testFrame(1), nil
 	case 2:
 		close(r.started)
 		<-r.release
-		return 2, nil
+		return testFrame(2), nil
 	default:
-		return r.sequence.Load(), nil
+		return testFrame(r.sequence.Load()), nil
 	}
 }
 
@@ -227,8 +240,13 @@ func TestLateReadCannotContributeRecoveryWhileOtherTargetContinues(t *testing.T)
 	}
 	continued := independent.calls.Load()
 	observe(6)
-	if independent.calls.Load() <= continued {
-		t.Fatal("independent target stopped after the late read completed")
+	// The independent reader also waits for storage visibility after its own status update.
+	for independent.calls.Load() <= continued {
+		select {
+		case <-ctx.Done():
+			t.Fatal("independent target stopped after the late read completed")
+		case <-time.After(time.Millisecond):
+		}
 	}
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, target); err != nil {
 		t.Fatal(err)
@@ -310,7 +328,7 @@ func TestOrdinaryPollsMakeNoAPIRequests(t *testing.T) {
 	r.Readers["a-uid"] = reader
 	counted := &countedClient{Client: c}
 	r.Client = counted
-	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
 	r.Run(ctx)
 	if reader.calls.Load() < 3 || counted.gets.Load() != 0 || counted.patches.Load() != 0 {
@@ -324,16 +342,16 @@ func TestTransitionUsesOriginalAgeAndResolvesLostResponse(t *testing.T) {
 	node, epoch, _ := r.Nodes.Snapshot("a")
 	counted := &countedClient{Client: c, lostResponse: true}
 	r.Client = counted
-	r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", time.Now().Add(-time.Second))
+	r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", time.Now().Add(-time.Second), testFrame(100))
 	if counted.patches.Load() != 0 {
 		t.Fatal("stale evidence caused request")
 	}
-	r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", time.Now())
+	r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", time.Now(), testFrame(100))
 	if counted.patches.Load() != 1 || counted.gets.Load() != 1 {
 		t.Fatalf("lost response caused duplicate request: patches=%d gets=%d", counted.patches.Load(), counted.gets.Load())
 	}
 	r.Nodes.Invalidate()
-	r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", time.Now())
+	r.transition(context.Background(), target, node, epoch, corev1.ConditionFalse, "Recovered", time.Now(), testFrame(100))
 	if counted.patches.Load() != 1 {
 		t.Fatal("unavailable state caused patch")
 	}
@@ -344,10 +362,10 @@ type controlledReader struct {
 	calls    atomic.Int32
 }
 
-func (r *controlledReader) Read() (uint64, error) {
+func (r *controlledReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	sequence := r.sequence.Load()
 	r.calls.Add(1)
-	return sequence, nil
+	return testFrame(sequence), nil
 }
 
 func TestAPIRecoveryRequiresRelistAndThreeFreshAdvances(t *testing.T) {
@@ -475,7 +493,7 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	waitReads := func() {
 		t.Helper()
 		before := reader.calls.Load()
-		limit := time.NewTimer(time.Second)
+		limit := time.NewTimer(3 * time.Second)
 		defer limit.Stop()
 		for reader.calls.Load() < before+3 {
 			select {
@@ -495,7 +513,7 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, local); err != nil {
 		t.Fatal(err)
 	}
-	if err := blockpernode.PatchCondition(ctx, c, local, corev1.ConditionFalse, "StorageProbeRecovered", "local verified probe", time.Now()); err != nil {
+	if err := blockpernode.PatchAgentObservation(ctx, c, local, blockpernode.AgentStorageObservation{Revision: "local-success", Sequence: 2}, 2, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, local); err != nil {
@@ -511,7 +529,7 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	if counted.patches.Load() != 0 {
 		t.Fatal("watcher wrote after independent local recovery")
 	}
-	if err := blockpernode.PatchCondition(ctx, c, local, corev1.ConditionTrue, "StorageProbeFailed", "later local failure", time.Now()); err != nil {
+	if err := blockpernode.PatchAgentObservation(ctx, c, local, blockpernode.AgentStorageObservation{Revision: "local-failure", Unhealthy: true, Sequence: 4}, 4, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, local); err != nil {
@@ -535,4 +553,300 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+type visibilityReader struct {
+	starts  chan time.Time
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (r *visibilityReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
+	call := r.calls.Add(1)
+	select {
+	case r.starts <- time.Now():
+	default:
+	}
+	if call == 1 {
+		<-r.release
+	}
+	return testFrame(41), nil
+}
+
+func TestWatcherWaitsForStorageVisibilityAfterEachAgentRevision(t *testing.T) {
+	r, c := runtimeFixture("a")
+	reader := &visibilityReader{starts: make(chan time.Time, 64), release: make(chan struct{})}
+	defer func() {
+		select {
+		case <-reader.release:
+		default:
+			close(reader.release)
+		}
+	}()
+	r.Readers["a-uid"] = reader
+	counted := &countedClient{Client: c}
+	r.Client = counted
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	initial := time.Now()
+	go func() { r.Run(ctx); close(done) }()
+	waitFirstRead := func(installed time.Time) {
+		t.Helper()
+		for {
+			select {
+			case started := <-reader.starts:
+				if !started.After(installed) {
+					continue
+				}
+				if started.Sub(installed) <= time.Second {
+					t.Fatalf("baseline read started %s after the Node snapshot, expected more than one second", started.Sub(installed))
+				}
+				return
+			case <-ctx.Done():
+				t.Fatal("watcher did not read after the visibility interval")
+			}
+		}
+	}
+	waitFirstRead(initial)
+	r.Nodes.mu.Lock()
+	replacement := time.Now()
+	r.Nodes.nodes["a"].Annotations[blockpernode.AgentObservationAnnotation] = `{"revision":"failure-42","unhealthy":true,"sequence":42}`
+	r.Nodes.mu.Unlock()
+	close(reader.release)
+	waitFirstRead(replacement)
+	before := reader.calls.Load()
+	for reader.calls.Load() < before+3 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("watcher did not continue reading")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if counted.patches.Load() != 0 || counted.gets.Load() != 0 {
+		t.Fatal("a delayed completion or repeated frame caused a health request")
+	}
+	cancel()
+	<-done
+}
+
+func TestSameStatusAgentFailureDiscardsWatcherRecoveryEvidence(t *testing.T) {
+	r, c := runtimeFixture("a")
+	r.Assignment.Targets[0].Timing.ProbeInterval.Duration = 30 * time.Millisecond
+	r.Assignment.Targets[0].Timing.IOTimeout.Duration = 20 * time.Millisecond
+	node, _, _ := r.Nodes.Snapshot("a")
+	if err := publishTestAgentObservation(c, node, blockpernode.AgentStorageObservation{Revision: "failure-42", Unhealthy: true, Sequence: 42}); err != nil {
+		t.Fatal(err)
+	}
+	r.Nodes.nodes["a"] = node.DeepCopy()
+	firstAnnotation := blockpernode.AgentObservation(node)
+	if firstAnnotation == "" {
+		t.Fatal("test fixture omitted the first agent record")
+	}
+	reader := &controlledReader{}
+	reader.sequence.Store(41)
+	r.Readers["a-uid"] = reader
+	counted := &countedClient{Client: c}
+	r.Client = counted
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	observe := func(sequence uint64) {
+		t.Helper()
+		before := reader.calls.Load()
+		reader.sequence.Store(sequence)
+		for reader.calls.Load() < before+3 {
+			select {
+			case <-ctx.Done():
+				t.Fatal("watcher did not read the selected sequence")
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	observe(41)
+	observe(42)
+	observe(43)
+	if counted.patches.Load() != 0 {
+		t.Fatal("two advances recovered the published failure")
+	}
+	transition := blockpernode.Condition(node).LastTransitionTime
+	if err := publishTestAgentObservation(c, node, blockpernode.AgentStorageObservation{Revision: "failure-45", Unhealthy: true, Sequence: 45}); err != nil {
+		t.Fatal(err)
+	}
+	if !blockpernode.Condition(node).LastTransitionTime.Equal(&transition) {
+		t.Fatal("same-status local report changed the transition time")
+	}
+	r.Nodes.mu.Lock()
+	r.Nodes.nodes["a"] = node.DeepCopy()
+	r.Nodes.mu.Unlock()
+	annotation := blockpernode.AgentObservation(node)
+	if annotation == "" || annotation == firstAnnotation {
+		t.Fatal("test fixture did not publish a distinct second failure revision")
+	}
+	observe(43)
+	observe(44)
+	observe(45)
+	if counted.patches.Load() != 0 {
+		t.Fatal("watcher kept recovery evidence across a same-status revision")
+	}
+	observe(46)
+	if counted.patches.Load() != 1 || counted.gets.Load() != 0 {
+		t.Fatalf("fresh recovery requests: GET=%d PATCH=%d", counted.gets.Load(), counted.patches.Load())
+	}
+	current := &corev1.Node{}
+	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, current); err != nil {
+		t.Fatal(err)
+	}
+	if blockpernode.AgentObservation(current) != annotation || blockpernode.Condition(current).Status != corev1.ConditionFalse {
+		t.Fatal("watcher recovery changed the agent report")
+	}
+	cancel()
+	<-done
+}
+
+type conflictClient struct {
+	*countedClient
+	beforePatch func()
+}
+
+func (c *conflictClient) Status() client.SubResourceWriter {
+	return &conflictStatus{SubResourceWriter: c.countedClient.Status(), owner: c}
+}
+
+type conflictStatus struct {
+	client.SubResourceWriter
+	owner *conflictClient
+}
+
+func (c *conflictStatus) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.SubResourcePatchOption) error {
+	if c.owner.beforePatch != nil {
+		before := c.owner.beforePatch
+		c.owner.beforePatch = nil
+		before()
+	}
+	return c.SubResourceWriter.Patch(ctx, object, patch, options...)
+}
+
+func TestWatcherRetryChecksAgentRevisionAndPreservesSampleDeadline(t *testing.T) {
+	for _, newFailure := range []bool{false, true} {
+		t.Run(fmt.Sprint(newFailure), func(t *testing.T) {
+			r, c := runtimeFixture("a")
+			r.Assignment.Targets[0].Timing.ProbeInterval.Duration = 500 * time.Millisecond
+			r.Assignment.Targets[0].Timing.IOTimeout.Duration = 400 * time.Millisecond
+			node, epoch, _ := r.Nodes.Snapshot("a")
+			counted := &countedClient{Client: c}
+			r.Client = &conflictClient{countedClient: counted, beforePatch: func() {
+				live := &corev1.Node{}
+				if err := c.Get(context.Background(), client.ObjectKey{Name: "a"}, live); err != nil {
+					t.Fatal(err)
+				}
+				if newFailure {
+					if err := publishTestAgentObservation(c, live, blockpernode.AgentStorageObservation{Revision: "new-failure", Unhealthy: true, Sequence: 45}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					live.Labels = map[string]string{"example.test/unrelated": "value"}
+					if err := c.Update(context.Background(), live); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			r.transition(context.Background(), r.Assignment.Targets[0], node, epoch, corev1.ConditionFalse, "Recovered", time.Now(), testFrame(100))
+			wantPatches, wantStatus := int32(2), corev1.ConditionFalse
+			if newFailure {
+				wantPatches, wantStatus = 1, corev1.ConditionTrue
+			}
+			if counted.gets.Load() != 1 || counted.patches.Load() != wantPatches {
+				t.Fatalf("conflict requests: GET=%d PATCH=%d", counted.gets.Load(), counted.patches.Load())
+			}
+			current := &corev1.Node{}
+			if err := c.Get(context.Background(), client.ObjectKey{Name: "a"}, current); err != nil {
+				t.Fatal(err)
+			}
+			if blockpernode.Condition(current).Status != wantStatus {
+				t.Fatal("watcher retry did not respect the live agent revision")
+			}
+		})
+	}
+}
+
+// The fake Node status writer discards annotations. Envtest checks the atomic
+// server behavior. These runtime tests separately deliver the same metadata.
+func publishTestAgentObservation(c client.Client, node *corev1.Node, observation blockpernode.AgentStorageObservation) error {
+	order, _ := blockpernode.CurrentOrder(node)
+	if err := blockpernode.PatchAgentObservation(context.Background(), c, node, observation, observation.Sequence, time.Now()); err != nil {
+		return err
+	}
+	value, err := json.Marshal(observation)
+	if err != nil {
+		return err
+	}
+	node.Annotations[blockpernode.AgentObservationAnnotation] = string(value)
+	if observation.Unhealthy {
+		order.FailureProducer = order.Writer.Producer
+		order.FailureRevision, order.FailureSequence = observation.Revision, observation.Sequence
+	} else {
+		order.CompletedSequence = observation.Sequence
+	}
+	value, _ = json.Marshal(order)
+	node.Annotations[blockpernode.StorageOrderAnnotation] = string(value)
+	return c.Update(context.Background(), node)
+}
+
+func TestRetiredWatcherCannotPublishAfterReplacement(t *testing.T) {
+	for _, change := range []string{"watcher Pod", "agent Pod and PVC", "assignment generation", "writer process"} {
+		t.Run(change, func(t *testing.T) {
+			r, c := runtimeFixture("a")
+			target := r.Assignment.Targets[0]
+			target.Timing.ProbeInterval.Duration = time.Second
+			stale, epoch, _ := r.Nodes.Snapshot("a")
+			stale.Status.Conditions[0].Status = corev1.ConditionFalse
+			ctx := context.Background()
+			if err := c.Status().Update(ctx, stale); err != nil {
+				t.Fatal(err)
+			}
+			r.Nodes.nodes["a"] = stale.DeepCopy()
+			current := stale.DeepCopy()
+			a := blockpernode.AssignedProbe(current)
+			order, _ := blockpernode.CurrentOrder(current)
+			switch change {
+			case "watcher Pod":
+				a.WatcherPodUID = "replacement"
+			case "agent Pod and PVC":
+				a.AgentPodUID, a.ClaimUID = "new-agent", "new-claim"
+			case "writer process":
+				order.Writer.Incarnation = uuid.New()
+			}
+			if change != "writer process" {
+				a.Generation = "replacement-generation"
+			}
+			assignment, _ := json.Marshal(a)
+			current.Annotations[blockpernode.AssignmentAnnotation] = string(assignment)
+			data, _ := json.Marshal(order)
+			current.Annotations[blockpernode.StorageOrderAnnotation] = string(data)
+			if err := c.Update(ctx, current); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the watch cache behind the API. Its first patch must conflict.
+			r.transition(ctx, target, stale, epoch, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), testFrame(41))
+			if err := c.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
+				t.Fatal(err)
+			}
+			if blockpernode.Condition(current).Status != corev1.ConditionFalse {
+				t.Fatal("stale expiry changed storage health")
+			}
+			// Even with a fresh Node version, the retired actor or producer cannot publish.
+			if change != "assignment generation" {
+				r.Nodes.nodes["a"] = current.DeepCopy()
+				r.transition(ctx, target, current, epoch, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), testFrame(41))
+				if err := c.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
+					t.Fatal(err)
+				}
+				if blockpernode.Condition(current).Status != corev1.ConditionFalse {
+					t.Fatal("retired identity published against a fresh Node")
+				}
+			}
+		})
+	}
 }

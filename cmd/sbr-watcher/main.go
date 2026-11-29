@@ -25,6 +25,10 @@ func run() error {
 	if err := json.Unmarshal([]byte(os.Getenv(blockpernode.TargetsEnv)), &assignment); err != nil {
 		return err
 	}
+	podUID := types.UID(os.Getenv(blockpernode.PodUIDEnv))
+	if podUID == "" {
+		return fmt.Errorf("%s is missing", blockpernode.PodUIDEnv)
+	}
 	host := os.Getenv(blockpernode.NodeNameEnv)
 	if host == "" {
 		return fmt.Errorf("%s is missing", blockpernode.NodeNameEnv)
@@ -63,7 +67,7 @@ func run() error {
 	ctx := ctrl.SetupSignalHandler()
 	nodes := watcher.NewNodeState()
 	go nodes.Synchronize(ctx, kube)
-	r := watcher.Runtime{Assignment: assignment, Nodes: nodes, Client: c, Readers: readers, Log: ctrl.Log.WithName("watcher")}
+	r := watcher.Runtime{PodUID: podUID, Assignment: assignment, Nodes: nodes, Client: c, Readers: readers, Log: ctrl.Log.WithName("watcher")}
 	r.Run(ctx)
 	<-ctx.Done()
 	return nil

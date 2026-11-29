@@ -2,7 +2,6 @@ package watcher
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -13,12 +12,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
+	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
 
-type Reader interface{ Read() (uint64, error) }
+const storageVisibilityAllowance = time.Second
+
+type Reader interface {
+	Read() (sbdprotocol.PerNodeHeartbeat, error)
+}
 
 type Runtime struct {
 	Assignment blockpernode.WatcherTargets
+	PodUID     types.UID
 	Nodes      *NodeState
 	Client     client.Client
 	Readers    map[types.UID]Reader
@@ -47,7 +52,7 @@ func (r *Runtime) Run(ctx context.Context) {
 }
 
 type readResult struct {
-	sequence  uint64
+	frame     sbdprotocol.PerNodeHeartbeat
 	err       error
 	completed time.Time
 }
@@ -57,31 +62,35 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	ticker := time.NewTicker(timing.ProbeInterval.Duration)
 	defer ticker.Stop()
 	var evidence Evidence
-	var observed *corev1.NodeCondition
+	var observed *corev1.Node
+	var observedSince time.Time
 	var epoch uint64
 	var result <-chan readResult
 	var deadline <-chan time.Time
 	var timer *time.Timer
 	var started time.Time
 	var readEpoch uint64
-	var readCondition *corev1.NodeCondition
+	var readNode *corev1.Node
 	late := false
 	refresh := func() *corev1.Node {
 		node, currentEpoch, available := r.Nodes.Snapshot(target.Name)
-		condition := blockpernode.Condition(node)
-		if !available || !r.Assignment.Matches(node, target) {
+		if !available || !r.Assignment.Matches(node, target, r.PodUID) {
 			evidence.Reset("StateUnavailable")
-			observed, epoch = condition, currentEpoch
+			observed, epoch, observedSince = nil, currentEpoch, time.Time{}
 			return nil
 		}
-		if epoch != currentEpoch || !blockpernode.SameCondition(observed, condition) {
+		if observedSince.IsZero() || epoch != currentEpoch || !blockpernode.SameStorageState(observed, node) {
 			evidence.Reset("NodeStateChanged")
+			observedSince = time.Now()
 		}
-		observed, epoch = condition, currentEpoch
+		observed, epoch = node, currentEpoch
 		return node
 	}
 	startRead := func() {
 		if refresh() == nil {
+			return
+		}
+		if time.Since(observedSince) <= storageVisibilityAllowance {
 			return
 		}
 		if result != nil {
@@ -91,12 +100,12 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 		ch := make(chan readResult, 1)
 		result = ch
 		started, late = time.Now(), false
-		readEpoch, readCondition = epoch, observed
+		readEpoch, readNode = epoch, observed
 		timer = time.NewTimer(timing.ReadDeadline())
 		deadline = timer.C
 		go func() {
-			sequence, err := reader.Read()
-			ch <- readResult{sequence: sequence, err: err, completed: time.Now()}
+			frame, err := reader.Read()
+			ch <- readResult{frame: frame, err: err, completed: time.Now()}
 		}()
 	}
 	startRead()
@@ -134,36 +143,54 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			if node == nil {
 				continue
 			}
-			if readEpoch != epoch || !blockpernode.SameCondition(readCondition, observed) {
+			if readEpoch != epoch || !blockpernode.SameStorageState(readNode, observed) {
 				evidence.Reset("NodeStateChangedDuringRead")
 				continue
 			}
-			status, reason := evidence.Observe(sample.completed, sample.sequence, timing, observed)
+			order, ok := blockpernode.CurrentOrder(node)
+			if !ok || sample.frame.Producer != order.Writer.Producer {
+				evidence.Reset("WriterChanged")
+				continue
+			}
+			status, reason := evidence.Observe(sample.completed, sample.frame.CompletedSequence, timing, blockpernode.Condition(observed))
+			if evidence.Classification == "Expired" && order.NewFailure(sample.frame.Sequence) {
+				status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
+			}
 			r.Log.Info("Target state", "target", target.Name, "classification", evidence.Classification, "reason", evidence.Reason)
 			if status != "" {
-				r.transition(ctx, target, node, epoch, status, reason, sample.completed)
+				r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame)
 			}
 		}
 	}
 }
 
-func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTarget, observed *corev1.Node, epoch uint64, status corev1.ConditionStatus, reason string, sampled time.Time) {
-	originalCondition := blockpernode.Condition(observed)
+func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTarget, observed *corev1.Node, epoch uint64, status corev1.ConditionStatus, reason string, sampled time.Time, frame sbdprotocol.PerNodeHeartbeat) {
+	order, ok := blockpernode.CurrentOrder(observed)
+	if !ok || order.Writer.Producer != frame.Producer {
+		return
+	}
+	sequence := frame.CompletedSequence
+	if status == corev1.ConditionTrue {
+		sequence = frame.Sequence
+	}
+	if !order.Accepts(status, sequence) {
+		return
+	}
 	candidate := observed
 	for {
 		current, currentEpoch, available := r.Nodes.Snapshot(target.Name)
 		remaining := target.Timing.Gap() - time.Since(sampled)
-		if remaining <= 0 || !available || currentEpoch != epoch || !r.Assignment.Matches(current, target) || !blockpernode.SameCondition(originalCondition, blockpernode.Condition(current)) {
+		if remaining <= 0 || !available || currentEpoch != epoch || !r.Assignment.Matches(current, target, r.PodUID) || !blockpernode.SameStorageState(observed, current) {
 			return
 		}
-		if condition := blockpernode.Condition(current); condition != nil && condition.Status == status {
+		if condition := blockpernode.Condition(current); condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(sequence)) {
 			return
 		}
 		attempt, cancel := context.WithTimeout(ctx, min(target.Timing.ProbeInterval.Duration, remaining))
 		if candidate == nil {
 			candidate = current
 		}
-		err := blockpernode.PatchCondition(attempt, r.Client, candidate, status, reason, fmt.Sprintf("Storage probe for target %s: %s", target.Name, reason), time.Now())
+		err := blockpernode.PatchWatcherObservation(attempt, r.Client, candidate.DeepCopy(), status, reason, time.Now(), sequence)
 		cancel()
 		if err == nil {
 			return
@@ -181,10 +208,13 @@ func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTar
 			return
 		}
 		condition := blockpernode.Condition(live)
-		if condition != nil && condition.Status == status {
+		if !r.Assignment.Matches(live, target, r.PodUID) || blockpernode.AgentObservation(observed) != blockpernode.AgentObservation(live) {
 			return
 		}
-		if !r.Assignment.Matches(live, target) || !blockpernode.SameCondition(originalCondition, condition) {
+		if condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(sequence)) {
+			return
+		}
+		if !blockpernode.SameStorageState(observed, live) {
 			return
 		}
 		// A live read resolves a failed response without changing the sample time.

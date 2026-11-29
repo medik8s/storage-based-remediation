@@ -10,7 +10,6 @@
 bin
 dist
 .tools
-AGENTS.override.md
 setup-shared-storage
 /sbr-agent
 

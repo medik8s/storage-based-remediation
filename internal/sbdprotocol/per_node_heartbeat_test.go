@@ -4,19 +4,21 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestPerNodeHeartbeatLayoutAndIntegrity(t *testing.T) {
-	want := PerNodeHeartbeat{Timestamp: 0x0102030405060708, Sequence: 41, CompletedSequence: 40}
+	want := PerNodeHeartbeat{Producer: Producer{BootID: uuid.New(), Incarnation: uuid.New()}, Timestamp: 0x0102030405060708, Sequence: 41, CompletedSequence: 40}
 	b := MarshalPerNodeHeartbeat(want)
-	if len(b) != 4096 || b[13] != 8 || b[21] != 41 || b[29] != 40 || binary.LittleEndian.Uint32(b[37:41]) != crc32.ChecksumIEEE(b[:37]) {
+	if len(b) != 4096 || b[13] != 8 || b[21] != 41 || b[29] != 40 || binary.LittleEndian.Uint32(b[69:73]) != crc32.ChecksumIEEE(b[:69]) {
 		t.Fatal("invalid little-endian slot layout")
 	}
 	got, err := UnmarshalPerNodeHeartbeat(b)
 	if err != nil || got != want {
 		t.Fatalf("round trip: %+v %v", got, err)
 	}
-	for _, offset := range []int{0, 8, 10, 11, 21, 29, 37} {
+	for _, offset := range []int{0, 8, 10, 11, 21, 29, 37, 53, 69} {
 		bad := append([]byte(nil), b...)
 		bad[offset] ^= 1
 		if _, err := UnmarshalPerNodeHeartbeat(bad); err == nil {
@@ -28,7 +30,7 @@ func TestPerNodeHeartbeatLayoutAndIntegrity(t *testing.T) {
 			t.Fatalf("accepted length %d", length)
 		}
 	}
-	for _, value := range b[41:] {
+	for _, value := range b[PerNodeHeartbeatMessageSize:] {
 		if value != 0 {
 			t.Fatal("nonzero slot padding")
 		}
