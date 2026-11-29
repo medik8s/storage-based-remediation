@@ -262,7 +262,7 @@ type Restrictions struct {
 	// PreSBRState is saved by the update that adds the first holder and cleared
 	// by the update that removes the last one. Nil means not captured, which
 	// differs from captured as false.
-	PreSBRState *OriginalRestrictions `json:"original,omitempty"`
+	PreSBRState *OriginalRestrictions `json:"preSBRState,omitempty"`
 
 	// Holders lists the UIDs of the CRs that still require the restrictions.
 	// The offer adds a UID; only the release update of that CR removes it.

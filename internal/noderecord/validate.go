@@ -19,6 +19,7 @@ package noderecord
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -28,6 +29,51 @@ var (
 	// needs repair. It must not be replaced to let an operation proceed.
 	ErrInvalid = errors.New("invalid node record")
 )
+
+// Validate checks the rules that hold for every record, whatever operation
+// wrote it, and returns all violations wrapped in ErrInvalid. Whether one
+// record may follow another is the writer's check, not this one.
+//
+// Times are compared only for order and only when one writer saved both, so
+// the result survives the encoding to whole seconds and tolerates clock
+// differences between writers.
+func (r *Record) Validate() error {
+	c := &checker{}
+	c.require(r.SchemaVersion == SchemaVersion, "schemaVersion: must be %d", SchemaVersion)
+	c.require(r.NodeUID != "", "nodeUID: required")
+	c.require(r.CoordinationRevision >= 0, "coordinationRevision: must not be negative")
+
+	seen := map[types.UID]bool{}
+	if req := r.CurrentRequest; req != nil {
+		req.validate(c, "currentRequest")
+		c.require(req.Execution.Phase != PhaseSuperseded, "currentRequest: Superseded, but no newer offer replaced it")
+		c.require(!req.Policy.OOSWorkOpen() || slices.Contains(r.Restrictions.Holders, req.UID),
+			"currentRequest: OutOfService work is open, but the request holds no restrictions")
+		seen[req.UID] = true
+	}
+	for i := range r.PreviousRequests {
+		q, path := &r.PreviousRequests[i], fmt.Sprintf("previousRequests[%d]", i)
+		q.validate(c, path)
+		c.require(q.Execution.Phase.Terminal(), "%s: a replaced request must be terminal", path)
+		c.require(!q.Policy.OOSWorkOpen(), "%s: a replaced request must be closed", path)
+		c.require(!seen[q.UID], "%s.uid: duplicate request", path)
+		seen[q.UID] = true
+	}
+
+	r.Restrictions.validate(c)
+	r.Budget.validate(c)
+	return c.err()
+}
+func (req *RemediationRequest) validate(c *checker, path string) {
+	c.require(req.Namespace != "", "%s.namespace: required", path)
+	c.require(req.Name != "", "%s.name: required", path)
+	c.require(req.UID != "", "%s.uid: required", path)
+	c.require(req.ConfigUID != "", "%s.configUID: required", path)
+	c.require(req.VolumeMode != "", "%s.volumeMode: required", path)
+	c.require(req.BeforeBootID != "", "%s.beforeBootID: required", path)
+	req.Execution.validate(c, path+".execution", req.BeforeBootID)
+	req.Policy.validate(c, path+".policy")
+}
 
 func (e *Execution) validate(c *checker, path, beforeBootID string) {
 	// AcceptedAt is set in the update that accepts the request and is
