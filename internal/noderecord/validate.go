@@ -29,6 +29,51 @@ var (
 	ErrInvalid = errors.New("invalid node record")
 )
 
+func (e *Execution) validate(c *checker, path, beforeBootID string) {
+	// AcceptedAt is set in the update that accepts the request and is
+	// never cleared, so each phase allows only some values of it.
+	hasAcceptedAtField := e.AcceptedAt != nil
+	switch e.Phase {
+	// The target has not accepted the request. Only an unaccepted offer
+	// can be cancelled.
+	case PhaseOffered, PhaseCancelled:
+		c.require(!hasAcceptedAtField, "%s.acceptedAt: set, but the phase is %s", path, e.Phase)
+	// Both phases follow acceptance.
+	case PhaseAccepted, PhaseBootEnded:
+		c.require(hasAcceptedAtField, "%s.acceptedAt: required in phase %s", path, e.Phase)
+	// A newer offer can replace a request before or after acceptance, so
+	// both values are valid.
+	case PhaseSuperseded:
+	default:
+		c.fail("%s.phase: unknown value %q", path, e.Phase)
+	}
+
+	// ObservedBootID is empty until a new boot is reported. A reported
+	// boot equal to BeforeBootID would show no new boot.
+	c.require(e.ObservedBootID == "" || e.ObservedBootID != beforeBootID,
+		"%s.observedBootID: must differ from beforeBootID", path)
+	// BootObservation is the peer's verdict on ObservedBootID, so it
+	// cannot exist without one.
+	c.require(e.BootObservation == "" || e.ObservedBootID != "", "%s.bootObservation: requires observedBootID", path)
+
+	switch e.BootObservation {
+	// No verdict yet. BootEnded is written together with
+	// AcceptedBootEnded, so it cannot appear without it.
+	case "":
+		c.require(e.Phase != PhaseBootEnded, "%s.bootObservation: BootEnded requires AcceptedBootEnded", path)
+	// The boot of an accepted request ended. A report that arrives after a
+	// newer offer replaced the request keeps the Superseded phase.
+	case BootObservationAcceptedBootEnded:
+		c.require(e.Phase == PhaseBootEnded || (e.Phase == PhaseSuperseded && hasAcceptedAtField),
+			"%s.bootObservation: AcceptedBootEnded requires BootEnded or an accepted Superseded request", path)
+	// The boot of a request that was never accepted ended.
+	case BootObservationBootObserved:
+		c.require(!hasAcceptedAtField, "%s.bootObservation: BootObserved requires an unaccepted request", path)
+	default:
+		c.fail("%s.bootObservation: unknown value %q", path, e.BootObservation)
+	}
+}
+
 func (p *Policy) validate(c *checker, path string) {
 	// The offer saves these fields. RebootDeadline is OfferedAt plus
 	// RebootGracePeriod, so it cannot precede OfferedAt.
