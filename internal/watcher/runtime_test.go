@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
 
 	corev1 "k8s.io/api/core/v1"
@@ -328,12 +329,33 @@ func TestOrdinaryPollsMakeNoAPIRequests(t *testing.T) {
 	r.Readers["a-uid"] = reader
 	counted := &countedClient{Client: c}
 	r.Client = counted
+	var logs []string
+	r.Log = funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{})
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
 	r.Run(ctx)
 	if reader.calls.Load() < 3 || counted.gets.Load() != 0 || counted.patches.Load() != 0 {
 		t.Fatalf("poll calls reads=%d gets=%d patches=%d", reader.calls.Load(), counted.gets.Load(), counted.patches.Load())
 	}
+	for _, line := range logs {
+		var entry struct {
+			Target            string
+			Reason            string
+			Sequence          uint64
+			CompletedSequence uint64
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Reason != "Baseline" && entry.Reason != "CompletedProgress" {
+			continue
+		}
+		if entry.Target != "a" || entry.CompletedSequence == 0 || entry.CompletedSequence > uint64(reader.calls.Load()) || entry.Sequence != entry.CompletedSequence+1 {
+			t.Fatalf("log does not match the observed probe sample: %s", line)
+		}
+		return
+	}
+	t.Fatal("watcher did not log an accepted probe sample")
 }
 
 func TestTransitionUsesOriginalAgeAndResolvesLostResponse(t *testing.T) {

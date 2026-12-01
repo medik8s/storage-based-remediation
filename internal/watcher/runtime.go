@@ -156,7 +156,9 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			if evidence.Classification == "Expired" && order.NewFailure(sample.frame.Sequence) {
 				status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
 			}
-			r.Log.Info("Target state", "target", target.Name, "classification", evidence.Classification, "reason", evidence.Reason)
+			r.Log.Info("Target state", "target", target.Name,
+				"classification", evidence.Classification, "reason", evidence.Reason,
+				"sequence", sample.frame.Sequence, "completedSequence", sample.frame.CompletedSequence)
 			if status != "" {
 				r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame)
 			}
