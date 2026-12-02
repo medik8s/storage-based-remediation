@@ -68,7 +68,7 @@ The target agent checks the API for a remediation CR for its node. It cordons it
 
 ### 5.1. Use-case matrix
 
-These rows describe the proposed BlockPerNode behavior.
+These rows describe BlockPerNode with `spec.detectOnlyMode` omitted or `Disabled`. Section 5.9 describes which request actions stop when it is `Enabled`.
 
 | # | Scenario | Proposed behavior | Limit or dependency |
 |---|---|---|---|
@@ -270,7 +270,7 @@ Use separate time limits for API calls, journal access, workload observations, a
 | `sbrTimeoutSeconds` | Existing timeout and derived intervals. | The evaluation interval is one sixth of this duration, with a minimum of one second. |
 | `maxConsecutiveFailures` | Existing counter behavior. | Sets how many failed evaluations the local agent counts before it declares storage unhealthy. The watcher uses the expiry period in Section 5.5. |
 | `ioTimeout` | Existing per-operation behavior with a configurable value. Omission retains `2s`. | Deadline for a complete probe. Omission selects `15s`. Reaching the deadline starts the count of failed evaluations. The agent waits for the counter to reach the threshold before reporting unhealthy storage. |
-| `detectOnlyMode: Enabled` | Existing detection-only behavior. | Continue processing active CRs, including cordon, acceptance, reboot, OOS, workload checks, and release. Prevent new autonomous reboot decisions. Continue a reboot already chosen and storage monitoring. |
+| `detectOnlyMode: Enabled` | Existing detection-only behavior. | Continue storage monitoring. Hold new cordons, acceptance, OOS, workload checks, and fencing results for remediation CRs. Block new requested and autonomous reboot decisions. Complete a reboot already chosen. Release restrictions when CR deletion starts. |
 | `detectOnlyMode` omitted or `Disabled` | Existing behavior. | A local agent can reboot for a request or after combined storage and API loss under the rules below. |
 | `totalOutageGracePeriod` or `autonomousRebootRecoveryPeriod` is present | Admission rejects the inapplicable field. | Use the configured duration or default for the combined-outage timer or storage recovery timer. |
 | `peerCordonDelay` or `peerOOSDelay` is present | Admission rejects the inapplicable field. | Peers read the fixed effective delays from the configuration identified by `status.configUID`. |
@@ -336,7 +336,7 @@ Before retiring the configuration, prevent new cordon, acceptance, reboot, and C
 
 A replacement configuration cannot resume an unfinished request. The target can still issue a reboot it already chose.
 
-Changes to the selector, StorageClass, or watchdog path can require replacement agent Pods. A Pod replacement under the same configuration preserves the CRs and their timers. Changing `spec.detectOnlyMode` leaves active requests running under Section 5.10. For group-size or group-label changes, replace watcher assignments under Section 5.5. Check both nodes that leave and nodes that enter the selection before changing their assignments.
+Changes to the selector, StorageClass, or watchdog path can require replacement agent Pods. A Pod replacement under the same configuration preserves the CRs and their timers. Changing `spec.detectOnlyMode` affects active and waiting requests as described in Section 5.9. For group-size or group-label changes, replace watcher assignments under Section 5.5. Check both nodes that leave and nodes that enter the selection before changing their assignments.
 
 Both boot-unit fields are mutable. Apply changes to the host settings for later eligible boots. A delay already in progress keeps its original deadline. Disabling the unit prevents future delays once the host receives the setting. An API update alone does not confirm that an unreachable host has received it.
 
@@ -544,7 +544,9 @@ If the API remains unavailable, the agent then waits sixty seconds under the def
 
 NHC reads the effective `SBRStorageUnhealthy` condition on the target Node and applies its own condition duration. The agent and watcher publish health under Section 5.5. The target agent uses its own probe results for its failure count and autonomous reboot checks.
 
-In detect-only mode, the agent continues to process the active CR. It does not choose a new autonomous reboot. The target continues any reboot it already chose.
+Once the agent observes `spec.detectOnlyMode: Enabled`, it continues checking storage and reporting health. It cannot choose a new reboot for a CR or for a combined storage and API outage. It completes any reboot it already chose for this boot. This applies even if the mode changes before the agent sends the command or stops feeding the watchdog.
+
+When detect-only mode is enabled, use its row below for every request, storage, and API state.
 
 | Storage state | Request or API state | Local action before a reboot decision |
 |---|---|---|
@@ -554,7 +556,7 @@ In detect-only mode, the agent continues to process the active CR. It does not c
 | Unhealthy | API unavailable before `totalOutageGracePeriod` ends | Feed the watchdog until the grace period ends or storage or API access recovers. |
 | Unhealthy | API unavailable through `totalOutageGracePeriod`, with no known earlier autonomous attempt in this outage | Try to write the autonomous reboot decision to the host journal. Reboot even if the write fails. |
 | Unhealthy | API unavailable through `totalOutageGracePeriod`, with valid history of an earlier autonomous attempt in this outage | Feed the watchdog until storage recovers for `autonomousRebootRecoveryPeriod`. |
-| Any state | Detect-only enabled | Continue to report storage health. Process an active CR. Suppress a new autonomous reboot. Continue any reboot the agent already chose. |
+| Any state | Detect-only enabled | Continue to report storage health. Hold request actions under Section 5.9. Block new requested and autonomous reboot decisions. Complete any reboot the agent already chose. |
 
 Storage recovery does not cancel a valid requested reboot. Before deciding, check the Node and configuration UIDs, CR order, and deletion state under Section 5.9.
 
@@ -596,7 +598,7 @@ The local agent reads the active CR and its `Accepted` condition through the liv
 
 ##### Decide a requested reboot
 
-The target holds the host lock. It confirms the active request, the cordon, and `Accepted=True` under Section 5.9. A peer may have written the condition while the target was offline. The target reads its current boot ID from `/proc/sys/kernel/random/boot_id`. If the ID is missing or invalid, it postpones any new requested or autonomous reboot.
+The target holds the host lock. It confirms the active request, the cordon, and `Accepted=True` under Section 5.9. A peer may have written the condition while the target was offline. If detect-only mode is enabled, the target defers the steps for a new reboot. If it observes the mode change during these checks, only a decision already made in step 7 permits the reboot. The target reads its current boot ID from `/proc/sys/kernel/random/boot_id`. If the ID is missing or invalid, it postpones any new requested or autonomous reboot.
 
 1. Read `status.beforeBootID` from the live CR. If the read fails, retry reconciliation. Only a successful read can establish that the field is empty. Read the matching request entry from `/var/lib/medik8s/state/sbr.json`. Allow at most two seconds for that read. If it fails, treat the journal history as unknown and use the live CR. Ignore entries for other requests, Nodes, or configurations.
 2. Compare each valid original boot ID with the current kernel boot ID. If the records for this request disagree, report the conflicting records and skip a new reboot. Preserve both records for inspection.
@@ -733,9 +735,19 @@ Peers do not continue an unfinished request under a replacement configuration. T
 
 Each writer preserves unrelated fields and requires resourceVersion to match on update. After a conflict, read the live API objects again. Check their UIDs and whether the requested change is still allowed. BlockPerNode condition writers also follow the ordering checks in Section 5.5. A merge without those checks is insufficient.
 
+##### Detect-only mode during a request
+
+Each agent applies these rules when it observes `spec.detectOnlyMode: Enabled` for the target's configuration.
+
+- The target and peers leave existing restrictions in place. They do not add or restore a cordon or OutOfService taint, or set `Accepted=True`.
+- The target completes a reboot it already chose. It defers any new reboot decision, including for a CR already marked `Accepted=True`.
+- Peers hold workload checks and new fencing results, even if the five-minute wait ends. When CR deletion starts, peers release its restrictions and remove its finalizer under the normal deletion rules below.
+
+When detect-only mode is disabled, the target and peers check the live CR and Node again. They resume only the oldest eligible request. The target checks its boot records before choosing a reboot. Peers use the original creation, acceptance, and OOS confirmation timestamps for deadlines that have already started.
+
 ##### Cordon and accept the request
 
-The target acts as soon as the request is active. A peer acts on an unaccepted request only when `metadata.creationTimestamp + spec.peerCordonDelay` has passed. Each actor checks live CR and Node state before starting or retrying a write. Conditional updates use the object's `resourceVersion` and preserve unrelated fields.
+With detect-only mode disabled, the target acts as soon as the request is active. A peer acts on an unaccepted request only when `metadata.creationTimestamp + spec.peerCordonDelay` has passed. Each actor checks live CR and Node state before starting or retrying a write. Conditional updates use the object's `resourceVersion` and preserve unrelated fields.
 
 The actor sets `Node.spec.unschedulable=true` if necessary. It records ownership as described below in that same Node update. A successful response confirms the cordon. If the response is lost, read the live Node before retrying. If the Node already has the cordon, confirm it without claiming another actor's restriction.
 
@@ -801,7 +813,7 @@ SBR keeps two optional fields in the JSON value of the Node annotation `sbr.medi
 | `cordonOwnerUID` | The target or peer changes `Node.spec.unschedulable` from `false` to `true` for this CR. | The saved UID matches the request being released. |
 | `oosOwnerUID` | The peer adds the exact OOS taint to `Node.spec.taints` for this CR. | The saved UID matches and the live taint still has the key, value, and effect SBR added. |
 
-A pre-existing restriction has no owner field for this CR. Preserve it even if someone added it after CR creation. Store the owner and change its restriction together in one conditional Node update. Preserve the other owner and unrelated Node fields. While the CR is active, restore a removed cordon or qualifying taint and record ownership if SBR adds it. An administrator who requires a cordon already owned by SBR must coordinate release: setting the same Boolean again creates no distinct claim.
+A pre-existing restriction has no owner field for this CR. Preserve it even if someone added it after CR creation. Store the owner and change its restriction together in one conditional Node update. Preserve the other owner and unrelated Node fields. While the CR is active and detect-only mode is disabled, restore a removed cordon or qualifying taint and record ownership if SBR adds it. An administrator who requires a cordon already owned by SBR must coordinate release: setting the same Boolean again creates no distinct claim.
 
 A cordon applied by the pre-kubelet boot unit is recorded under the `sbr.medik8s.io/rejoin-cordon` annotation. When releasing the active CR, the peer also releases the unit's keyed cordon and clears `SBRRejoinPending`. Without the key, a peer cannot distinguish the unit's cordon from one that existed before SBR acted and must preserve it. See Section 5.12 for the agent-side release when no CR exists.
 
@@ -838,7 +850,7 @@ The optional boot gate uses its own timer to let kubelet start. It can let kubel
 
 NHC watches the storage health condition and decides whether to create a remediation request. Its health thresholds and pause settings can prevent new requests during a broad failure. These controls do not stop autonomous reboots or reverse a reboot that an agent already chose. Different valid requests can cause separate reboots.
 
-After health recovery, NHC can request deletion of the CR according to its configured delay. The peer then removes that CR's restrictions under Section 5.9. Detect-only mode prevents new autonomous reboot decisions. It permits the target and peers to continue an active request. Pausing NHC alone does not prevent autonomous reboots.
+After health recovery, NHC can request deletion of the CR according to its configured delay. The peer then removes that CR's restrictions under Section 5.9. Detect-only mode holds new remediation actions even if NHC creates a CR or a CR is already accepted. Pausing NHC alone does not prevent autonomous reboots.
 
 #### Technical details
 
@@ -890,13 +902,13 @@ A zero healthyDelay lets NHC request immediate deletion. A negative value disabl
 
 Peers measure `spec.peerOOSDelay` from the first `Accepted=True` transition in CR status. They preserve its `lastTransitionTime` when the target later confirms acceptance. Peers add OutOfService without checking a boot ID. Five minutes after the first saved taint confirmation, they report the success conditions under Section 5.9.
 
-SBR continues processing an active CR when NHC pauses new requests or adds `remediation.medik8s.io/nhc-timed-out`. NHC cannot cancel an existing request through those controls. CR deletion starts release under Section 5.9. Configuration deletion stops new actions and starts release under Section 5.4. A reboot already chosen can still occur.
+With detect-only mode disabled, SBR continues processing an active CR when NHC pauses new requests or adds `remediation.medik8s.io/nhc-timed-out`. NHC cannot cancel an existing request through those controls. CR deletion starts release under Section 5.9. Configuration deletion stops new actions and starts release under Section 5.4. A reboot already chosen can still occur.
 
 The local agent can reboot autonomously before NHC creates a CR or when NHC creates none. The peer cannot apply OOS without an eligible CR. A later valid CR can request another reboot. Requested reboots do not count toward the autonomous limit. See Sections 5.6 and 5.7 for when the agent can make or count an autonomous attempt.
 
 Use one remediation template for this policy. Other providers and administrators can act independently of SBR. The SBR owner annotation does not track or control actions by Self Node Remediation, Fence Agents Remediation, Machine Deletion Remediation, MachineHealthCheck, or administrators. The administrator must prevent concurrent remediation of the same node in BlockPerNode mode.
 
-For planned maintenance, enable detect-only mode before disrupting storage or API access. Check that the local agent uses that mode. Pausing NHC, cordoning the Node, or applying a maintenance taint does not stop the agent from choosing an autonomous reboot. Detect-only mode cannot reverse a reboot that the agent already chose. Check outstanding CRs before maintenance. An active CR continues while its boot records permit a reboot. If CR A disappears, waiting CR B can become active during maintenance.
+For planned maintenance, enable detect-only mode before disrupting storage or API access. Check that the target agent and peers have observed that mode. Pausing NHC, cordoning the Node, or applying a maintenance taint does not stop the agent from choosing an autonomous reboot. Detect-only mode cannot reverse a reboot that the agent already chose. Check outstanding CRs before maintenance. If CR A enters deletion, its peer still releases A's restrictions. Once A disappears, B can become the oldest request. Detect-only mode continues to hold new actions for B.
 
 ### 5.11. Startup, shutdown, and observability
 
@@ -916,7 +928,7 @@ The peer processes requests for other nodes even if the local probe, journal, or
 
 The agent acquires the host lock before operating the watchdog or writing the journal. It starts fresh storage and API checks on restart. It checks the local boot ID before choosing a new reboot under Section 5.7.
 
-In detect-only mode, monitoring alone does not arm the watchdog. The target continues the software reboot path for an active request. The agent can still carry out a reboot it already chose.
+In detect-only mode, monitoring alone does not arm the watchdog. The target issues the software reboot command only for a reboot it already chose before observing that mode.
 
 Use the time limits in Section 5.7 to read saved information. If the journal fails, the agent can still perform otherwise permitted actions. It may be unable to tell whether it made an autonomous attempt during the outage.
 
@@ -1150,6 +1162,7 @@ Use API and controller tests for object writes and conflicts. Use real hosts and
 - Test a live empty API result, `NotFound`, authorization and certificate errors, `429`, `5xx`, connection errors, and transport deadlines. Verify the agent's reachability decision for each.
 - Restart the agent during a failure or storage recovery. Check its fresh probe, cleared temporary counters, and preservation of the Node condition until fresh evidence qualifies. Confirm that sustained healthy storage resets a known autonomous attempt even during API loss.
 - Block a local probe or journal write. Verify that API work on another node's CR and watchdog decisions continue. Hold the host lock with one agent. Verify that a replacement process cannot open the watchdog or write the journal.
+- Enable detect-only mode without a CR. Keep storage unhealthy and the API unavailable beyond `totalOutageGracePeriod`. Check that the agent chooses no reboot. Restore API access and verify storage health reporting.
 - Test planned disarm, process termination, a stalled software reboot, and watchdog reset. Use real hardware to verify driver behavior, including a device that cannot disarm. Starting a new process must not resume a previous boot's instruction to stop watchdog feeds.
 
 ### 8.3. Saved requests, boot evidence, and autonomous reboot history
@@ -1182,7 +1195,11 @@ Use API and controller tests for object writes and conflicts. Use real hosts and
 - Delete the CR before acceptance, during the OOS delay, during workload observation, and after terminal success. An absent original Node permits finalizer removal. An API error must not stand in for confirmed absence.
 - Race deletion and a late Node write. Force finalizer removal. Verify that a peer checks the owner UID against live CRs and removes the orphaned restriction. A differently owned restriction or a replacement Node remains intact. Verify that malformed ownership requires inspection.
 - Create CRs in different namespaces for the same Node. Force equal creation timestamps and select the smaller UID. Retain A indefinitely, then delete it. B waits through A's release. B's peer can accept immediately if B's creation delay has elapsed.
-- Enable detect-only mode, pause NHC, or set the NHC timeout indication during an active request. Test target-first and peer-first acceptance, OOS, workload observation, and release. During maintenance, delete A and let B become active. Without an active CR, detect-only mode must prevent a new autonomous reboot.
+- Enable detect-only mode before CR creation. Let the peer cordon deadline pass. Verify that the OOS delay never starts. Check that neither the target nor a peer cordons the Node, accepts the CR, or adds OOS. Check that the target continues monitoring and defers the requested reboot.
+- Enable detect-only mode after acceptance but before the target chooses a reboot. Check that the target holds the reboot and peers hold OOS. Repeat after the target chooses reboot but before it sends the command or stops feeding the watchdog. Check that it completes that reboot.
+- Enable detect-only mode after OOS confirmation. Let five minutes elapse. Check that peers hold workload checks and success reporting. Remove a restriction and verify that peers do not restore it. Disable the mode with the CR still active. Check the live request, boot records, and original deadlines before actions resume.
+- Delete A during detect-only mode while B waits. Check that the peer releases A's restrictions and removes A's finalizer. Check that B causes no new remediation action until the mode is disabled and B still qualifies.
+- With detect-only mode disabled, pause NHC or set its timeout indication during an active request. Test target-first and peer-first acceptance, OOS, workload observation, and release.
 
 #### Watcher reads and storage condition updates
 
