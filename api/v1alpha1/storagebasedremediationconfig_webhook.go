@@ -74,6 +74,12 @@ func (v *StorageBasedRemediationConfigValidator) ValidateUpdate(
 	if oldSbrConfig.Spec.GetAutonomousRebootRecoveryPeriod() != sbrConfig.Spec.GetAutonomousRebootRecoveryPeriod() {
 		return nil, fmt.Errorf("autonomousRebootRecoveryPeriod is immutable")
 	}
+	if oldSbrConfig.Spec.GetPeerCordonDelay() != sbrConfig.Spec.GetPeerCordonDelay() {
+		return nil, fmt.Errorf("peerCordonDelay is immutable")
+	}
+	if oldSbrConfig.Spec.GetPeerOOSDelay() != sbrConfig.Spec.GetPeerOOSDelay() {
+		return nil, fmt.Errorf("peerOOSDelay is immutable")
+	}
 
 	// TODO: Add node selector overlap validation once we can access the client
 	// For now, the validation logic is in the controller

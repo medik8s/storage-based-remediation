@@ -33,15 +33,15 @@ spec:
   # ioTimeout: 15s
   # totalOutageGracePeriod: 60s
   # autonomousRebootRecoveryPeriod: 5m
-  # oosTaintPolicy: OnTimeout
-  # rebootGracePeriod: 60s
+  # peerCordonDelay: 3s
+  # peerOOSDelay: 60s
   # bootUnitEnabled: false
   # watcherGroupSize: 16
   # watcherGroupLabels:
   #   - example.com/rack
   # Optional enabled boot-unit example. Set both fields together:
   # bootUnitEnabled: true
-  # bootUnitTimeout: 2m
+  # bootUnitTimeout: 2m  # Example only. The API has no default.
 
 
   # ========================================================================

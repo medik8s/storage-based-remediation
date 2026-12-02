@@ -35,13 +35,8 @@ func TestRemediationStatusJSONAndDeepCopy(t *testing.T) {
 		t.Fatalf("omitted status fields changed: %s, %v", data, err)
 	}
 	now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
-	deadline := metav1.NewTime(now.Add(time.Minute))
 	original := &StorageBasedRemediation{Status: StorageBasedRemediationStatus{
-		NodeUID: "node", ConfigUID: "config", VolumeMode: "BlockPerNode", BeforeBootID: "before",
-		ExecutionPhase: "Accepted", ObservedBootID: "after", RestrictionsReleased: true,
-		Cleanup: &CleanupStatus{
-			Phase: "Observing", StartedAt: &now, Deadline: &deadline, OutOfServiceApplied: true, Reason: "Confirmed",
-		},
+		NodeUID: "node", ConfigUID: "config", BeforeBootID: "before", OOSConfirmedAt: &now,
 	}}
 	data, err = json.Marshal(original.Status)
 	if err != nil {
@@ -51,21 +46,12 @@ func TestRemediationStatusJSONAndDeepCopy(t *testing.T) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{
-		"nodeUID", "configUID", "volumeMode", "beforeBootID",
-		"executionPhase", "observedBootID", "cleanup", "restrictionsReleased",
-	} {
+	if len(fields) != 4 {
+		t.Fatalf("unexpected status fields: %s", data)
+	}
+	for _, name := range []string{"nodeUID", "configUID", "beforeBootID", "oosConfirmedAt"} {
 		if _, ok := fields[name]; !ok {
 			t.Errorf("missing JSON field %s", name)
-		}
-	}
-	var cleanup map[string]json.RawMessage
-	if err := json.Unmarshal(fields["cleanup"], &cleanup); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"phase", "startedAt", "deadline", "outOfServiceApplied", "reason"} {
-		if _, ok := cleanup[name]; !ok {
-			t.Errorf("missing cleanup JSON field %s", name)
 		}
 	}
 	var decoded StorageBasedRemediationStatus
@@ -73,17 +59,50 @@ func TestRemediationStatusJSONAndDeepCopy(t *testing.T) {
 		t.Fatalf("status round trip failed: %v", err)
 	}
 	copy := original.DeepCopy()
-	if copy.Status.Cleanup == original.Status.Cleanup ||
-		copy.Status.Cleanup.StartedAt == original.Status.Cleanup.StartedAt ||
-		copy.Status.Cleanup.Deadline == original.Status.Cleanup.Deadline {
-		t.Fatal("deepcopy shares cleanup or timestamp pointers")
+	if copy.Status.OOSConfirmedAt == original.Status.OOSConfirmedAt {
+		t.Fatal("deepcopy shares the confirmation timestamp")
 	}
-	copy.Status.Cleanup.Phase = "Completed"
-	copy.Status.Cleanup.StartedAt.Time = now.Add(time.Second)
-	copy.Status.Cleanup.Deadline.Time = deadline.Add(time.Second)
-	if original.Status.Cleanup.Phase != "Observing" || !original.Status.Cleanup.StartedAt.Equal(&now) ||
-		!original.Status.Cleanup.Deadline.Equal(&deadline) {
-		t.Fatal("deepcopy shares cleanup or timestamp pointers")
+	copy.Status.OOSConfirmedAt.Time = now.Add(time.Second)
+	if !original.Status.OOSConfirmedAt.Equal(&now) {
+		t.Fatal("deepcopy changed the original confirmation timestamp")
+	}
+}
+
+func TestBlockPerNodeConditions(t *testing.T) {
+	obj := &StorageBasedRemediation{}
+	obj.SetCondition(SBRRemediationConditionAccepted, metav1.ConditionTrue, "TargetConfirmedCordon", "Target cordon confirmed")
+	acceptedAt := obj.GetCondition(SBRRemediationConditionAccepted).LastTransitionTime
+	obj.SetCondition(SBRRemediationConditionAccepted, metav1.ConditionTrue, "PeerConfirmedCordon", "Peer taint confirmed")
+	accepted := obj.GetCondition(SBRRemediationConditionAccepted)
+	if accepted.Reason != "PeerConfirmedCordon" || !accepted.LastTransitionTime.Equal(&acceptedAt) {
+		t.Fatal("the shared condition helper changed its update behavior")
+	}
+	for _, tc := range []struct {
+		condition SBRRemediationConditionType
+		status    metav1.ConditionStatus
+	}{
+		{SBRRemediationConditionFencingSucceeded, metav1.ConditionTrue},
+		{SBRRemediationConditionSucceeded, metav1.ConditionTrue},
+		{SBRRemediationConditionReady, metav1.ConditionTrue},
+		{SBRRemediationConditionProcessing, metav1.ConditionFalse},
+		{SBRRemediationConditionFencingInProgress, metav1.ConditionFalse},
+	} {
+		obj.SetCondition(tc.condition, tc.status, "OutOfServiceWaitCompleted", "OutOfService wait completed")
+		condition := obj.GetCondition(tc.condition)
+		if condition.Status != tc.status || condition.Reason != "OutOfServiceWaitCompleted" {
+			t.Fatalf("incorrect terminal condition %s: %#v", tc.condition, condition)
+		}
+	}
+	for i := range obj.Status.Conditions {
+		obj.Status.Conditions[i].LastTransitionTime.Time = obj.Status.Conditions[i].LastTransitionTime.Truncate(time.Second)
+	}
+	data, err := json.Marshal(obj.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded StorageBasedRemediationStatus
+	if err := json.Unmarshal(data, &decoded); err != nil || !equality.Semantic.DeepEqual(obj.Status, decoded) {
+		t.Fatalf("condition round trip failed: %v", err)
 	}
 }
 
@@ -650,6 +669,7 @@ func TestSBRRemediationConstants(t *testing.T) {
 	// Test condition type constants
 	expectedConditions := map[SBRRemediationConditionType]string{
 		SBRRemediationConditionLeadershipAcquired: "LeadershipAcquired",
+		SBRRemediationConditionAccepted:           "Accepted",
 		SBRRemediationConditionFencingInProgress:  "FencingInProgress",
 		SBRRemediationConditionFencingSucceeded:   "FencingSucceeded",
 		SBRRemediationConditionReady:              "Ready",

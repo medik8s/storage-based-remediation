@@ -40,12 +40,10 @@ const (
 	// DefaultMaxConsecutiveFailures is the runtime default when maxConsecutiveFailures is unset on the CR (no OpenAPI default).
 	DefaultMaxConsecutiveFailures = 7
 
-	DefaultOOSTaintPolicy                  = "OnTimeout"
-	OOSTaintPolicyOnTimeout                = "OnTimeout"
-	OOSTaintPolicyOnReboot                 = "OnReboot"
-	DefaultRebootGracePeriod time.Duration = 60 * time.Second
-	DefaultBootUnitEnabled                 = false
-	DefaultWatcherGroupSize  int32         = 16
+	DefaultPeerCordonDelay  time.Duration = 3 * time.Second
+	DefaultPeerOOSDelay     time.Duration = 60 * time.Second
+	DefaultBootUnitEnabled                = false
+	DefaultWatcherGroupSize int32         = 16
 
 	DefaultIOTimeout                      time.Duration = 2 * time.Second
 	DefaultBlockPerNodeIOTimeout          time.Duration = 15 * time.Second
@@ -96,13 +94,14 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(self.ioTimeout) || (duration(self.ioTimeout) >= duration('1s') && duration(self.ioTimeout) <= duration('10m'))",message="ioTimeout must be between 1s and 10m"
 // +kubebuilder:validation:XValidation:rule="!has(self.totalOutageGracePeriod) || (duration(self.totalOutageGracePeriod) >= duration('0s') && duration(self.totalOutageGracePeriod) <= duration('1h'))",message="totalOutageGracePeriod must be between 0s and 1h"
 // +kubebuilder:validation:XValidation:rule="!has(self.autonomousRebootRecoveryPeriod) || duration(self.autonomousRebootRecoveryPeriod) > duration('0s')",message="autonomousRebootRecoveryPeriod must be positive"
-// +kubebuilder:validation:XValidation:rule="!has(self.oosTaintPolicy) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="oosTaintPolicy requires BlockPerNode"
-// +kubebuilder:validation:XValidation:rule="!has(self.rebootGracePeriod) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="rebootGracePeriod requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerCordonDelay) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="peerCordonDelay requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerOOSDelay) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="peerOOSDelay requires BlockPerNode"
 // +kubebuilder:validation:XValidation:rule="!has(self.bootUnitEnabled) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="bootUnitEnabled requires BlockPerNode"
 // +kubebuilder:validation:XValidation:rule="!has(self.bootUnitTimeout) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="bootUnitTimeout requires BlockPerNode"
 // +kubebuilder:validation:XValidation:rule="!has(self.watcherGroupSize) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="watcherGroupSize requires BlockPerNode"
 // +kubebuilder:validation:XValidation:rule="!has(self.watcherGroupLabels) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="watcherGroupLabels requires BlockPerNode"
-// +kubebuilder:validation:XValidation:rule="!has(self.rebootGracePeriod) || duration(self.rebootGracePeriod) > duration('0s')",message="rebootGracePeriod must be positive"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerCordonDelay) || duration(self.peerCordonDelay) > duration('0s')",message="peerCordonDelay must be positive"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerOOSDelay) || duration(self.peerOOSDelay) > duration('0s')",message="peerOOSDelay must be positive"
 // +kubebuilder:validation:XValidation:rule="!has(self.bootUnitTimeout) || duration(self.bootUnitTimeout) > duration('0s')",message="bootUnitTimeout must be positive"
 // +kubebuilder:validation:XValidation:rule="!has(self.bootUnitEnabled) || !self.bootUnitEnabled || has(self.bootUnitTimeout)",message="bootUnitTimeout is required when bootUnitEnabled is true"
 type StorageBasedRemediationConfigSpec struct {
@@ -137,7 +136,7 @@ type StorageBasedRemediationConfigSpec struct {
 	IOTimeout *metav1.Duration `json:"ioTimeout,omitempty"`
 
 	// TotalOutageGracePeriod defines the BlockPerNode outage grace period, with an effective default of 60s.
-	// Zero disables the grace period. The effective value is immutable after creation.
+	// Zero removes the additional wait after storage and API access fail. The effective value is immutable after creation.
 	// +optional
 	TotalOutageGracePeriod *metav1.Duration `json:"totalOutageGracePeriod,omitempty"`
 
@@ -146,14 +145,13 @@ type StorageBasedRemediationConfigSpec struct {
 	// +optional
 	AutonomousRebootRecoveryPeriod *metav1.Duration `json:"autonomousRebootRecoveryPeriod,omitempty"`
 
-	// OOSTaintPolicy controls when peers can apply OutOfService. The effective default is OnTimeout.
-	// +kubebuilder:validation:Enum=OnTimeout;OnReboot
+	// PeerCordonDelay defines the peer delay from CR creation before cordoning and accepting an unaccepted request.
 	// +optional
-	OOSTaintPolicy *string `json:"oosTaintPolicy,omitempty"`
+	PeerCordonDelay *metav1.Duration `json:"peerCordonDelay,omitempty"`
 
-	// RebootGracePeriod starts at the saved offer time. Its effective default is 60s.
+	// PeerOOSDelay defines how long a peer waits before adding OOS taint after node has been cordoned.
 	// +optional
-	RebootGracePeriod *metav1.Duration `json:"rebootGracePeriod,omitempty"`
+	PeerOOSDelay *metav1.Duration `json:"peerOOSDelay,omitempty"`
 
 	// BootUnitEnabled enables the optional host boot service. The effective default is false.
 	// +optional
@@ -379,22 +377,22 @@ func (s *StorageBasedRemediationConfigSpec) GetAutonomousRebootRecoveryPeriod() 
 	return 0
 }
 
-func (s *StorageBasedRemediationConfigSpec) GetOOSTaintPolicy() string {
-	if s.OOSTaintPolicy != nil {
-		return *s.OOSTaintPolicy
+func (s *StorageBasedRemediationConfigSpec) GetPeerCordonDelay() time.Duration {
+	if s.PeerCordonDelay != nil {
+		return s.PeerCordonDelay.Duration
 	}
 	if s.IsBlockPerNodeMode() {
-		return DefaultOOSTaintPolicy
+		return DefaultPeerCordonDelay
 	}
-	return ""
+	return 0
 }
 
-func (s *StorageBasedRemediationConfigSpec) GetRebootGracePeriod() time.Duration {
-	if s.RebootGracePeriod != nil {
-		return s.RebootGracePeriod.Duration
+func (s *StorageBasedRemediationConfigSpec) GetPeerOOSDelay() time.Duration {
+	if s.PeerOOSDelay != nil {
+		return s.PeerOOSDelay.Duration
 	}
 	if s.IsBlockPerNodeMode() {
-		return DefaultRebootGracePeriod
+		return DefaultPeerOOSDelay
 	}
 	return 0
 }
@@ -511,8 +509,8 @@ func (s *StorageBasedRemediationConfigSpec) ValidateAll() error {
 		name    string
 		present bool
 	}{
-		{"oosTaintPolicy", s.OOSTaintPolicy != nil},
-		{"rebootGracePeriod", s.RebootGracePeriod != nil},
+		{"peerCordonDelay", s.PeerCordonDelay != nil},
+		{"peerOOSDelay", s.PeerOOSDelay != nil},
 		{"bootUnitEnabled", s.BootUnitEnabled != nil},
 		{"bootUnitTimeout", s.BootUnitTimeout != nil},
 		{"watcherGroupSize", s.WatcherGroupSize != nil},
@@ -522,14 +520,12 @@ func (s *StorageBasedRemediationConfigSpec) ValidateAll() error {
 			return fmt.Errorf("%s requires BlockPerNode", field.name)
 		}
 	}
-	if s.OOSTaintPolicy != nil && *s.OOSTaintPolicy != OOSTaintPolicyOnTimeout && *s.OOSTaintPolicy != OOSTaintPolicyOnReboot {
-		return fmt.Errorf("oosTaintPolicy must be OnTimeout or OnReboot")
-	}
 	for _, field := range []struct {
 		name  string
 		value *metav1.Duration
 	}{
-		{"rebootGracePeriod", s.RebootGracePeriod},
+		{"peerCordonDelay", s.PeerCordonDelay},
+		{"peerOOSDelay", s.PeerOOSDelay},
 		{"bootUnitTimeout", s.BootUnitTimeout},
 	} {
 		if field.value != nil && field.value.Duration <= 0 {

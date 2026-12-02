@@ -52,8 +52,9 @@ func TestConfigDurationAdmission(t *testing.T) {
 	perNode := SharedStorageVolumeModeBlockPerNode
 	defaults := map[string]string{
 		ioTimeoutField: "15s", outageGraceField: "60s", recoveryPeriodField: "5m",
+		peerCordonField: "3s", peerOOSField: "60s",
 	}
-	for _, field := range []string{ioTimeoutField, outageGraceField, recoveryPeriodField} {
+	for _, field := range []string{ioTimeoutField, outageGraceField, recoveryPeriodField, peerCordonField, peerOOSField} {
 		for _, tc := range []struct {
 			old, new string
 			wantErr  bool

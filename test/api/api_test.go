@@ -51,6 +51,8 @@ const (
 	ioTimeoutField      = "ioTimeout"
 	outageGraceField    = "totalOutageGracePeriod"
 	recoveryPeriodField = "autonomousRebootRecoveryPeriod"
+	peerCordonField     = "peerCordonDelay"
+	peerOOSField        = "peerOOSDelay"
 	storageClassField   = "sharedStorageClass"
 	volumeModeField     = "sharedStorageVolumeMode"
 	blockMode           = string(sbr.SharedStorageVolumeModeBlock)
@@ -148,8 +150,9 @@ func TestAPI(t *testing.T) {
 	t.Run("config schema", func(t *testing.T) { testConfigSchema(t, kubeClient) })
 	t.Run("config webhook", func(t *testing.T) { testConfigWebhook(t, kubeClient) })
 	t.Run("status identities", func(t *testing.T) { testStatusIdentities(t, kubeClient) })
-	t.Run("cleanup deadline", func(t *testing.T) { testCleanupDeadline(t, kubeClient) })
-	t.Run("status phases", func(t *testing.T) { testStatusPhases(t, kubeClient) })
+	t.Run("OOS confirmation", func(t *testing.T) { testOOSConfirmation(t, kubeClient) })
+	t.Run("status conditions", func(t *testing.T) { testStatusConditions(t, kubeClient) })
+	t.Run("obsolete fields", func(t *testing.T) { testObsoleteFields(t, kubeClient) })
 }
 
 func newConfig() *sbr.StorageBasedRemediationConfig {
@@ -182,7 +185,10 @@ func testConfigSchema(t *testing.T, c client.Client) {
 				t.Fatal(err)
 			}
 			if stored.Spec.IOTimeout != nil || stored.Spec.TotalOutageGracePeriod != nil ||
-				stored.Spec.AutonomousRebootRecoveryPeriod != nil || (mode == "" && stored.Spec.SharedStorageVolumeMode != nil) {
+				stored.Spec.AutonomousRebootRecoveryPeriod != nil || stored.Spec.PeerCordonDelay != nil ||
+				stored.Spec.PeerOOSDelay != nil || stored.Spec.BootUnitEnabled != nil || stored.Spec.BootUnitTimeout != nil ||
+				stored.Spec.WatcherGroupSize != nil || stored.Spec.WatcherGroupLabels != nil ||
+				(mode == "" && stored.Spec.SharedStorageVolumeMode != nil) {
 				t.Fatal("the API server persisted effective defaults")
 			}
 		})
@@ -206,6 +212,7 @@ func testConfigSchema(t *testing.T, c client.Client) {
 		t.Run(tc.name, func(t *testing.T) { rejectConfigSchema(t, c, tc.spec, tc.field) })
 	}
 	testDurationSchema(t, c)
+	testBootAndWatcherSchema(t, c)
 }
 
 func rejectConfigSchema(t *testing.T, c client.Client, spec map[string]interface{}, field string) {
@@ -221,9 +228,9 @@ func rejectConfigSchema(t *testing.T, c client.Client, spec map[string]interface
 }
 
 func testDurationSchema(t *testing.T, c client.Client) {
-	for _, field := range []string{ioTimeoutField, outageGraceField, recoveryPeriodField, "rebootGracePeriod", "bootUnitTimeout"} {
+	for _, field := range []string{ioTimeoutField, outageGraceField, recoveryPeriodField, peerCordonField, peerOOSField, "bootUnitTimeout"} {
 		for _, value := range []string{
-			"-1ns", "0s", "1ns", "999999999ns", "1s", "15s", "10m", "600000000001ns", "1h", "3600000000001ns", "invalid",
+			"-1ns", "0s", "1ns", "999999999ns", "1s", "15s", "10m", "600000000001ns", "1h", "3600000000001ns", "24h", "invalid",
 		} {
 			t.Run(field+"/"+value, func(t *testing.T) {
 				duration, parseErr := time.ParseDuration(value)
@@ -233,7 +240,7 @@ func testDurationSchema(t *testing.T, c client.Client) {
 					valid = valid && duration >= time.Second && duration <= 10*time.Minute
 				case outageGraceField:
 					valid = valid && duration >= 0 && duration <= time.Hour
-				case recoveryPeriodField, "rebootGracePeriod", "bootUnitTimeout":
+				case recoveryPeriodField, peerCordonField, peerOOSField, "bootUnitTimeout":
 					valid = valid && duration > 0
 				}
 				if !valid {
@@ -273,6 +280,86 @@ func testDurationSchema(t *testing.T, c client.Client) {
 	}
 }
 
+func testBootAndWatcherSchema(t *testing.T, c client.Client) {
+	for _, tc := range []struct {
+		field string
+		value interface{}
+	}{
+		{"bootUnitEnabled", false},
+		{"bootUnitTimeout", "1m"},
+		{"watcherGroupSize", int64(1)},
+		{"watcherGroupLabels", []interface{}{}},
+	} {
+		for _, mode := range []string{"", filesystemMode, blockMode} {
+			spec := map[string]interface{}{storageClassField: testStorageClass, tc.field: tc.value}
+			if mode != "" {
+				spec[volumeModeField] = mode
+			}
+			rejectConfigSchema(t, c, spec, tc.field)
+		}
+	}
+	for _, tc := range []struct {
+		name, field string
+		values      map[string]interface{}
+	}{
+		{"enabled without timeout", "bootUnitTimeout", map[string]interface{}{"bootUnitEnabled": true}},
+		{"zero group", "watcherGroupSize", map[string]interface{}{"watcherGroupSize": int64(0)}},
+		{"negative group", "watcherGroupSize", map[string]interface{}{"watcherGroupSize": int64(-1)}},
+		{"duplicate labels", "watcherGroupLabels", map[string]interface{}{"watcherGroupLabels": []interface{}{"example.com/rack", "example.com/rack"}}},
+		{"invalid label", "watcherGroupLabels", map[string]interface{}{"watcherGroupLabels": []interface{}{"invalid key"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.values[volumeModeField], tc.values[storageClassField] = blockPerNodeMode, testStorageClass
+			rejectConfigSchema(t, c, tc.values, tc.field)
+		})
+	}
+	for _, enabled := range []bool{false, true} {
+		obj := newConfig()
+		mode := sbr.SharedStorageVolumeModeBlockPerNode
+		obj.Spec = sbr.StorageBasedRemediationConfigSpec{
+			SharedStorageVolumeMode: &mode, SharedStorageClass: testStorageClass,
+			BootUnitEnabled: &enabled, BootUnitTimeout: &metav1.Duration{Duration: time.Minute},
+		}
+		createConfig(t, c, obj)
+	}
+	for _, labels := range []interface{}{[]interface{}{}, []interface{}{"example.com/rack", "hostname"}} {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": sbr.GroupVersion.String(), "kind": "StorageBasedRemediationConfig",
+			"metadata": map[string]interface{}{"generateName": "watcher-", "namespace": metav1.NamespaceDefault},
+			"spec": map[string]interface{}{
+				volumeModeField: blockPerNodeMode, storageClassField: testStorageClass,
+				"watcherGroupLabels": labels, "watcherGroupSize": int64(2147483647),
+			},
+		}}
+		if err := c.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []string{filesystemMode, blockPerNodeMode} {
+		spec := map[string]interface{}{volumeModeField: mode, storageClassField: testStorageClass}
+		fields := []string{ioTimeoutField, outageGraceField, recoveryPeriodField, peerCordonField, peerOOSField,
+			"bootUnitEnabled", "bootUnitTimeout", "watcherGroupSize", "watcherGroupLabels"}
+		for _, field := range fields {
+			spec[field] = nil
+		}
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": sbr.GroupVersion.String(), "kind": "StorageBasedRemediationConfig",
+			"metadata": map[string]interface{}{"generateName": "null-", "namespace": metav1.NamespaceDefault}, "spec": spec,
+		}}
+		if err := c.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range fields {
+			if _, found, err := unstructured.NestedFieldNoCopy(obj.Object, "spec", field); err != nil || found {
+				t.Errorf("the API server retained or defaulted null spec.%s: %v", field, err)
+			}
+		}
+	}
+}
+
 func testConfigWebhook(t *testing.T, c client.Client) {
 	for _, mode := range []string{"", filesystemMode, blockMode, blockPerNodeMode} {
 		obj := newConfig()
@@ -308,7 +395,7 @@ func testConfigWebhook(t *testing.T, c client.Client) {
 			}
 		}
 	}
-	for _, field := range []string{outageGraceField, recoveryPeriodField} {
+	for _, field := range []string{outageGraceField, recoveryPeriodField, peerCordonField, peerOOSField} {
 		for _, initial := range []string{"", "30s"} {
 			obj := newConfig()
 			mode := sbr.SharedStorageVolumeModeBlockPerNode
@@ -319,14 +406,15 @@ func testConfigWebhook(t *testing.T, c client.Client) {
 			createConfig(t, c, obj)
 			equivalent := "30s"
 			if initial == "" {
-				equivalent = map[string]string{outageGraceField: "60s", recoveryPeriodField: "300s"}[field]
+				equivalent = map[string]string{outageGraceField: "60s", recoveryPeriodField: "300s", peerCordonField: "3s", peerOOSField: "60s"}[field]
 			}
 			setConfigDuration(t, obj, field, equivalent)
 			if err := c.Update(t.Context(), obj); err != nil {
 				t.Fatal(err)
 			}
-			if field == outageGraceField && initial == "" {
-				patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"totalOutageGracePeriod":"1m"}}`))
+			if field != peerCordonField && initial == "" {
+				equivalent = map[string]string{outageGraceField: "1m", recoveryPeriodField: "5m", peerOOSField: "1m"}[field]
+				patch := client.RawPatch(types.MergePatchType, []byte(fmt.Sprintf(`{"spec":{"%s":%q}}`, field, equivalent)))
 				if err := c.Patch(t.Context(), obj, patch); err != nil {
 					t.Fatal(err)
 				}
@@ -393,7 +481,6 @@ func testStatusIdentities(t *testing.T, c client.Client) {
 	}{
 		{"nodeUID", func(s *sbr.StorageBasedRemediationStatus, v string) { s.NodeUID = types.UID(v) }},
 		{"configUID", func(s *sbr.StorageBasedRemediationStatus, v string) { s.ConfigUID = types.UID(v) }},
-		{"volumeMode", func(s *sbr.StorageBasedRemediationStatus, v string) { s.VolumeMode = v }},
 		{"beforeBootID", func(s *sbr.StorageBasedRemediationStatus, v string) { s.BeforeBootID = v }},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
@@ -445,57 +532,133 @@ func allowOtherUpdates(t *testing.T, c client.Client, obj *sbr.StorageBasedRemed
 	}
 }
 
-func testCleanupDeadline(t *testing.T, c client.Client) {
+func testOOSConfirmation(t *testing.T, c client.Client) {
 	obj := newRemediation(t, c)
-	deadline := metav1.NewTime(time.Now().UTC().Truncate(time.Second).Add(time.Minute))
-	obj.Status.Cleanup = &sbr.CleanupStatus{Deadline: &deadline}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"status":{"oosConfirmedAt":null}}`))
+	if err := c.Status().Patch(t.Context(), obj, patch); err != nil || obj.Status.OOSConfirmedAt != nil {
+		t.Fatalf("null confirmation time: %#v, %v", obj.Status.OOSConfirmedAt, err)
+	}
+	confirmedAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	obj.Status.OOSConfirmedAt = &confirmedAt
 	if err := c.Status().Update(t.Context(), obj); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.Status().Update(t.Context(), obj); err != nil {
+		t.Fatalf("unchanged confirmation time: %v", err)
+	}
 	for _, mutate := range []func(*sbr.StorageBasedRemediation){
-		func(o *sbr.StorageBasedRemediation) { o.Status.Cleanup.Deadline.Time = deadline.Add(time.Second) },
-		func(o *sbr.StorageBasedRemediation) { o.Status.Cleanup.Deadline = nil },
-		func(o *sbr.StorageBasedRemediation) { o.Status.Cleanup = nil },
+		func(o *sbr.StorageBasedRemediation) { o.Status.OOSConfirmedAt.Time = confirmedAt.Add(time.Second) },
+		func(o *sbr.StorageBasedRemediation) { o.Status.OOSConfirmedAt = nil },
 		func(o *sbr.StorageBasedRemediation) { o.Status = sbr.StorageBasedRemediationStatus{} },
 	} {
 		changed := obj.DeepCopy()
 		mutate(changed)
-		requireStatusRejection(t, c.Status().Update(t.Context(), changed), "cleanup.deadline")
+		requireStatusRejection(t, c.Status().Update(t.Context(), changed), "oosConfirmedAt")
 	}
-	for _, path := range []string{"/status/cleanup/deadline", "/status/cleanup", "/status"} {
+	for _, path := range []string{"/status/oosConfirmedAt", "/status"} {
 		patch := client.RawPatch(types.JSONPatchType, []byte(fmt.Sprintf(`[{"op":"remove","path":%q}]`, path)))
-		requireStatusRejection(t, c.Status().Patch(t.Context(), obj, patch), "cleanup.deadline")
+		requireStatusRejection(t, c.Status().Patch(t.Context(), obj, patch), "oosConfirmedAt")
 	}
 	for _, body := range []string{
-		`{"status":{"cleanup":{"deadline":null}}}`, `{"status":{"cleanup":null}}`, `{"status":null}`,
-		`{"status":{"cleanup":{"deadline":"2030-01-01T00:00:00Z"}}}`,
+		`{"status":{"oosConfirmedAt":null}}`, `{"status":null}`,
+		`{"status":{"oosConfirmedAt":"2030-01-01T00:00:00Z"}}`,
 	} {
 		patch := client.RawPatch(types.MergePatchType, []byte(body))
-		requireStatusRejection(t, c.Status().Patch(t.Context(), obj, patch), "cleanup.deadline")
+		requireStatusRejection(t, c.Status().Patch(t.Context(), obj, patch), "oosConfirmedAt")
 	}
-	obj.Status.Cleanup.Phase = "Completed"
-	obj.Status.Cleanup.OutOfServiceApplied = true
 	allowOtherUpdates(t, c, obj)
 }
 
-func testStatusPhases(t *testing.T, c client.Client) {
-	obj := newRemediation(t, c)
-	for _, phase := range []string{"BootEnded", "Offered", "Cancelled", "Superseded", "Accepted"} {
-		obj.Status.ExecutionPhase = phase
+func testStatusConditions(t *testing.T, c client.Client) {
+	for _, reason := range []string{"TargetConfirmedCordon", "PeerConfirmedCordon"} {
+		obj := newRemediation(t, c)
+		obj.SetCondition(sbr.SBRRemediationConditionAccepted, metav1.ConditionTrue, reason, "Cordon confirmed")
 		if err := c.Status().Update(t.Context(), obj); err != nil {
 			t.Fatal(err)
 		}
-	}
-	changed := obj.DeepCopy()
-	changed.Status.ExecutionPhase = unknownValue
-	requireStatusRejection(t, c.Status().Update(t.Context(), changed), "executionPhase")
-	for _, phase := range []string{"Skipped", "Pending", "Completed", "Observing", unknownValue, "Incomplete"} {
-		obj.Status.Cleanup = &sbr.CleanupStatus{Phase: phase}
+		accepted := *obj.GetCondition(sbr.SBRRemediationConditionAccepted)
+		for _, condition := range []struct {
+			kind   sbr.SBRRemediationConditionType
+			status metav1.ConditionStatus
+		}{
+			{sbr.SBRRemediationConditionFencingSucceeded, metav1.ConditionTrue},
+			{sbr.SBRRemediationConditionSucceeded, metav1.ConditionTrue},
+			{sbr.SBRRemediationConditionReady, metav1.ConditionTrue},
+			{sbr.SBRRemediationConditionProcessing, metav1.ConditionFalse},
+			{sbr.SBRRemediationConditionFencingInProgress, metav1.ConditionFalse},
+		} {
+			obj.SetCondition(condition.kind, condition.status, "OutOfServiceWaitCompleted", "OutOfService wait completed")
+		}
 		if err := c.Status().Update(t.Context(), obj); err != nil {
 			t.Fatal(err)
 		}
+		stored := &sbr.StorageBasedRemediation{}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(obj), stored); err != nil {
+			t.Fatal(err)
+		}
+		if !equality.Semantic.DeepEqual(obj.Status, stored.Status) ||
+			!equality.Semantic.DeepEqual(accepted, *stored.GetCondition(sbr.SBRRemediationConditionAccepted)) {
+			t.Fatal("the API server changed the condition contract")
+		}
 	}
-	changed = obj.DeepCopy()
-	changed.Status.Cleanup.Phase = "invalid"
-	requireStatusRejection(t, c.Status().Update(t.Context(), changed), "phase")
+}
+
+func testObsoleteFields(t *testing.T, c client.Client) {
+	obj := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": sbr.GroupVersion.String(), "kind": "StorageBasedRemediationConfig",
+		"metadata": map[string]interface{}{"generateName": "obsolete-", "namespace": metav1.NamespaceDefault},
+		"spec": map[string]interface{}{
+			volumeModeField: blockPerNodeMode, storageClassField: testStorageClass,
+			"oosTaintPolicy": "OnTimeout", "rebootGracePeriod": "60s",
+		},
+	}}
+	strict := obj.DeepCopy()
+	if err := c.Create(t.Context(), strict, client.FieldValidation("Strict")); err == nil ||
+		!strings.Contains(err.Error(), "oosTaintPolicy") || !strings.Contains(err.Error(), "rebootGracePeriod") {
+		t.Fatalf("strict admission accepted removed configuration fields: %v", err)
+	}
+	if err := c.Create(t.Context(), obj, client.FieldValidation("Ignore")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"oosTaintPolicy", "rebootGracePeriod"} {
+		if _, found, err := unstructured.NestedFieldNoCopy(obj.Object, "spec", field); err != nil || found {
+			t.Fatalf("the API server retained removed field %s: %v", field, err)
+		}
+	}
+	request := newRemediation(t, c)
+	status := map[string]interface{}{
+		"nodeUID": "node", "configUID": "config", "beforeBootID": "boot",
+		"volumeMode": blockPerNodeMode, "executionPhase": "Accepted", "observedBootID": "other-boot",
+		"bootObservation": "AcceptedBootEnded", "policy": "OnTimeout",
+		"offeredAt": "2026-01-01T00:00:00Z", "rebootDeadline": "2026-01-01T00:01:00Z",
+		"cleanup":              map[string]interface{}{"phase": "Completed", "deadline": "2026-01-01T00:06:00Z"},
+		"restrictionsReleased": true,
+	}
+	body, err := json.Marshal(map[string]interface{}{"status": status})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := client.RawPatch(types.MergePatchType, body)
+	if err := c.Status().Patch(t.Context(), request, patch, client.FieldValidation("Strict")); err == nil ||
+		!strings.Contains(err.Error(), "executionPhase") {
+		t.Fatalf("strict admission accepted removed status fields: %v", err)
+	}
+	if err := c.Status().Patch(t.Context(), request, patch, client.FieldValidation("Ignore")); err != nil {
+		t.Fatal(err)
+	}
+	stored := &unstructured.Unstructured{}
+	stored.SetGroupVersionKind(sbr.GroupVersion.WithKind("StorageBasedRemediation"))
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(request), stored); err != nil {
+		t.Fatal(err)
+	}
+	for field := range status {
+		_, found, err := unstructured.NestedFieldNoCopy(stored.Object, "status", field)
+		wantFound := field == "nodeUID" || field == "configUID" || field == "beforeBootID"
+		if err != nil || found != wantFound {
+			t.Errorf("status.%s present = %v, want %v, error %v", field, found, wantFound, err)
+		}
+	}
 }

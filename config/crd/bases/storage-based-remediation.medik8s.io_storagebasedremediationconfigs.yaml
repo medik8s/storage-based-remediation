@@ -91,16 +91,13 @@ spec:
                   If not specified, defaults to worker nodes only (node-role.kubernetes.io/worker: "").
                   The selector is merged with the default requirement for kubernetes.io/os=linux.
                 type: object
-              oosTaintPolicy:
-                description: OOSTaintPolicy controls when peers can apply OutOfService.
-                  The effective default is OnTimeout.
-                enum:
-                - OnTimeout
-                - OnReboot
+              peerCordonDelay:
+                description: PeerCordonDelay defines the peer delay from CR creation
+                  before cordoning and accepting an unaccepted request.
                 type: string
-              rebootGracePeriod:
-                description: RebootGracePeriod starts at the saved offer time. Its
-                  effective default is 60s.
+              peerOOSDelay:
+                description: PeerOOSDelay defines how long a peer waits before adding
+                  OOS taint after node has been cordoned.
                 type: string
               sbrTimeoutSeconds:
                 description: |-
@@ -137,7 +134,7 @@ spec:
               totalOutageGracePeriod:
                 description: |-
                   TotalOutageGracePeriod defines the BlockPerNode outage grace period, with an effective default of 60s.
-                  Zero disables the grace period. The effective value is immutable after creation.
+                  Zero removes the additional wait after storage and API access fail. The effective value is immutable after creation.
                 type: string
               watchdogPath:
                 default: /dev/watchdog
@@ -181,11 +178,11 @@ spec:
             - message: autonomousRebootRecoveryPeriod must be positive
               rule: '!has(self.autonomousRebootRecoveryPeriod) || duration(self.autonomousRebootRecoveryPeriod)
                 > duration(''0s'')'
-            - message: oosTaintPolicy requires BlockPerNode
-              rule: '!has(self.oosTaintPolicy) || (has(self.sharedStorageVolumeMode)
+            - message: peerCordonDelay requires BlockPerNode
+              rule: '!has(self.peerCordonDelay) || (has(self.sharedStorageVolumeMode)
                 && self.sharedStorageVolumeMode == ''BlockPerNode'')'
-            - message: rebootGracePeriod requires BlockPerNode
-              rule: '!has(self.rebootGracePeriod) || (has(self.sharedStorageVolumeMode)
+            - message: peerOOSDelay requires BlockPerNode
+              rule: '!has(self.peerOOSDelay) || (has(self.sharedStorageVolumeMode)
                 && self.sharedStorageVolumeMode == ''BlockPerNode'')'
             - message: bootUnitEnabled requires BlockPerNode
               rule: '!has(self.bootUnitEnabled) || (has(self.sharedStorageVolumeMode)
@@ -199,9 +196,11 @@ spec:
             - message: watcherGroupLabels requires BlockPerNode
               rule: '!has(self.watcherGroupLabels) || (has(self.sharedStorageVolumeMode)
                 && self.sharedStorageVolumeMode == ''BlockPerNode'')'
-            - message: rebootGracePeriod must be positive
-              rule: '!has(self.rebootGracePeriod) || duration(self.rebootGracePeriod)
+            - message: peerCordonDelay must be positive
+              rule: '!has(self.peerCordonDelay) || duration(self.peerCordonDelay)
                 > duration(''0s'')'
+            - message: peerOOSDelay must be positive
+              rule: '!has(self.peerOOSDelay) || duration(self.peerOOSDelay) > duration(''0s'')'
             - message: bootUnitTimeout must be positive
               rule: '!has(self.bootUnitTimeout) || duration(self.bootUnitTimeout)
                 > duration(''0s'')'

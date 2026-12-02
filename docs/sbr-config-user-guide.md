@@ -159,50 +159,59 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
 
 #### Storage mode and duration API
 
-`sharedStorageVolumeMode` accepts `Filesystem`, `Block`, and `BlockPerNode`.
-Omission selects Filesystem. Block and BlockPerNode require a nonempty `sharedStorageClass`.
-BlockPerNode is an SBR mode. Its Kubernetes claims use `volumeMode: Block`.
+`StorageBasedRemediationConfig.spec.sharedStorageVolumeMode` accepts `Filesystem`, `Block`, and `BlockPerNode`.
+Omission selects Filesystem. Block and BlockPerNode require a nonempty `spec.sharedStorageClass`.
+BlockPerNode is an SBR mode. Its Kubernetes claims use `spec.volumeMode: Block`.
 
-BlockPerNode currently defines the API only. This change does not implement controllers, agents, or cleanup for that mode.
-The `ioTimeout` field does not change the timeout of running agents.
+The BlockPerNode API defines the following controller contract.
+This API update does not implement BlockPerNode agents, peer reconcilers, or watchers.
+The `spec.ioTimeout` field does not change the timeout of running agents.
 
-| JSON field | Effective default | Valid values | Applicable modes |
+| JSON field under `spec` | Effective default | Valid values | Applicable modes |
 | --- | --- | --- | --- |
-| `ioTimeout` | BlockPerNode: `15s`. Existing modes: `2s`. | `1s` through `10m`, inclusive | All |
+| `ioTimeout` | BlockPerNode: `15s`. Shared modes: `2s`. | `1s` through `10m`, inclusive | All |
 | `totalOutageGracePeriod` | `60s` | `0s` through `1h`, inclusive | BlockPerNode |
-| `autonomousRebootRecoveryPeriod` | `5m` | Greater than zero, including `1ns` | BlockPerNode |
-| `oosTaintPolicy` | `OnTimeout` | `OnTimeout` or `OnReboot` | BlockPerNode |
-| `rebootGracePeriod` | `60s` | Positive duration | BlockPerNode |
+| `autonomousRebootRecoveryPeriod` | `5m` | Positive duration | BlockPerNode |
+| `peerCordonDelay` | `3s` | Positive duration, with no additional upper limit | BlockPerNode |
+| `peerOOSDelay` | `60s` | Positive duration, with no additional upper limit | BlockPerNode |
 | `bootUnitEnabled` | `false` | Boolean | BlockPerNode |
 | `bootUnitTimeout` | None | Positive duration. Required when the boot unit is enabled. | BlockPerNode |
 | `watcherGroupSize` | `16` | Integer of at least one | BlockPerNode |
 | `watcherGroupLabels` | Empty list | Distinct valid Kubernetes label keys | BlockPerNode |
 
 All fields in this table are optional. The API server does not store their effective defaults.
-The getters return explicit values without changing the object.
-Omitted BlockPerNode-only fields return zero values in existing modes. Explicit values remain invalid in those modes.
-Explicit `totalOutageGracePeriod: 0s` differs from omission and disables the grace period in the API contract.
+The configuration getters read `spec` and return effective values without changing the object in process memory.
+Omitted BlockPerNode-only durations return zero in shared modes. Admission rejects explicit BlockPerNode-only values in shared modes.
+This rule includes `spec.bootUnitEnabled: false` and `spec.watcherGroupLabels: []`.
+Explicit `spec.totalOutageGracePeriod: 0s` removes only the additional wait after storage and API access fail.
 
-The config webhook compares effective modes and durations on updates.
-It permits omission or explicit Filesystem to replace each other.
-It rejects changes between distinct effective modes.
-It permits valid changes to `ioTimeout`.
-The effective outage and recovery durations are immutable.
+In BlockPerNode, `spec.ioTimeout` defines the deadline for the complete probe, including retries.
+Shared modes retain their existing per-operation timeout meaning.
+`spec.sbrTimeoutSeconds` retains its default of 30 and range of 10 through 300.
+The BlockPerNode evaluation and probe interval is one sixth of this timeout, with a minimum of one second.
+The default interval is five seconds.
+`spec.maxConsecutiveFailures` counts failed local evaluations in BlockPerNode. Its default remains seven and its range remains two through 32.
+
+A peer reads `spec.peerCordonDelay` from the configuration identified by the request's `status.configUID`.
+The peer measures this delay from the request's `metadata.creationTimestamp` before cordoning and accepting an unaccepted request.
+The peer measures `spec.peerOOSDelay` from `status.conditions[type=Accepted].lastTransitionTime` before applying OutOfService.
+These are separate delays. Neither delay defines the boot service timeout.
+
+The configuration webhook compares effective modes and parsed durations on updates.
+Omission and explicit Filesystem can replace each other.
+The webhook rejects changes to the effective mode, outage grace, recovery period, and both peer delays.
 Omission and an explicit effective default can replace each other.
 Equivalent strings, such as `60s` and `1m`, have the same duration.
-Removal of a nondefault immutable duration is invalid.
+The webhook rejects removal of a nondefault immutable duration. It accepts valid `spec.ioTimeout` changes.
 
-The six policy, boot-unit, and watcher fields are mutable.
-They are valid only in BlockPerNode, including explicit `bootUnitEnabled: false` and `watcherGroupLabels: []`.
-A disabled boot unit accepts a positive timeout. The timeout has no effect while the unit is disabled.
-The API rejects invalid, zero, and negative boot timeouts with either enable value.
-Watcher groups always include region and zone separately from custom keys.
+Both boot-unit fields and both watcher fields are mutable.
+A disabled boot unit accepts a positive `spec.bootUnitTimeout`. The timeout has no effect while the unit is disabled.
+The host service uses its timeout to limit the delay before kubelet starts.
+Admission rejects zero and negative boot timeouts, including when the unit is disabled.
+Watcher groups use region and zone separately from custom label keys.
 Admission checks key syntax and duplicates. It does not require these labels on selected Nodes.
-The exact 253-character key-prefix limit requires the installed and enabled configuration webhook.
-Effective-value immutability also requires that webhook. CRD-only installations do not enforce these checks.
-Runtime assignment must handle missing labels.
-Policy and grace changes apply to later offers. Each existing request retains its saved policy and deadline.
-API acceptance does not establish that running agents applied a mutable setting.
+The exact 253-character key-prefix limit and effective-value immutability require the installed and enabled configuration webhook.
+Runtime consumers must handle missing labels and apply mutable settings. API acceptance does not confirm that a host received a setting.
 
 An API example with the boot unit disabled follows. The StorageClass must support RWX Block claims.
 These settings do not provide a working BlockPerNode deployment.
@@ -211,15 +220,15 @@ These settings do not provide a working BlockPerNode deployment.
 spec:
   sharedStorageClass: rwx-block-storage
   sharedStorageVolumeMode: BlockPerNode
-  oosTaintPolicy: OnTimeout
-  rebootGracePeriod: 60s
+  peerCordonDelay: 3s
+  peerOOSDelay: 60s
   bootUnitEnabled: false
   watcherGroupSize: 16
   watcherGroupLabels:
     - example.com/rack
 ```
 
-For a separate enabled example, replace the boot-unit settings with both values:
+For an enabled example, set both boot-unit fields:
 
 ```yaml
 spec:
@@ -227,7 +236,10 @@ spec:
   bootUnitTimeout: 2m
 ```
 
-The existing `sbrTimeoutSeconds` and `maxConsecutiveFailures` fields retain their defaults and behavior.
+The two-minute timeout is an example. The API has no boot timeout default.
+The BlockPerNode detect-only contract continues monitoring while it holds new remediation actions.
+A target completes a reboot that it already chose.
+The shared Filesystem and Block modes retain their existing behavior.
 
 #### `nodeSelector` (map[string]string, optional)
 - **Default**: Worker nodes only (`node-role.kubernetes.io/worker: ""`)
@@ -823,42 +835,45 @@ processes it.
 
 ### Remediation status API
 
-`StorageBasedRemediation.spec` remains empty. Existing conditions and `LeadershipAcquired` remain unchanged.
-The new status fields are optional. Legacy remediation objects do not require them.
-Status reports the authoritative Node record. It does not authorize execution.
+`StorageBasedRemediation.spec` remains empty.
+The four BlockPerNode status fields are optional. Shared-mode requests do not require them.
+The API defines the following writer contract for later BlockPerNode controllers.
 
-| JSON field | Type | Meaning |
+| JSON field | Type | Writer and value |
 | --- | --- | --- |
-| `nodeUID` | string | UID of the Node record. Immutable after assignment. |
-| `configUID` | string | UID of the configuration record. Immutable after assignment. |
-| `volumeMode` | string | SBR mode in the record. Immutable after assignment. No enum applies. |
-| `beforeBootID` | string | Boot ID before execution. Immutable after assignment. |
-| `executionPhase` | string | `Offered`, `Accepted`, `Cancelled`, `Superseded`, or `BootEnded`. |
-| `observedBootID` | string | Boot ID read on the host. A change does not establish the reboot cause. |
-| `bootObservation` | string | `AcceptedBootEnded`, `BootObserved`, or `EvidenceUnavailable`. |
-| `policy` | string | Saved `OnTimeout` or `OnReboot` policy. Immutable after assignment. |
-| `offeredAt` | timestamp | Saved offer time. Immutable after assignment. |
-| `rebootDeadline` | timestamp | Saved reboot deadline. Immutable after assignment. |
-| `cleanup` | object | Optional cleanup report, described below. |
-| `restrictionsReleased` | boolean | Reports this CR's restrictions. It does not establish Node schedulability. |
+| `status.nodeUID` | string | The first reconciler writes the live target Node UID. Both reconcilers preserve it. |
+| `status.configUID` | string | The first reconciler writes the applicable configuration UID. Both reconcilers preserve it. |
+| `status.beforeBootID` | string | Only the target writes the original kernel boot ID. Every peer preserves it. |
+| `status.oosConfirmedAt` | timestamp | A peer writes the first recorded confirmation of this request's exact OutOfService taint. Later peers preserve it. |
 
-The four immutable identity fields reject explicit empty strings.
-They have no UUID format requirement. Their removal is invalid after assignment.
+The three identity strings reject explicit empty values. They have no UUID format requirement.
+The CRD rejects replacement or removal after assignment for all four fields.
+Root CEL rules, which are schema expressions, also reject removal of the complete `status` object after assignment.
+The CRD applies these rules without a remediation webhook.
 
-| Cleanup JSON field | Type | Meaning |
+| Type in `status.conditions` | Value | BlockPerNode reason and writer |
 | --- | --- | --- |
-| `phase` | string | `Pending`, `Observing`, `Completed`, `Incomplete`, `Unknown`, or `Skipped`. |
-| `startedAt` | timestamp | Time when cleanup started. |
-| `deadline` | timestamp | Fixed deadline. Immutable after assignment. |
-| `outOfServiceApplied` | boolean | Records confirmed application. Elapsed time does not establish application. |
-| `reason` | string | Reason for the reported result. |
+| `Accepted` | `True` | The target writes `TargetConfirmedCordon` after confirming `Node.spec.unschedulable=true`. A peer writes `PeerConfirmedCordon` after confirming the request's `NoSchedule` taint. |
+| `FencingSucceeded` | `True` | The peer writes `OutOfServiceWaitCompleted`. |
+| `Succeeded` | `True` | The peer writes `OutOfServiceWaitCompleted`. |
+| `Ready` | `True` | The peer writes `OutOfServiceWaitCompleted`. |
+| `Processing` | `False` | The peer writes `OutOfServiceWaitCompleted`. |
+| `FencingInProgress` | `False` | The peer writes `OutOfServiceWaitCompleted`. |
 
-Root CEL rules prevent changes and removal of assigned identities, request snapshots, and `cleanup.deadline`.
-These rules also reject removal of parent objects, including the complete status object.
-The CRD enforces these rules without a remediation webhook.
-The phase enums do not require intermediate status updates.
-`BootObserved` is a separate observation, not an execution phase. A changed boot ID does not establish the reboot cause.
-This change adds definitions and validation only. It does not implement the Node execution protocol.
+The peer cordon uses `Node.spec.taints` with `sbr.medik8s.io/peer-cordon=<CR UID>:NoSchedule`.
+The target and peers must preserve the first `Accepted=True` reason and `lastTransitionTime`.
+The generic condition helper retains its shared-mode behavior. BlockPerNode consumers must explicitly preserve an existing accepted condition.
+
+Peers measure the five-minute OutOfService wait from `status.oosConfirmedAt`.
+After the full wait, a peer checks the active request, original Node UID, and exact taint.
+It writes all five terminal conditions in one status update.
+These values report policy completion. They do not prove a reboot, workload removal, or volume detach.
+`LeadershipAcquired` retains its shared-mode meaning. It does not identify BlockPerNode acceptance or authorize a reboot.
+
+This API update does not implement these runtime actions or convert earlier BlockPerNode objects.
+Retire earlier feature objects with their matching implementation before installing this schema.
+The API server prunes removed fields unless the request requires strict field validation.
+The host journal retains its separate original boot ID. This API change does not change the journal at `/var/lib/medik8s/state/sbr.json`.
 
 For complete API documentation, see:
 - [StorageBasedRemediationConfig API Types](../api/v1alpha1/storagebasedremediationconfig_types.go)

@@ -33,6 +33,8 @@ const (
 	ioTimeoutField      = "ioTimeout"
 	outageGraceField    = "totalOutageGracePeriod"
 	recoveryPeriodField = "autonomousRebootRecoveryPeriod"
+	peerCordonField     = "peerCordonDelay"
+	peerOOSField        = "peerOOSDelay"
 )
 
 func TestStorageModes(t *testing.T) {
@@ -101,21 +103,27 @@ func TestDurationGetters(t *testing.T) {
 			spec := StorageBasedRemediationConfigSpec{
 				SharedStorageVolumeMode: mode, IOTimeout: explicit,
 				TotalOutageGracePeriod: explicit, AutonomousRebootRecoveryPeriod: explicit,
+				PeerCordonDelay: explicit, PeerOOSDelay: explicit,
 			}
 			before := spec.DeepCopy()
 			wantIO, wantOutage, wantRecovery := 2*time.Second, time.Duration(0), time.Duration(0)
+			wantCordon, wantOOS := time.Duration(0), time.Duration(0)
 			if mode != nil && *mode == perNode {
 				wantIO, wantOutage, wantRecovery = 15*time.Second, 60*time.Second, 5*time.Minute
+				wantCordon, wantOOS = 3*time.Second, 60*time.Second
 			}
 			if explicit != nil {
 				wantIO, wantOutage, wantRecovery = explicit.Duration, explicit.Duration, explicit.Duration
+				wantCordon, wantOOS = explicit.Duration, explicit.Duration
 			}
 			if spec.GetIOTimeout() != wantIO || spec.GetTotalOutageGracePeriod() != wantOutage ||
-				spec.GetAutonomousRebootRecoveryPeriod() != wantRecovery {
+				spec.GetAutonomousRebootRecoveryPeriod() != wantRecovery ||
+				spec.GetPeerCordonDelay() != wantCordon || spec.GetPeerOOSDelay() != wantOOS {
 				t.Errorf("incorrect durations for mode %v, explicit %v", mode, explicit)
 			}
 			if !reflect.DeepEqual(&spec, before) || spec.IOTimeout != explicit ||
-				spec.TotalOutageGracePeriod != explicit || spec.AutonomousRebootRecoveryPeriod != explicit {
+				spec.TotalOutageGracePeriod != explicit || spec.AutonomousRebootRecoveryPeriod != explicit ||
+				spec.PeerCordonDelay != explicit || spec.PeerOOSDelay != explicit {
 				t.Error("getters changed the receiver")
 			}
 		}
@@ -145,6 +153,16 @@ func TestDurationValidation(t *testing.T) {
 			[]time.Duration{-time.Nanosecond, 0, time.Nanosecond, time.Hour},
 			func(d time.Duration) bool { return d > 0 },
 		},
+		{
+			peerCordonField,
+			[]time.Duration{-time.Nanosecond, 0, time.Nanosecond, 24 * time.Hour},
+			func(d time.Duration) bool { return d > 0 },
+		},
+		{
+			peerOOSField,
+			[]time.Duration{-time.Nanosecond, 0, time.Nanosecond, 24 * time.Hour},
+			func(d time.Duration) bool { return d > 0 },
+		},
 	} {
 		for _, value := range tc.values {
 			t.Run(tc.field+"/"+value.String(), func(t *testing.T) {
@@ -159,7 +177,7 @@ func TestDurationValidation(t *testing.T) {
 	}
 	filesystem, block := SharedStorageVolumeModeFilesystem, SharedStorageVolumeModeBlock
 	for _, mode := range []*SharedStorageVolumeModeType{nil, &filesystem, &block} {
-		for _, field := range []string{outageGraceField, recoveryPeriodField} {
+		for _, field := range []string{outageGraceField, recoveryPeriodField, peerCordonField, peerOOSField} {
 			spec := StorageBasedRemediationConfigSpec{SharedStorageVolumeMode: mode, SharedStorageClass: testStorageClass}
 			setDurationField(&spec, field, &metav1.Duration{Duration: time.Minute})
 			if err := spec.ValidateAll(); err == nil || !strings.Contains(err.Error(), field) {
@@ -177,11 +195,15 @@ func setDurationField(spec *StorageBasedRemediationConfigSpec, field string, val
 		spec.TotalOutageGracePeriod = value
 	case recoveryPeriodField:
 		spec.AutonomousRebootRecoveryPeriod = value
+	case peerCordonField:
+		spec.PeerCordonDelay = value
+	case peerOOSField:
+		spec.PeerOOSDelay = value
 	}
 }
 
 func TestConfigDurationJSONAndDeepCopy(t *testing.T) {
-	for _, field := range []string{ioTimeoutField, outageGraceField, recoveryPeriodField} {
+	for _, field := range []string{ioTimeoutField, outageGraceField, recoveryPeriodField, peerCordonField, peerOOSField} {
 		var spec StorageBasedRemediationConfigSpec
 		if err := json.Unmarshal([]byte(`{"`+field+`":"invalid"}`), &spec); err == nil {
 			t.Errorf("decoded malformed %s", field)
@@ -204,14 +226,76 @@ func TestConfigDurationJSONAndDeepCopy(t *testing.T) {
 		IOTimeout:                      &metav1.Duration{Duration: time.Second},
 		TotalOutageGracePeriod:         &metav1.Duration{Duration: time.Minute},
 		AutonomousRebootRecoveryPeriod: &metav1.Duration{Duration: 5 * time.Minute},
+		PeerCordonDelay:                &metav1.Duration{Duration: 3 * time.Second},
+		PeerOOSDelay:                   &metav1.Duration{Duration: time.Minute},
 	}
 	copy := original.DeepCopy()
 	copy.IOTimeout.Duration++
 	copy.TotalOutageGracePeriod.Duration++
 	copy.AutonomousRebootRecoveryPeriod.Duration++
+	copy.PeerCordonDelay.Duration++
+	copy.PeerOOSDelay.Duration++
 	if original.IOTimeout.Duration != time.Second || original.TotalOutageGracePeriod.Duration != time.Minute ||
-		original.AutonomousRebootRecoveryPeriod.Duration != 5*time.Minute {
+		original.AutonomousRebootRecoveryPeriod.Duration != 5*time.Minute ||
+		original.PeerCordonDelay.Duration != 3*time.Second || original.PeerOOSDelay.Duration != time.Minute {
 		t.Fatal("deepcopy shares duration pointers")
+	}
+}
+
+func TestBootUnitAndWatcherValidation(t *testing.T) {
+	perNode := SharedStorageVolumeModeBlockPerNode
+	enabled, disabled := true, false
+	zero, one := int32(0), int32(1)
+	for _, tc := range []struct {
+		name  string
+		spec  StorageBasedRemediationConfigSpec
+		field string
+	}{
+		{"defaults", StorageBasedRemediationConfigSpec{}, ""},
+		{"explicit false", StorageBasedRemediationConfigSpec{BootUnitEnabled: &disabled}, ""},
+		{"enabled without timeout", StorageBasedRemediationConfigSpec{BootUnitEnabled: &enabled}, "bootUnitTimeout"},
+		{"enabled", StorageBasedRemediationConfigSpec{BootUnitEnabled: &enabled, BootUnitTimeout: &metav1.Duration{Duration: time.Minute}}, ""},
+		{"disabled with timeout", StorageBasedRemediationConfigSpec{BootUnitEnabled: &disabled, BootUnitTimeout: &metav1.Duration{Duration: time.Minute}}, ""},
+		{"zero timeout", StorageBasedRemediationConfigSpec{BootUnitEnabled: &disabled, BootUnitTimeout: &metav1.Duration{}}, "bootUnitTimeout"},
+		{"negative timeout", StorageBasedRemediationConfigSpec{BootUnitTimeout: &metav1.Duration{Duration: -time.Second}}, "bootUnitTimeout"},
+		{"zero group", StorageBasedRemediationConfigSpec{WatcherGroupSize: &zero}, "watcherGroupSize"},
+		{"positive group", StorageBasedRemediationConfigSpec{WatcherGroupSize: &one}, ""},
+		{"empty labels", StorageBasedRemediationConfigSpec{WatcherGroupLabels: []string{}}, ""},
+		{"valid labels", StorageBasedRemediationConfigSpec{WatcherGroupLabels: []string{"example.com/rack", "hostname"}}, ""},
+		{"duplicate labels", StorageBasedRemediationConfigSpec{WatcherGroupLabels: []string{"example.com/rack", "example.com/rack"}}, "watcherGroupLabels"},
+		{"invalid label", StorageBasedRemediationConfigSpec{WatcherGroupLabels: []string{"invalid key"}}, "watcherGroupLabels"},
+		{"long prefix", StorageBasedRemediationConfigSpec{WatcherGroupLabels: []string{strings.Repeat("a.", 127) + "a/rack"}}, "watcherGroupLabels"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.spec.SharedStorageVolumeMode, tc.spec.SharedStorageClass = &perNode, testStorageClass
+			err := tc.spec.ValidateAll()
+			if (err != nil) != (tc.field != "") || (err != nil && !strings.Contains(err.Error(), tc.field)) {
+				t.Fatalf("ValidateAll() = %v, want field %q", err, tc.field)
+			}
+		})
+	}
+	filesystem, block := SharedStorageVolumeModeFilesystem, SharedStorageVolumeModeBlock
+	for _, mode := range []*SharedStorageVolumeModeType{nil, &filesystem, &block} {
+		for _, tc := range []struct {
+			field string
+			spec  StorageBasedRemediationConfigSpec
+		}{
+			{"bootUnitEnabled", StorageBasedRemediationConfigSpec{BootUnitEnabled: &disabled}},
+			{"bootUnitTimeout", StorageBasedRemediationConfigSpec{BootUnitTimeout: &metav1.Duration{Duration: time.Minute}}},
+			{"watcherGroupSize", StorageBasedRemediationConfigSpec{WatcherGroupSize: &one}},
+			{"watcherGroupLabels", StorageBasedRemediationConfigSpec{WatcherGroupLabels: []string{}}},
+		} {
+			tc.spec.SharedStorageVolumeMode, tc.spec.SharedStorageClass = mode, testStorageClass
+			if err := tc.spec.ValidateAll(); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Errorf("expected applicability error for %s, got %v", tc.field, err)
+			}
+		}
+	}
+	spec := StorageBasedRemediationConfigSpec{SharedStorageVolumeMode: &perNode}
+	before := spec.DeepCopy()
+	if spec.GetBootUnitEnabled() || spec.GetBootUnitTimeout() != 0 || spec.GetWatcherGroupSize() != 16 ||
+		len(spec.GetWatcherGroupLabels()) != 0 || !reflect.DeepEqual(&spec, before) {
+		t.Fatal("boot or watcher defaults changed the receiver or returned incorrect values")
 	}
 }
 
