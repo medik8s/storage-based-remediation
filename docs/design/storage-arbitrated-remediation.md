@@ -86,7 +86,7 @@ These rows describe BlockPerNode with `spec.detectOnlyMode` omitted or `Disabled
 | 12 | API or storage recovers after the reboot decision | The agent continues the reboot it chose. If possible, it keeps the original request identities and boot ID in the host journal. A peer still applies OOS at its deadline while the CR remains active. NHC requests CR deletion after sustained health. | If deletion starts before the target chooses a reboot, the target waits. Peers release restrictions under Section 5.9. A reboot already chosen can still occur. |
 | 13 | Different nodes require different StorageClasses | Deferred. Each participating node uses the selected probe StorageClass. | Supporting separate classes requires node-group selection and assignment rules. |
 | 14 | One node uses several storage backends | Deferred. The agent tests one backend and reports its health. | Supporting several probes requires a rule for combining their results. |
-| 15 | Stuck or terminating workload Pod | A peer waits five minutes after it confirms OOS and saves `status.oosConfirmedAt`. It checks Pods, VMIs, and VolumeAttachments during that period. It reports policy success after the full wait if the CR remains active and OOS is present. On deletion, it releases only the restrictions SBR owns for that CR. | Workload finalizers do not block CR deletion. Workloads can remain on the target or fail to start elsewhere. |
+| 15 | Stuck or terminating workload Pod | After confirming OOS, a peer checks Pods, VMIs, and VolumeAttachments. It reports success when a complete check finds no relevant objects or five minutes elapse after `status.oosConfirmedAt`. The request must still be active with the exact taint present. On deletion, it releases only the restrictions SBR owns for that CR. | Workload finalizers do not block CR deletion. Workloads can remain on the target or fail to start elsewhere. |
 | 16 | Host journal unavailable or recovered | The agent reads `status.beforeBootID` and a matching host journal entry to check whether the original boot ended. It attempts at most three CR writes before trying the journal write. It reboots even if both records cannot be written. | Journal failure alone does not trigger a reboot. If neither original boot record survives, the same CR can cause another reboot. |
 | 17 | Repeated remediation during persistent failure | The oldest eligible CR controls the Node. Later CRs wait until it disappears, including throughout its cleanup. A later CR can require another reboot. Valid history limits the agent to one autonomous attempt per outage. | A pending CR can wait indefinitely. Each request has its own acceptance time. Storage recovery can permit another autonomous attempt under Section 5.6. |
 
@@ -150,7 +150,7 @@ Node 1 loses storage access but can still reach the API. Node 2 remains healthy 
 3. The target on Node 1 cordons its Node and confirms the Node update. It sets `Accepted=True` on the CR. It preserves a condition that a peer already wrote.
 4. The target checks `status.beforeBootID` and its matching journal entry. It follows Section 5.7 to record the original boot ID and request a reboot. It reboots even if all three CR writes and the journal write fail.
 5. A peer on Node 2 waits until `Accepted.lastTransitionTime + spec.peerOOSDelay`. It then applies OOS without checking a boot ID. The default delay is 60 seconds. If Node 1 never accepts, the peer cordons and accepts after the default three-second creation delay.
-6. The peer saves `status.oosConfirmedAt` after confirming OOS. It waits five minutes before reporting success. Kubernetes and workload controllers process workload removal and volume detach. The peer reports remaining resources or incomplete checks on the CR.
+6. The peer saves `status.oosConfirmedAt` after confirming OOS. Kubernetes and workload controllers process workload removal and volume detach. The peer reports success when a complete check finds no relevant objects or the five-minute deadline expires. The peer reports remaining resources or incomplete checks on the CR.
 7. NHC requests CR deletion when its health policy permits it. The peer stops new taint operations and observation scans for that CR. It removes only the restrictions SBR owns. It preserves restrictions another actor added. It removes the finalizer after confirming release, without waiting for a reboot or workload removal.
 
 #### Example: The local agent reboots autonomously
@@ -677,7 +677,7 @@ Add optional BlockPerNode fields to [remediation status](../../api/v1alpha1/stor
 | `status.nodeUID` | The first SBR reconciler writes the UID of the live Node it finds under the target name. | Both reconcilers check the live Node UID before acting. |
 | `status.configUID` | The first SBR reconciler writes the UID of the applicable SBR configuration. | Both reconcilers verify the configuration and read its fixed delays. |
 | `status.beforeBootID` | The target alone writes the original kernel boot ID under Section 5.7. Every peer preserves the field. | The target checks whether the boot already ended. |
-| `status.oosConfirmedAt` | A peer writes the first recorded time it confirmed that the exact OOS taint was present for this request. | Peers use that time throughout the five-minute workload observation period. |
+| `status.oosConfirmedAt` | A peer writes the first recorded time it confirmed that the exact OOS taint was present for this request. | Peers use that time to calculate the deadline for checking workloads and attachments. |
 
 The proposed fields extend the existing status type. Other existing fields are omitted:
 
@@ -696,13 +696,13 @@ type StorageBasedRemediationStatus struct {
 | Type in `status.conditions` | Value | Writer and reason |
 |---|---|---|
 | `Accepted` | `True` | The target writes `TargetConfirmedCordon` or a peer writes `PeerConfirmedCordon` after confirming the cordon. The first successful transition fixes `lastTransitionTime`. |
-| `FencingSucceeded` | `True` | The peer writes `OutOfServiceWaitCompleted` when the five-minute wait completes. |
-| `Succeeded` | `True` | The peer writes `OutOfServiceWaitCompleted` in the same terminal update. NHC uses this condition during escalation. |
-| `Ready` | `True` | The peer writes `OutOfServiceWaitCompleted` in the same terminal update. |
-| `Processing` | `False` | The peer writes `OutOfServiceWaitCompleted` in the same terminal update. |
-| `FencingInProgress` | `False` | The peer writes `OutOfServiceWaitCompleted` in the same terminal update. |
+| `FencingSucceeded` | `True` | The peer writes `WorkloadCleanupObserved` for early completion or `OutOfServiceWaitCompleted` at the deadline. |
+| `Succeeded` | `True` | The peer writes the same reason as `FencingSucceeded`. NHC uses this condition during escalation. |
+| `Ready` | `True` | The peer writes the same reason as `FencingSucceeded`. |
+| `Processing` | `False` | The peer writes the same reason as `FencingSucceeded`. |
+| `FencingInProgress` | `False` | The peer writes the same reason as `FencingSucceeded`. |
 
-The peer writes the five terminal conditions together only while the request is active and the matching taint is present. Their values report that SBR completed the timed OOS policy. The host can still be running. Pods, virtual machine instances, or attachments can remain. `Accepted` retains its first reason and timestamp when the target later acts on a peer-accepted request.
+The peer writes the five terminal conditions together only while the request is active and the matching taint is present. Their values report that SBR completed the OOS policy. The host can still be running. Pods, virtual machine instances, or attachments can remain. `Accepted` retains its first reason and timestamp when the target later acts on a peer-accepted request.
 
 If an API response is lost, read the live object before retrying the same request UID. Do not apply the change twice.
 
@@ -712,7 +712,7 @@ If an API response is lost, read the live object before retrying the same reques
 
 The target cordons its own Node, confirms the cordon, and sets `Accepted=True` on the active CR before choosing a reboot. If the CR remains unaccepted, a peer can cordon and accept it after the configured delay. The peer adds the OutOfService taint after the acceptance delay. Kubernetes and workload controllers then process workload removal and volume detach.
 
-The peer reports policy success five minutes after it confirms the taint. This success does not prove that all workloads stopped or moved. When the CR is deleted, the peer removes only the scheduling restrictions that SBR owns for that request. It can finish CR deletion while workloads or attachments remain.
+After confirming the taint, the peer reports success when a complete check finds no relevant workloads or attachments, or when the five-minute deadline expires. This success does not prove that all workloads stopped or moved. When the CR is deleted, the peer removes only the scheduling restrictions that SBR owns for that request. It can finish CR deletion while workloads or attachments remain.
 
 #### Technical details
 
@@ -765,7 +765,7 @@ Storage recovery does not end the policy of an active eligible CR. NHC can reque
 
 ##### Apply one cleanup observation window
 
-Write the confirmation time to `status.oosConfirmedAt` only if the field is empty. After a conflict or a lost response, read the live CR and preserve any saved value. If the first peer stopped before saving a time, its replacement confirms the live taint and saves its own confirmation time. Peers measure the full five minutes from the saved time.
+Write the confirmation time to `status.oosConfirmedAt` only if the field is empty. After a conflict or a lost response, read the live CR and preserve any saved value. If the first peer stopped before saving a time, its replacement confirms the live taint and saves its own confirmation time. The deadline is five minutes after the saved time.
 
 While the peer can still apply OutOfService, keep failed or unconfirmed taint writes pending. The five-minute window limits only checks after confirmation. Limit the duration of each workload list so a scan cannot delay CR deletion.
 
@@ -782,21 +782,21 @@ Exclude only SBR agent Pods whose identities the peer can check. Check their nam
 
 Give the SBR agent Pods a permanent OutOfService NoExecute toleration. Do not set tolerationSeconds. Other deletion or detach paths can still affect them.
 
-A complete empty list is valid. Continue the full five-minute wait even if all applicable lists are empty on the first check.
+End observation as soon as one complete check finds no relevant Pods, VMIs, or VolumeAttachments. This includes the first check after OOS confirmation. If any relevant object remains or any applicable list is incomplete, repeat the checks until the deadline.
 
-The lists can represent different points in time. At the deadline, the peer checks the live CR, target Node UID, and exact taint.
+The lists can represent different points in time. Before either success update, the peer checks that the live CR still controls the request and has no deletion timestamp. It verifies the original Node and configuration UIDs. It confirms that detect-only mode is disabled and the original Node carries the exact taint.
 
 ##### Report policy success and process deletion
 
 Report known remaining resources in a Kubernetes Event on this CR with reason `WorkloadsRemain`. Report incomplete checks with reason `WorkloadObservationIncomplete`. Identify the affected resource kinds and counts that the peer could establish. Report both facts if both apply.
 
-For an active CR, the peer reports success after the full five-minute wait with the matching taint present. Use the existing success conditions `FencingSucceeded=True`, `Succeeded=True`, `Ready=True`, `Processing=False`, and `FencingInProgress=False`. The peer writes all five conditions together with reason `OutOfServiceWaitCompleted`. These conditions report the CR's policy result. The target may still be running and its health is a separate check.
+If a complete check finds no relevant objects before the deadline, the peer uses reason `WorkloadCleanupObserved`. At expiry, the peer uses `OutOfServiceWaitCompleted`. Use the existing success conditions `FencingSucceeded=True`, `Succeeded=True`, `Ready=True`, `Processing=False`, and `FencingInProgress=False`. The peer writes all five conditions together with the same reason. A later peer preserves the recorded result. These conditions report the CR's policy result. The target may still be running and its health is a separate check.
 
 Workloads that remain or an incomplete observation do not extend the wait. If the taint was removed, restore it before reporting success. Keep the original `status.oosConfirmedAt`.
 
 The current [shared-storage success handler](../../internal/controller/storagebasedremediation_controller.go) sets success conditions, and its reconciler can return early. Keep that behavior for existing modes. In BlockPerNode, keep watching the Node after success. The peer can restore a removed restriction or release it when the CR is deleted.
 
-When a peer observes `metadata.deletionTimestamp`, it stops new OOS operations and workload checks for that CR. It releases the request's restrictions without waiting for the five-minute deadline, workload removal, or a host reboot. A reboot the target already chose can still occur.
+When a peer observes `metadata.deletionTimestamp`, it stops new OOS operations and workload checks for that CR. It proceeds directly to release without publishing a new success result. It releases the request's restrictions without waiting for the five-minute deadline, workload removal, or a host reboot. A reboot the target already chose can still occur.
 
 NHC requests deletion after health recovery, subject to its healthyDelay policy. It does not use FencingSucceeded to trigger deletion. It uses Succeeded during escalation. It can advance on its own timeout while the Node remains unhealthy. When no shared coordination exists, do not configure another provider to act concurrently. See [NHC escalation](https://github.com/medik8s/node-healthcheck-operator/blob/dc02045b23a8a0d091116a4f4d679d26e9ef3004/internal/controller/nodehealthcheck_controller.go) and [NHC deletion](https://github.com/medik8s/node-healthcheck-operator/blob/dc02045b23a8a0d091116a4f4d679d26e9ef3004/internal/controller/resources/manager.go).
 
@@ -900,7 +900,7 @@ During deletion, peers remove the restrictions owned by that CR under Section 5.
 
 A zero healthyDelay lets NHC request immediate deletion. A negative value disables NHC's automatic deletion under the reviewed contract. In that configuration, success alone does not cause NHC to delete the CR or cause the peer to remove its restrictions.
 
-Peers measure `spec.peerOOSDelay` from the first `Accepted=True` transition in CR status. They preserve its `lastTransitionTime` when the target later confirms acceptance. Peers add OutOfService without checking a boot ID. Five minutes after the first saved taint confirmation, they report the success conditions under Section 5.9.
+Peers measure `spec.peerOOSDelay` from the first `Accepted=True` transition in CR status. They preserve its `lastTransitionTime` when the target later confirms acceptance. Peers add OutOfService without checking a boot ID. After confirming the taint, peers report success under the workload observation rules in Section 5.9.
 
 With detect-only mode disabled, SBR continues processing an active CR when NHC pauses new requests or adds `remediation.medik8s.io/nhc-timed-out`. NHC cannot cancel an existing request through those controls. CR deletion starts release under Section 5.9. Configuration deletion stops new actions and starts release under Section 5.4. A reboot already chosen can still occur.
 
@@ -1038,7 +1038,7 @@ The peer can add the OutOfService taint while the target runs in its original bo
 
 The optional boot gate delays kubelet until its local deadline. It is disabled by default. It lets kubelet start when the deadline expires, even if it cannot reach the API or workload removal remains unconfirmed. The peer uses its own deadline to decide when to add the OutOfService taint. If journal data is lost, the service can miss a delay it would otherwise apply. The policy accepts these limits.
 
-A changed boot ID can show that a specific boot ended. The cleanup deadline ends the peer's workload and attachment checks for the CR. `FencingSucceeded=True` means the peer confirmed OutOfService and completed the five-minute observation period under Section 5.9. Workloads can still run or restart after any of these events.
+A changed boot ID can show that a specific boot ended. `FencingSucceeded=True` means the peer confirmed OutOfService and either observed complete cleanup or reached the observation deadline in Section 5.9. Workloads can still run or restart after any of these events.
 
 Pods can remain Terminating after the peer adds the OutOfService taint to a Ready Node. Workloads with matching tolerations, static workloads, finalizers, and storage controllers can prevent removal or detach. SBR leaves workload deletion to the Kubernetes and KubeVirt controllers, and volume detach to the storage controllers.
 
@@ -1189,10 +1189,11 @@ Use API and controller tests for object writes and conflicts. Use real hosts and
 - Use a controllable clock for the default delays. With creation at `t=0` and peer acceptance at `t=3s`, the earliest OOS is `t=63s`. Delay peer availability and check that the actual acceptance time controls OOS. With target acceptance at `t=1s`, the earliest OOS is `t=61s`.
 - Keep the target offline or powered off. Check that the peer adds OOS without reading a boot ID. Restore storage during the wait. Verify the peer still adds OOS while the CR is active. Delete the CR before the deadline and verify release instead.
 - Exercise at least two peers. Restart them before OOS, after a successful Node write with a lost response, and after saving `status.oosConfirmedAt`. Verify that the first durably recorded confirmation time survives. An existing exact taint can qualify without changing its owner.
-- Check a complete empty workload list immediately after OOS. All five terminal values must wait the full five minutes. Test remaining Pods, VMIs, and attachments, failed lists, incomplete pages, and missing optional KubeVirt APIs. Verify `WorkloadsRemain` and `WorkloadObservationIncomplete` with the affected kinds and known counts. Confirm the terminal reason `OutOfServiceWaitCompleted` and verify that SBR deletes no workloads.
+- Return complete empty lists on the first check after OOS. Check that the peer immediately writes all five terminal conditions with reason `WorkloadCleanupObserved`. Repeat with a VolumeAttachment that remains after the last Pod disappears. Require early success only after the attachment disappears and all applicable lists are complete.
+- Keep a relevant Pod, VMI, or attachment through the deadline. Repeat with a failed list or incomplete page. Check that the peer waits until expiry and writes all five terminal conditions with reason `OutOfServiceWaitCompleted`. Verify `WorkloadsRemain` and `WorkloadObservationIncomplete` with the affected kinds and known counts. Check that confirmed absence of the optional KubeVirt API permits a complete check. Verify that SBR deletes no workloads.
 - Remove an SBR restriction during an active CR. Verify restoration and preservation of the OOS confirmation time. Supply the same taint key and effect with another value. Verify that SBR preserves the entry, reports the conflict, and waits for the exact taint before success.
 - Set an administrator's cordon or OOS before CR creation. Repeat after creation but before SBR acts. Test SBR adding only one restriction. Verify that ownership and the restriction change in the same Node write. Release only the owned restriction. Preserve unrelated annotations and taints.
-- Delete the CR before acceptance, during the OOS delay, during workload observation, and after terminal success. An absent original Node permits finalizer removal. An API error must not stand in for confirmed absence.
+- Delete the CR before acceptance, during the OOS delay, during workload observation, and after terminal success. During observation, check that the peer starts release immediately and skips the success update. An absent original Node permits finalizer removal. An API error must not stand in for confirmed absence.
 - Race deletion and a late Node write. Force finalizer removal. Verify that a peer checks the owner UID against live CRs and removes the orphaned restriction. A differently owned restriction or a replacement Node remains intact. Verify that malformed ownership requires inspection.
 - Create CRs in different namespaces for the same Node. Force equal creation timestamps and select the smaller UID. Retain A indefinitely, then delete it. B waits through A's release. B's peer can accept immediately if B's creation delay has elapsed.
 - Enable detect-only mode before CR creation. Let the peer cordon deadline pass. Verify that the OOS delay never starts. Check that neither the target nor a peer cordons the Node, accepts the CR, or adds OOS. Check that the target continues monitoring and defers the requested reboot.
@@ -1279,7 +1280,7 @@ A **remediation CR** is a `StorageBasedRemediation` resource. An **SBR config CR
 | Attempt | One requested or autonomous reboot operation. The target uses the CR UID for a requested attempt and a locally generated ID for an autonomous attempt. |
 | Current reboot request | The oldest eligible CR for the target Node. Later requests wait until it disappears. Deletion permits only release of its restrictions. |
 | Saved scheduling restrictions | The Node annotation `sbr.medik8s.io/remediation-owner` identifies which CR caused SBR to add each cordon or OOS restriction. |
-| Cleanup observation | After confirming OOS, a peer checks Pods, VMIs, and VolumeAttachments for the target. It waits five minutes from `status.oosConfirmedAt` before writing success conditions. |
+| Cleanup observation | After confirming OOS, a peer checks Pods, VMIs, and VolumeAttachments for the target. It reports success when a complete check finds no relevant objects or five minutes elapse from `status.oosConfirmedAt`. |
 | Rejoin | During CR deletion, the peer removes only the cordon and taint that SBR owns for that CR. The optional boot service uses its own deadline. |
 | Autonomous reboot count and limit | If valid history shows that the agent already chose an autonomous reboot for the outage, it cannot choose another during that outage. With Unknown history, fresh failure checks and total-outage grace can permit another reboot. A requested reboot does not change this count. |
 | Outage period | An interval without sustained storage recovery. If history shows that the agent already chose an autonomous reboot, it cannot choose another until storage recovers for the configured period. API recovery does not end the interval. |
@@ -1288,4 +1289,4 @@ A **remediation CR** is a `StorageBasedRemediation` resource. An **SBR config CR
 | Boot unit or gate | Optional host service controlled by `bootUnitEnabled` and `bootUnitTimeout`. It delays kubelet after a recognized autonomous reboot and defaults to disabled. |
 | Held | The host service prevents kubelet from starting. It lets kubelet start when the local deadline expires, even if the API is unavailable or workload removal is unconfirmed. |
 
-The target confirms its cordon and writes `Accepted=True` on the CR before choosing a requested reboot. A peer can accept for an unavailable target. The peer adds OOS after the acceptance delay without checking the boot ID. It waits five minutes after confirming OOS before writing success conditions. Workloads can still run or restart after success.
+The target confirms its cordon and writes `Accepted=True` on the CR before choosing a requested reboot. A peer can accept for an unavailable target. The peer adds OOS after the acceptance delay without checking the boot ID. After confirming OOS, it reports success when a complete check finds no relevant objects or the five-minute deadline expires. Workloads can still run or restart after success.
