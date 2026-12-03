@@ -463,6 +463,23 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	return requeue, discoveryErr
 }
 
+// ensureAgentDaemonSet creates or updates the BlockPerNode producer workload.
+// The shared-mode reconcile path is bypassed for BlockPerNode, so this is the
+// only place that provisions the agent DaemonSet the watcher discovers.
+func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSet(ctx context.Context, config *api.StorageBasedRemediationConfig, image string) (*appsv1.DaemonSet, error) {
+	desired := r.buildDaemonSet(config, image)
+	actual := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, actual, func() error {
+		actual.Spec = desired.Spec
+		actual.Labels = desired.Labels
+		actual.Annotations = desired.Annotations
+		return controllerutil.SetControllerReference(config, actual, r.Scheme)
+	}); err != nil {
+		return nil, err
+	}
+	return actual, nil
+}
+
 // producerDaemonSet discovers the future agent workload without provisioning it.
 func (r *StorageBasedRemediationConfigReconciler) producerDaemonSet(ctx context.Context, config *api.StorageBasedRemediationConfig) (*appsv1.DaemonSet, error) {
 	daemon := &appsv1.DaemonSet{}
