@@ -8,6 +8,8 @@
 
 Contributors: Daniel Froehlich ([@DanielFroehlich](https://github.com/DanielFroehlich)), Wesley Hayutin ([@weshayutin](https://github.com/weshayutin)), Pranav Gaikwad ([@pranavgaikwad](https://github.com/pranavgaikwad)), and Michal Pryc ([@mpryc](https://github.com/mpryc)).
 
+The Medik8s `.github` repository stores the [organization design copy](https://github.com/medik8s/.github/blob/ea36274d4435a9d7b14806a283a90b34f894d942/designs/storage-based-remediation/0000-storage-arbitrated-remediation.md).
+
 ## Index
 
 - [1. Introduction](#1-introduction)
