@@ -72,47 +72,17 @@ spec:
               Status reports the authoritative Node record. Status does not authorize execution.
             properties:
               beforeBootID:
+                description: BeforeBootID records the original kernel boot ID. Only
+                  the target writes it. Every peer preserves it.
                 minLength: 1
                 type: string
-              bootObservation:
-                description: BootObservation reports a boot change separately from
-                  execution and does not establish its cause.
-                enum:
-                - AcceptedBootEnded
-                - BootObserved
-                - EvidenceUnavailable
-                type: string
-              cleanup:
-                properties:
-                  deadline:
-                    description: Deadline cannot change after its initial assignment.
-                    format: date-time
-                    type: string
-                  outOfServiceApplied:
-                    description: OutOfServiceApplied records confirmed application.
-                      Elapsed time does not establish application.
-                    type: boolean
-                  phase:
-                    enum:
-                    - Pending
-                    - Observing
-                    - Completed
-                    - Incomplete
-                    - Unknown
-                    - Skipped
-                    type: string
-                  reason:
-                    type: string
-                  startedAt:
-                    format: date-time
-                    type: string
-                type: object
               conditions:
                 description: |-
                   Conditions represent the latest available observations of the remediation's current state.
-                  Known types include LeadershipAcquired, FencingInProgress, FencingSucceeded, Ready,
+                  Known types include LeadershipAcquired, Accepted, FencingInProgress, FencingSucceeded, Ready,
                   Processing, and Succeeded. Processing and Succeeded are the standard medik8s conditions
                   used by NHC for escalating remediations.
+                  BlockPerNode peers write FencingSucceeded=True, Succeeded=True, Ready=True, Processing=False, and FencingInProgress=False together.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -172,52 +142,20 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               configUID:
-                description: |-
-                  UID is a type that holds unique ID values, including UUIDs.  Because we
-                  don't ONLY use UUIDs, this is an alias to string.  Being a type captures
-                  intent and helps make sure that UIDs and names do not get conflated.
+                description: ConfigUID binds the request to its applicable configuration.
+                  The first reconciler writes it. Both reconcilers preserve it.
                 minLength: 1
-                type: string
-              executionPhase:
-                enum:
-                - Offered
-                - Accepted
-                - Cancelled
-                - Superseded
-                - BootEnded
                 type: string
               nodeUID:
+                description: NodeUID binds the request to the live target Node. The
+                  first reconciler writes it. Both reconcilers preserve it.
+                minLength: 1
+                type: string
+              oosConfirmedAt:
                 description: |-
-                  UID is a type that holds unique ID values, including UUIDs.  Because we
-                  don't ONLY use UUIDs, this is an alias to string.  Being a type captures
-                  intent and helps make sure that UIDs and names do not get conflated.
-                minLength: 1
-                type: string
-              observedBootID:
-                type: string
-              offeredAt:
-                description: OfferedAt records the fixed offer time saved in the Node
-                  annotation.
+                  OOSConfirmedAt records the first peer confirmation of this request's exact OutOfService taint.
+                  Peers preserve this time throughout the five-minute wait. The value cannot change or be removed after assignment.
                 format: date-time
-                type: string
-              policy:
-                description: Policy records the fixed OutOfService policy for this
-                  request.
-                enum:
-                - OnTimeout
-                - OnReboot
-                type: string
-              rebootDeadline:
-                description: RebootDeadline records the fixed deadline saved in the
-                  Node annotation.
-                format: date-time
-                type: string
-              restrictionsReleased:
-                description: RestrictionsReleased describes this CR's restrictions.
-                  It does not establish Node schedulability.
-                type: boolean
-              volumeMode:
-                minLength: 1
                 type: string
             type: object
         type: object
@@ -228,25 +166,12 @@ spec:
         - message: configUID cannot change or be removed
           rule: '!has(oldSelf.status) || !has(oldSelf.status.configUID) || (has(self.status)
             && has(self.status.configUID) && self.status.configUID == oldSelf.status.configUID)'
-        - message: volumeMode cannot change or be removed
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.volumeMode) || (has(self.status)
-            && has(self.status.volumeMode) && self.status.volumeMode == oldSelf.status.volumeMode)'
         - message: beforeBootID cannot change or be removed
           rule: '!has(oldSelf.status) || !has(oldSelf.status.beforeBootID) || (has(self.status)
             && has(self.status.beforeBootID) && self.status.beforeBootID == oldSelf.status.beforeBootID)'
-        - message: cleanup.deadline cannot change or be removed
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.cleanup) || !has(oldSelf.status.cleanup.deadline)
-            || (has(self.status) && has(self.status.cleanup) && has(self.status.cleanup.deadline)
-            && self.status.cleanup.deadline == oldSelf.status.cleanup.deadline)'
-        - message: policy cannot change or be removed
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.policy) || (has(self.status)
-            && has(self.status.policy) && self.status.policy == oldSelf.status.policy)'
-        - message: offeredAt cannot change or be removed
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.offeredAt) || (has(self.status)
-            && has(self.status.offeredAt) && self.status.offeredAt == oldSelf.status.offeredAt)'
-        - message: rebootDeadline cannot change or be removed
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.rebootDeadline) || (has(self.status)
-            && has(self.status.rebootDeadline) && self.status.rebootDeadline == oldSelf.status.rebootDeadline)'
+        - message: oosConfirmedAt cannot change or be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.oosConfirmedAt) || (has(self.status)
+            && has(self.status.oosConfirmedAt) && self.status.oosConfirmedAt == oldSelf.status.oosConfirmedAt)'
     served: true
     storage: true
     subresources:

@@ -29,6 +29,8 @@ type SBRRemediationConditionType string
 const (
 	// SBRRemediationConditionLeadershipAcquired indicates whether the operator has acquired leadership for fencing
 	SBRRemediationConditionLeadershipAcquired SBRRemediationConditionType = "LeadershipAcquired"
+	// SBRRemediationConditionAccepted records confirmed BlockPerNode cordon with TargetConfirmedCordon or PeerConfirmedCordon.
+	SBRRemediationConditionAccepted SBRRemediationConditionType = "Accepted"
 	// SBRRemediationConditionFencingInProgress indicates whether fencing is currently in progress
 	SBRRemediationConditionFencingInProgress SBRRemediationConditionType = "FencingInProgress"
 	// SBRRemediationConditionFencingSucceeded indicates whether fencing completed successfully
@@ -69,49 +71,30 @@ type StorageBasedRemediationSpec struct {
 // StorageBasedRemediationStatus defines the observed state of StorageBasedRemediation.
 // Status reports the authoritative Node record. Status does not authorize execution.
 type StorageBasedRemediationStatus struct {
+	// NodeUID binds the request to the live target Node. The first reconciler writes it. Both reconcilers preserve it.
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	NodeUID types.UID `json:"nodeUID,omitempty"`
+	// ConfigUID binds the request to its applicable configuration. The first reconciler writes it. Both reconcilers preserve it.
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	ConfigUID types.UID `json:"configUID,omitempty"`
-	// +kubebuilder:validation:MinLength=1
-	// +optional
-	VolumeMode string `json:"volumeMode,omitempty"`
+	// BeforeBootID records the original kernel boot ID. Only the target writes it. Every peer preserves it.
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	BeforeBootID string `json:"beforeBootID,omitempty"`
-	// +kubebuilder:validation:Enum=Offered;Accepted;Cancelled;Superseded;BootEnded
+	// OOSConfirmedAt records the first peer confirmation of this request's exact OutOfService taint.
+	// Peers preserve this time throughout the five-minute wait. The value cannot change or be removed after assignment.
 	// +optional
-	ExecutionPhase string `json:"executionPhase,omitempty"`
-	// +optional
-	ObservedBootID string `json:"observedBootID,omitempty"`
-	// BootObservation reports a boot change separately from execution and does not establish its cause.
-	// +kubebuilder:validation:Enum=AcceptedBootEnded;BootObserved;EvidenceUnavailable
-	// +optional
-	BootObservation string `json:"bootObservation,omitempty"`
-	// Policy records the fixed OutOfService policy for this request.
-	// +kubebuilder:validation:Enum=OnTimeout;OnReboot
-	// +optional
-	Policy string `json:"policy,omitempty"`
-	// OfferedAt records the fixed offer time saved in the Node annotation.
-	// +optional
-	OfferedAt *metav1.Time `json:"offeredAt,omitempty"`
-	// RebootDeadline records the fixed deadline saved in the Node annotation.
-	// +optional
-	RebootDeadline *metav1.Time `json:"rebootDeadline,omitempty"`
-	// +optional
-	Cleanup *CleanupStatus `json:"cleanup,omitempty"`
-	// RestrictionsReleased describes this CR's restrictions. It does not establish Node schedulability.
-	// +optional
-	RestrictionsReleased bool `json:"restrictionsReleased,omitempty"`
+	OOSConfirmedAt *metav1.Time `json:"oosConfirmedAt,omitempty"`
 
 	// Conditions represent the latest available observations of the remediation's current state.
-	// Known types include LeadershipAcquired, FencingInProgress, FencingSucceeded, Ready,
+	// Known types include LeadershipAcquired, Accepted, FencingInProgress, FencingSucceeded, Ready,
 	// Processing, and Succeeded. Processing and Succeeded are the standard medik8s conditions
 	// used by NHC for escalating remediations.
+	// BlockPerNode peers write FencingSucceeded=True, Succeeded=True, Ready=True, Processing=False, and FencingInProgress=False together.
 	// +patchMergeKey=type
 	// +patchStrategy=merge
 	// +listType=map
@@ -119,32 +102,12 @@ type StorageBasedRemediationStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
 
-type CleanupStatus struct {
-	// +kubebuilder:validation:Enum=Pending;Observing;Completed;Incomplete;Unknown;Skipped
-	// +optional
-	Phase string `json:"phase,omitempty"`
-	// +optional
-	StartedAt *metav1.Time `json:"startedAt,omitempty"`
-	// Deadline cannot change after its initial assignment.
-	// +optional
-	Deadline *metav1.Time `json:"deadline,omitempty"`
-	// OutOfServiceApplied records confirmed application. Elapsed time does not establish application.
-	// +optional
-	OutOfServiceApplied bool `json:"outOfServiceApplied,omitempty"`
-	// +optional
-	Reason string `json:"reason,omitempty"`
-}
-
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.nodeUID) || (has(self.status) && has(self.status.nodeUID) && self.status.nodeUID == oldSelf.status.nodeUID)",message="nodeUID cannot change or be removed"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.configUID) || (has(self.status) && has(self.status.configUID) && self.status.configUID == oldSelf.status.configUID)",message="configUID cannot change or be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.volumeMode) || (has(self.status) && has(self.status.volumeMode) && self.status.volumeMode == oldSelf.status.volumeMode)",message="volumeMode cannot change or be removed"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.beforeBootID) || (has(self.status) && has(self.status.beforeBootID) && self.status.beforeBootID == oldSelf.status.beforeBootID)",message="beforeBootID cannot change or be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.cleanup) || !has(oldSelf.status.cleanup.deadline) || (has(self.status) && has(self.status.cleanup) && has(self.status.cleanup.deadline) && self.status.cleanup.deadline == oldSelf.status.cleanup.deadline)",message="cleanup.deadline cannot change or be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.policy) || (has(self.status) && has(self.status.policy) && self.status.policy == oldSelf.status.policy)",message="policy cannot change or be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.offeredAt) || (has(self.status) && has(self.status.offeredAt) && self.status.offeredAt == oldSelf.status.offeredAt)",message="offeredAt cannot change or be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.rebootDeadline) || (has(self.status) && has(self.status.rebootDeadline) && self.status.rebootDeadline == oldSelf.status.rebootDeadline)",message="rebootDeadline cannot change or be removed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.oosConfirmedAt) || (has(self.status) && has(self.status.oosConfirmedAt) && self.status.oosConfirmedAt == oldSelf.status.oosConfirmedAt)",message="oosConfirmedAt cannot change or be removed"
 // +kubebuilder:printcolumn:name="Node",type="string",JSONPath=".metadata.name"
 // +kubebuilder:printcolumn:name="Processing",type="string",JSONPath=".status.conditions[?(@.type=='Processing')].status"
 // +kubebuilder:printcolumn:name="Succeeded",type="string",JSONPath=".status.conditions[?(@.type=='Succeeded')].status"

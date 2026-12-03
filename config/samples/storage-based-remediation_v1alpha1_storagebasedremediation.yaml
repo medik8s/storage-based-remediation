@@ -9,29 +9,20 @@ metadata:
   namespace: default
 spec: {}
 
-# Illustrative status only. The operator does not implement BlockPerNode operation.
-# Status reports the authoritative Node record. It does not authorize execution.
+# API contract example only. BlockPerNode controllers require separate implementation.
+# The first reconciler writes both UIDs. Only the target writes beforeBootID.
+# A peer writes the first OOS confirmation time. All writers preserve saved values.
 # status:
 #   nodeUID: "node-uid"
 #   configUID: "config-uid"
-#   volumeMode: BlockPerNode
-#   beforeBootID: "previous-boot-id"
-#   executionPhase: BootEnded
-#   observedBootID: "current-boot-id"
-#   bootObservation: AcceptedBootEnded
-#   policy: OnTimeout
-#   offeredAt: "2026-11-06T11:59:00Z"
-#   rebootDeadline: "2026-11-06T12:00:00Z"
-#   cleanup:
-#     phase: Completed
-#     startedAt: "2026-11-06T12:00:00Z"
-#     deadline: "2026-11-06T12:05:00Z"
-#     outOfServiceApplied: true
-#     reason: "CleanupConfirmed"
-#   restrictionsReleased: true
-# restrictionsReleased describes this CR's restrictions, not Node schedulability.
-# outOfServiceApplied requires confirmed application. Elapsed time is insufficient.
-
-# A changed boot ID does not establish the reboot cause.
-# For an unaccepted request, use bootObservation: BootObserved.
-# Preserve its executionPhase, such as Cancelled or Superseded.
+#   beforeBootID: "original-boot-id"
+#   oosConfirmedAt: "2026-11-06T12:01:00Z"
+#   conditions:
+#     - type: Accepted
+#       status: "True"
+#       reason: TargetConfirmedCordon
+#       message: "The target confirmed Node.spec.unschedulable=true."
+#       lastTransitionTime: "2026-11-06T12:00:00Z"
+# A peer uses PeerConfirmedCordon after confirming the request's NoSchedule taint.
+# All consumers preserve the first Accepted reason and lastTransitionTime.
+# Policy success does not prove reboot, workload removal, or volume detach.

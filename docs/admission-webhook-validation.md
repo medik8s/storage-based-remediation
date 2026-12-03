@@ -69,22 +69,22 @@ nodeSelector:
 
 The CRD accepts Filesystem, Block, and BlockPerNode modes.
 Block and BlockPerNode require a nonempty `sharedStorageClass`.
-The CRD checks duration bounds. It limits outage, recovery, policy, boot-unit, and watcher fields to BlockPerNode.
+The CRD checks duration bounds. It limits outage, recovery, peer delay, boot-unit, and watcher fields to BlockPerNode.
 The config webhook applies matching typed checks and preserves StorageClass name checks.
 
 The webhook compares effective modes and duration values on updates.
 It permits omission and explicit Filesystem to replace each other.
 It rejects changes between distinct effective modes.
 It permits valid `ioTimeout` changes.
-It rejects changes to effective outage and recovery durations.
+It rejects changes to the effective outage grace, recovery period, and both peer delays.
 Omission and an explicit effective default can replace each other.
 Equivalent duration strings, such as `60s` and `1m`, are equal.
 
 The duration getters do not persist defaults or change the object.
 
-The new policy, boot-unit, and watcher fields are mutable.
+Both boot-unit fields and both watcher fields are mutable.
 Shared modes reject their presence, including `bootUnitEnabled: false` and an empty watcher label list.
-The policy must be `OnTimeout` or `OnReboot`. Reboot grace and boot-unit timeouts must be positive.
+Both peer delays and the boot-unit timeout must be positive. The peer delays have no additional upper limit.
 Enabling the boot unit requires an explicit timeout. A disabled unit accepts a valid timeout without using it.
 Watcher group size must be at least one. Watcher label keys must be valid and distinct.
 The CRD set list rejects duplicate keys. The item pattern checks label-key syntax and bounds the name to 63 characters.
@@ -97,7 +97,7 @@ Admission does not check whether selected Nodes have these labels.
 BlockPerNode defines the API only. The operator does not implement this mode or apply `ioTimeout` to running agents.
 See the [API contract](sbr-config-user-guide.md#storage-mode-and-duration-api) for defaults and bounds.
 
-The remediation CRD uses root CEL rules to protect assigned status identities, policy, offer time, and deadlines.
+The remediation CRD uses root CEL rules to protect `status.nodeUID`, `status.configUID`, `status.beforeBootID`, and `status.oosConfirmedAt`.
 The rules reject removal of these fields or their parent objects.
 The remediation resource does not use a webhook for these checks.
 
