@@ -1,6 +1,6 @@
 # Build the manager binary
 # podman search quay.io/konveyor/builder --list-tags --limit 200
-FROM quay.io/konveyor/builder:ubi9-latest AS builder
+FROM quay.io/konveyor/builder:ubi9-v1.26 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG OPERATOR_VERSION=""
