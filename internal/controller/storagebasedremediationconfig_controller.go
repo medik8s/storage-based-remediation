@@ -1401,6 +1401,10 @@ func (r *StorageBasedRemediationConfigReconciler) ensureServiceAccount(
 	return result, nil
 }
 
+func sharedAgentSelector(configName string) map[string]string {
+	return map[string]string{"app": "sbr-agent", "sbrconfig": configName}
+}
+
 // buildDaemonSet constructs the desired DaemonSet based on the StorageBasedRemediationConfig
 func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig, agentImage string) *appsv1.DaemonSet {
 	// Readiness gates on observable agent state only: the pre-flight sentinel (written after the
@@ -1428,12 +1432,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 			Labels:    labels,
 		},
 		Spec: appsv1.DaemonSetSpec{
-			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					"app":       "sbr-agent",
-					"sbrconfig": sbrConfig.Name,
-				},
-			},
+			Selector: &metav1.LabelSelector{MatchLabels: sharedAgentSelector(sbrConfig.Name)},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: labels,

@@ -879,6 +879,9 @@ func (r unavailableProbeReader) Get(ctx context.Context, key client.ObjectKey, o
 	if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && r.resource == "claim" {
 		return apierrors.NewTimeoutError("claim lookup failed", 1)
 	}
+	if _, ok := obj.(*appsv1.DaemonSet); ok && r.resource == "producer" {
+		return apierrors.NewTimeoutError("producer lookup failed", 1)
+	}
 	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
@@ -895,6 +898,106 @@ func (r unavailableProbeReader) List(ctx context.Context, list client.ObjectList
 		}
 	}
 	return r.Reader.List(ctx, list, opts...)
+}
+
+func TestWatcherRevokesAuthorityAfterConfirmedFailureDespiteIncompleteReads(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, failedRead           string
+		absent, deleting, topology bool
+		wantReason                 string
+	}{
+		{name: "topology mismatch on host with CSI read failure", failedRead: "CSI", topology: true, wantReason: "NoEligibleHost"},
+		{name: "no possible host with unavailable Pods", failedRead: "watcher pods", topology: true, wantReason: "StateUnavailable"},
+		{name: "missing Deployment with unavailable CSI", failedRead: "CSI", absent: true, wantReason: "StateUnavailable"},
+		{name: "missing Deployment with unavailable producer", failedRead: "producer", absent: true, wantReason: "StateUnavailable"},
+		{name: "deleting Deployment with unavailable CSI", failedRead: "CSI", deleting: true, wantReason: "StateUnavailable"},
+		{name: "deleting Deployment with healthy placement", deleting: true, wantReason: "PodNotReady"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, node, daemon, producer, claim, pv := probeObjects()
+			node.Labels["selected"] = "true"
+			config.Spec.NodeSelector = map[string]string{"selected": "true"}
+			config.SetCondition(api.SBRConfigConditionWatcherResourcesReady, metav1.ConditionTrue, "Ready", "targets=1 mappedProbes=1 groups=1 readyGroups=1")
+			groups, _ := watcherGroups(config, []corev1.Node{*node})
+			group := groups[0].ID
+			ownerFor(config, node, group)
+			host := watcherNode("host")
+			if tc.topology {
+				pv.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{
+						{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"other-host"}},
+					}}},
+				}}
+			}
+			probe := &blockpernode.ProbeMapping{AgentPodUID: producer.UID, ClaimUID: claim.UID, ClaimName: claim.Name, DevicePath: blockpernode.DevicePath(0)}
+			timing := &blockpernode.ProbeTiming{ProbeInterval: metav1.Duration{Duration: 5 * time.Second},
+				IOTimeout: metav1.Duration{Duration: 15 * time.Second}, MaxConsecutiveFailures: 7}
+			assignment := blockpernode.WatcherTargets{Version: 1, ConfigUID: config.UID, Group: group,
+				Targets: []blockpernode.WatcherTarget{{Name: node.Name, UID: node.UID, OwnershipGeneration: "generation", Probe: probe, Timing: timing}}}
+			deployment, err := buildWatcherDeployment(config, assignment, []string{host.Name}, "image")
+			if err != nil {
+				t.Fatal(err)
+			}
+			deployment.UID = "deployment"
+			deployment.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(config, api.GroupVersion.WithKind("StorageBasedRemediationConfig"))}
+			if tc.deleting {
+				now := metav1.Now()
+				deployment.DeletionTimestamp = &now
+				deployment.Finalizers = []string{"example.test/terminate"}
+			}
+			rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "watcher-rs", Namespace: config.Namespace, UID: "watcher-rs",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
+				Spec: appsv1.ReplicaSetSpec{Template: *deployment.Spec.Template.DeepCopy()}}
+			watcher := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "watcher", Namespace: config.Namespace, UID: "active-watcher",
+				Labels: rs.Spec.Template.Labels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}},
+				Spec: *rs.Spec.Template.Spec.DeepCopy(), Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+			watcher.Spec.NodeName = host.Name
+			objects := []client.Object{config, node, &host, csiFor(host), daemon, producer, claim, pv, rs, watcher}
+			if !tc.absent {
+				objects = append(objects, deployment)
+			}
+			r := watcherReconciler(objects...)
+			node, err = r.updateNodeAssignment(ctx, config, node, blockpernode.Active, group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.saveProbeAssignment(ctx, node, config, probe, watcher.UID); err != nil {
+				t.Fatal(err)
+			}
+			assignmentBefore := blockpernode.AssignedProbe(node)
+			switch tc.failedRead {
+			case "CSI":
+				r.Client = unavailableCSIClient{Client: r.Client, host: host.Name}
+			case "watcher pods", "producer":
+				r.APIReader = unavailableProbeReader{r.Client, tc.failedRead}
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+				t.Fatal(err)
+			}
+			_, err = r.reconcileBlockPerNode(ctx, config, "image")
+			unavailable := tc.wantReason == "StateUnavailable"
+			if (err != nil) != unavailable {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
+				t.Fatal(err)
+			}
+			current := blockpernode.AssignedProbe(node)
+			if current.WatcherPodUID != "" || current.ClaimUID != assignmentBefore.ClaimUID || current.AgentPodUID != assignmentBefore.AgentPodUID ||
+				current.Generation == "" || current.Generation == assignmentBefore.Generation {
+				t.Fatalf("controller did not revoke only watcher authority: %+v", current)
+			}
+			status := metav1.ConditionFalse
+			if unavailable {
+				status = metav1.ConditionUnknown
+			}
+			condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
+			if condition == nil || condition.Status != status || condition.Reason != tc.wantReason {
+				t.Fatalf("status after revocation: %+v", condition)
+			}
+		})
+	}
 }
 
 func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
@@ -932,6 +1035,10 @@ func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
 	}
 	// The fake client does not generate Deployment UIDs.
 	deployment.UID = "deployment"
+	sidecarVolume := corev1.Volume{Name: "probe-sidecar", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "sidecar-secret"}}}
+	sidecar := corev1.Container{Name: "sidecar", Image: "sidecar-image", VolumeMounts: []corev1.VolumeMount{{Name: sidecarVolume.Name, MountPath: "/etc/sidecar"}}}
+	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, sidecarVolume)
+	deployment.Spec.Template.Spec.Containers = append(deployment.Spec.Template.Spec.Containers, sidecar)
 	if err := r.Update(ctx, deployment); err != nil {
 		t.Fatal(err)
 	}
@@ -1061,9 +1168,29 @@ func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
 	if err := r.Create(ctx, mount); err != nil {
 		t.Fatal(err)
 	}
+	r.Recorder = recorder
 	if retained := reconcile(); retained != replaced {
 		t.Fatalf("failed replacement mount changed the old authority: %+v", retained)
 	}
+	condition = config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "Ready" {
+		t.Fatalf("replacement mount failure changed active coverage: %+v", condition)
+	}
+	select {
+	case event := <-recorder.Events:
+		for _, want := range []string{"Warning VolumeSetupFailed", "Watcher group " + group, "target Nodes " + node.Name, "device mount failed"} {
+			if !strings.Contains(event, want) {
+				t.Fatalf("replacement volume Event lacks %q: %q", want, event)
+			}
+		}
+	default:
+		t.Fatal("missing replacement volume Event while the previous watcher covers the target")
+	}
+	reconcile()
+	if len(recorder.Events) != 0 {
+		t.Fatalf("repeat emitted %d duplicate replacement Events", len(recorder.Events))
+	}
+	r.Recorder = nil
 	newWatcher.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	if err := r.Status().Update(ctx, newWatcher); err != nil {
 		t.Fatal(err)
@@ -1115,8 +1242,12 @@ func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
 	if stale := reconcile(); stale.Generation != "" {
 		t.Fatalf("removed claim retained its assignment: %+v", stale)
 	}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil || len(deployment.Spec.Template.Spec.Volumes) != 0 || len(deployment.Spec.Template.Spec.Containers[0].VolumeDevices) != 0 {
-		t.Fatalf("removed claim retained a Deployment device: %+v %v", deployment.Spec.Template.Spec.Volumes, err)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil {
+		t.Fatal(err)
+	}
+	spec := deployment.Spec.Template.Spec
+	if !reflect.DeepEqual(spec.Volumes, []corev1.Volume{sidecarVolume}) || len(spec.Containers[0].VolumeDevices) != 0 || !reflect.DeepEqual(spec.Containers[1], sidecar) {
+		t.Fatalf("probe removal changed sidecar attachments or retained the old device: %+v", spec)
 	}
 }
 

@@ -2,8 +2,8 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -44,6 +44,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 	}
 	retirement := config.Status.Retirement
 	pending := deleting && retirement != nil && retirement.Phase != blockpernode.Released
+	inventoryPending := retirementInventoryPending(retirement)
 	retiringGroups, activeGroups := map[string]bool{}, map[string]bool{}
 	var retiring []*corev1.Node
 	for i := range nodes.Items {
@@ -53,7 +54,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 			continue
 		}
 		group := node.Annotations[blockpernode.GroupAnnotation]
-		if selected[node.UID] && owner.Phase == blockpernode.Active && !recordedNodeRetirement(retirement, owner) {
+		if selected[node.UID] && owner.Phase == blockpernode.Active && !nodeRetirementPending(retirement, owner) {
 			activeGroups[group] = true
 			continue
 		}
@@ -81,18 +82,21 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		return retry, err
 	}
 	waitingGroups := map[string]bool{}
-	watcherTemplates := map[string][]corev1.PodSpec{}
+	watcherTargets := map[types.UID]bool{}
+	unknownWatcherTargets := false
 	for i := range deployments.Items {
 		d := &deployments.Items[i]
 		group := d.Labels[watcherGroupLabel]
 		if group == "" || !ownedBy(d, config.UID) {
 			continue
 		}
+		if !deleting {
+			unknownWatcherTargets = !collectWatcherReferences(&d.Spec.Template.Spec, config.UID, group, watcherTargets) || unknownWatcherTargets
+		}
 		if !deleting && !retiringGroups[group] {
 			continue
 		}
 		if !deleting && activeGroups[group] {
-			watcherTemplates[group] = append(watcherTemplates[group], d.Spec.Template.Spec)
 			continue
 		}
 		waitingGroups[group] = true
@@ -108,9 +112,18 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		return retry, err
 	}
 	producerUIDs := map[types.UID]bool{}
-	for _, daemon := range daemons.Items {
-		if daemon.Labels[blockpernode.ConfigurationUIDLabel] == string(config.UID) || ownedBy(&daemon, config.UID) {
+	daemonUIDs := map[types.UID]bool{}
+	for i := range daemons.Items {
+		daemon := &daemons.Items[i]
+		daemonUIDs[daemon.UID] = true
+		if daemon.Labels[blockpernode.ConfigurationUIDLabel] == string(config.UID) || ownedBy(daemon, config.UID) {
 			producerUIDs[daemon.UID] = true
+		}
+		if deleting && !pending && daemon.DeletionTimestamp.IsZero() && legacySharedDaemonSet(config, daemon) {
+			err := r.Delete(ctx, daemon, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &daemon.UID, ResourceVersion: &daemon.ResourceVersion})
+			if client.IgnoreNotFound(err) != nil {
+				return retry, err
+			}
 		}
 	}
 	var pods corev1.PodList
@@ -125,12 +138,14 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		belongs := label == string(config.UID)
 		group := pod.Labels[watcherGroupLabel]
 		if group != "" && belongs {
+			if !deleting {
+				unknownWatcherTargets = !collectWatcherReferences(&pod.Spec, config.UID, group, watcherTargets) || unknownWatcherTargets
+			}
 			if deleting || retiringGroups[group] && !activeGroups[group] {
 				waitingGroups[group] = true
-			} else if retiringGroups[group] {
-				watcherTemplates[group] = append(watcherTemplates[group], pod.Spec)
 			}
-		} else if group == "" && (belongs || owner != nil && owner.Kind == "DaemonSet" && producerUIDs[owner.UID]) {
+		} else if group == "" && (belongs || owner != nil && owner.Kind == "DaemonSet" &&
+			(producerUIDs[owner.UID] || !daemonUIDs[owner.UID] && orphanedSharedAgentPod(config, pod, owner))) {
 			producerNodes[pod.Spec.NodeName] = append(producerNodes[pod.Spec.NodeName], pod)
 		}
 	}
@@ -144,8 +159,8 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		group := node.Annotations[blockpernode.GroupAnnotation]
 		owner, _ := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
 		hasProducer := slices.ContainsFunc(producerNodes[node.Name], func(pod *corev1.Pod) bool { return !pod.CreationTimestamp.Before(&node.CreationTimestamp) })
-		if !deleting && (hasProducer || nodeRetirementPending(retirement, owner) || waitingGroups[group] ||
-			slices.ContainsFunc(watcherTemplates[group], func(spec corev1.PodSpec) bool { return watcherReferencesNode(spec, node.UID) })) {
+		if !deleting && (hasProducer || inventoryPending || nodeRetirementPending(retirement, owner) ||
+			waitingGroups[group] || watcherTargets[node.UID] || unknownWatcherTargets) {
 			waiting = true
 			continue
 		}
@@ -171,30 +186,18 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 	return ctrl.Result{}, nil
 }
 
-func recordedNodeRetirement(retirement *api.RetirementStatus, owner blockpernode.ConfigurationOwner) bool {
-	if retirement == nil || retirement.Phase == blockpernode.Released {
-		return false
-	}
-	return slices.ContainsFunc(retirement.ReleaseChecks, func(check api.RetirementReleaseCheck) bool {
-		return check.NodeUID == string(owner.NodeUID) && check.OwnershipGeneration == owner.OwnershipGeneration && !check.Completed
-	}) || slices.ContainsFunc(retirement.ShutdownChecks, func(check api.RetirementShutdownCheck) bool {
-		return check.NodeUID == string(owner.NodeUID) && shutdownPending(check)
-	})
+func retirementInventoryPending(retirement *api.RetirementStatus) bool {
+	return retirement != nil && retirement.Phase != blockpernode.Released && !retirement.InventoryComplete
 }
 
 func nodeRetirementPending(retirement *api.RetirementStatus, owner blockpernode.ConfigurationOwner) bool {
 	if retirement == nil || retirement.Phase == blockpernode.Released {
 		return false
 	}
-	if !retirement.InventoryComplete {
-		return true
-	}
-	for _, check := range retirement.ReleaseChecks {
-		if check.NodeUID == string(owner.NodeUID) && check.OwnershipGeneration == owner.OwnershipGeneration && !check.Completed {
-			return true
-		}
-	}
-	return slices.ContainsFunc(retirement.ShutdownChecks, func(check api.RetirementShutdownCheck) bool {
+	return slices.ContainsFunc(retirement.ReleaseChecks, func(check api.RetirementReleaseCheck) bool {
+		return check.NodeUID == string(owner.NodeUID) && !check.Completed &&
+			(owner.OwnershipGeneration == "" || check.OwnershipGeneration == owner.OwnershipGeneration)
+	}) || slices.ContainsFunc(retirement.ShutdownChecks, func(check api.RetirementShutdownCheck) bool {
 		return check.NodeUID == string(owner.NodeUID) && shutdownPending(check)
 	})
 }
@@ -205,22 +208,37 @@ func shutdownPending(check api.RetirementShutdownCheck) bool {
 		!check.DisarmConfirmed && (check.DisarmRequired == nil || *check.DisarmRequired)
 }
 
-func watcherReferencesNode(spec corev1.PodSpec, uid types.UID) bool {
-	for _, container := range spec.Containers {
-		if container.Name != watcherAccountName {
-			continue
-		}
-		for _, env := range container.Env {
-			if env.Name == blockpernode.TargetsEnv {
-				var targets blockpernode.WatcherTargets
-				if json.Unmarshal([]byte(env.Value), &targets) != nil {
-					return true
-				}
-				return slices.ContainsFunc(targets.Targets, func(target blockpernode.WatcherTarget) bool { return target.UID == uid && target.Probe != nil })
-			}
+func collectWatcherReferences(spec *corev1.PodSpec, configUID types.UID, group string, references map[types.UID]bool) bool {
+	assignment, valid := watcherPodAssignment(spec, "")
+	if !valid || assignment.ConfigUID != configUID || assignment.Group != group {
+		return false
+	}
+	for _, target := range assignment.Targets {
+		if target.Probe != nil {
+			references[target.UID] = true
 		}
 	}
 	return true
+}
+
+func legacySharedDaemonSet(config *api.StorageBasedRemediationConfig, daemon *appsv1.DaemonSet) bool {
+	owner := metav1.GetControllerOfNoCopy(daemon)
+	return owner != nil && owner.APIVersion == api.GroupVersion.String() && owner.Kind == "StorageBasedRemediationConfig" &&
+		owner.Name == config.Name && owner.UID == config.UID && daemon.Name == "sbr-agent-"+config.Name &&
+		daemon.Labels[blockpernode.ConfigurationUIDLabel] == "" && daemon.Spec.Selector != nil &&
+		len(daemon.Spec.Selector.MatchExpressions) == 0 && maps.Equal(daemon.Spec.Selector.MatchLabels, sharedAgentSelector(config.Name)) &&
+		legacySharedAgentSpec(&daemon.Spec.Template.Spec)
+}
+
+func orphanedSharedAgentPod(config *api.StorageBasedRemediationConfig, pod *corev1.Pod, owner *metav1.OwnerReference) bool {
+	return owner.APIVersion == appsv1.SchemeGroupVersion.String() && owner.Name == "sbr-agent-"+config.Name &&
+		pod.Labels["app"] == "sbr-agent" && pod.Labels["sbrconfig"] == config.Name && legacySharedAgentSpec(&pod.Spec)
+}
+
+func legacySharedAgentSpec(spec *corev1.PodSpec) bool {
+	return spec.ServiceAccountName == "sbr-agent" && !slices.ContainsFunc(spec.Volumes, func(volume corev1.Volume) bool {
+		return volume.Name == blockpernode.ProbeVolume
+	})
 }
 
 func (r *StorageBasedRemediationConfigReconciler) removeWatcherPermissions(ctx context.Context, config *api.StorageBasedRemediationConfig) error {

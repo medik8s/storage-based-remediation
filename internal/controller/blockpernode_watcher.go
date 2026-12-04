@@ -303,6 +303,9 @@ func (s *structuralResult) condition() (metav1.ConditionStatus, string, string) 
 	if s.targets == 0 {
 		return metav1.ConditionTrue, "NoTargets", message
 	}
+	if s.ready < s.groups {
+		return metav1.ConditionFalse, "PodNotReady", message
+	}
 	return metav1.ConditionTrue, "Ready", message
 }
 
@@ -410,12 +413,19 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 		selected[node.UID] = true
 	}
 	retiring := map[types.UID]bool{}
+	needsCleanup := false
 	for _, node := range nodes.Items {
 		owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
-		if err == nil && owner.NodeUID == node.UID && owner.ConfigUID == config.UID && owner.Phase != blockpernode.Released &&
-			(!selected[node.UID] || owner.Phase != blockpernode.Active || recordedNodeRetirement(config.Status.Retirement, owner)) {
+		owned := err == nil && owner.NodeUID == node.UID && owner.ConfigUID == config.UID
+		if !owned {
+			owner = blockpernode.ConfigurationOwner{NodeUID: node.UID}
+		}
+		pending := nodeRetirementPending(config.Status.Retirement, owner)
+		cleanup := owned && owner.Phase != blockpernode.Released && (!selected[node.UID] || owner.Phase != blockpernode.Active || pending)
+		if cleanup || pending {
 			retiring[node.UID] = true
 		}
+		needsCleanup = needsCleanup || cleanup
 	}
 	if len(retiring) != 0 {
 		for _, node := range targets {
@@ -423,12 +433,18 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 				result.warn("RetirementPending", "Target Node "+node.Name, "Previous assignment is retiring")
 			}
 		}
-		cleanup, err := r.cleanupWatcherConfiguration(ctx, config, false)
-		if err != nil {
-			_ = r.writeWatcherStatus(ctx, config, result)
-			return cleanup, err
+		if needsCleanup {
+			cleanup, err := r.cleanupWatcherConfiguration(ctx, config, false)
+			if err != nil {
+				_ = r.writeWatcherStatus(ctx, config, result)
+				return cleanup, err
+			}
 		}
 		targets = slices.DeleteFunc(targets, func(node corev1.Node) bool { return retiring[node.UID] })
+	}
+	if retirementInventoryPending(config.Status.Retirement) {
+		result.failures["RetirementPending"] = true
+		return requeue, r.writeWatcherStatus(ctx, config, result)
 	}
 	active, err := soleBlockPerNodeConfig(ctx, r.liveReader())
 	if err != nil {
@@ -480,13 +496,10 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	for _, group := range groups {
 		name := watcherAccountName + "-" + group.ID
 		wanted[name] = true
-		if producerErr != nil {
-			continue
-		}
 		for i := range group.Nodes {
 			group.Nodes[i] = updated[group.Nodes[i].UID]
 		}
-		if err := r.reconcileWatcherGroup(ctx, config, group, nodes.Items, actual, name, image, result); err != nil {
+		if err := r.reconcileWatcherGroup(ctx, config, group, nodes.Items, actual, producerErr, name, image, result); err != nil {
 			result.unavailable = true
 			discoveryErr = err
 		}
@@ -650,6 +663,9 @@ func (r *StorageBasedRemediationConfigReconciler) eligibleWatcherHosts(ctx conte
 		if excluded[node.Name] || node.DeletionTimestamp != nil || node.UID == "" || node.Labels[corev1.LabelOSStable] != "linux" {
 			continue
 		}
+		if slices.ContainsFunc(pvs, func(pv *corev1.PersistentVolume) bool { return !volumeMatchesNode(pv, node) }) {
+			continue
+		}
 		csi := &storagev1.CSINode{}
 		if err := r.Get(ctx, types.NamespacedName{Name: node.Name}, csi); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -676,7 +692,7 @@ func (r *StorageBasedRemediationConfigReconciler) eligibleWatcherHosts(ctx conte
 					registered = true
 				}
 			}
-			if !registered || !volumeMatchesNode(pv, node) {
+			if !registered {
 				valid = false
 				break
 			}
