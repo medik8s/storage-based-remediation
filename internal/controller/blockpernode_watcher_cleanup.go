@@ -63,7 +63,9 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 			phase = blockpernode.Shutdown
 		}
 		updated := node
-		if owner.Phase != phase {
+		removeProducerLabel := !deleting && node.Labels[producerNodeLabel] == string(config.UID) &&
+			!inventoryPending && !nodeRetirementPending(retirement, owner)
+		if owner.Phase != phase || removeProducerLabel {
 			updated, err = r.updateNodeAssignment(ctx, config, node, phase, group)
 			if err != nil {
 				return retry, err
@@ -119,7 +121,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		if daemon.Labels[blockpernode.ConfigurationUIDLabel] == string(config.UID) || ownedBy(daemon, config.UID) {
 			producerUIDs[daemon.UID] = true
 		}
-		if deleting && !pending && daemon.DeletionTimestamp.IsZero() && legacySharedDaemonSet(config, daemon) {
+		if deleting && !pending && daemon.DeletionTimestamp.IsZero() && (legacySharedDaemonSet(config, daemon) || managedProbeDaemonSet(config, daemon)) {
 			err := r.Delete(ctx, daemon, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &daemon.UID, ResourceVersion: &daemon.ResourceVersion})
 			if client.IgnoreNotFound(err) != nil {
 				return retry, err
@@ -172,7 +174,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		if err := r.removeWatcherPermissions(ctx, config); err != nil {
 			return retry, err
 		}
-		if err := r.removeLegacyAgentBinding(ctx, config); err != nil {
+		if err := r.removeAgentBinding(ctx, config); err != nil {
 			return retry, err
 		}
 		delete(r.watcherWarnings, config.UID)
@@ -270,7 +272,7 @@ func (r *StorageBasedRemediationConfigReconciler) removeWatcherPermissions(ctx c
 	return client.IgnoreNotFound(r.Delete(ctx, sa, client.Preconditions{UID: &sa.UID, ResourceVersion: &sa.ResourceVersion}))
 }
 
-func (r *StorageBasedRemediationConfigReconciler) removeLegacyAgentBinding(ctx context.Context, config *api.StorageBasedRemediationConfig) error {
+func (r *StorageBasedRemediationConfigReconciler) removeAgentBinding(ctx context.Context, config *api.StorageBasedRemediationConfig) error {
 	binding := &rbacv1.ClusterRoleBinding{}
 	name := fmt.Sprintf("sbr-agent-%s-%s", config.Namespace, config.Name)
 	if err := r.liveReader().Get(ctx, client.ObjectKey{Name: name}, binding); err != nil {

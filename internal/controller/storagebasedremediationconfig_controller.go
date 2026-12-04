@@ -58,6 +58,10 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 )
 
+// blockPerNodeProbeRequestSize is the named PVC request size for the private
+// per-node probe. A driver may allocate more; the watcher does not validate size.
+const blockPerNodeProbeRequestSize = "10Mi"
+
 // Event types and reasons for StorageBasedRemediationConfig controller
 const (
 	// Event types
@@ -72,6 +76,7 @@ const (
 	ReasonMetricsNamespaceLabelMissing            = "MetricsNamespaceLabelMissing"
 	ReasonServiceAccountCreated                   = "ServiceAccountCreated"
 	ReasonClusterRoleBindingCreated               = "ClusterRoleBindingCreated"
+	ReasonClusterRoleBindingError                 = "ClusterRoleBindingError"
 	ReasonReconcileError                          = "ReconcileError"
 	ReasonDaemonSetError                          = "DaemonSetError"
 	ReasonServiceAccountError                     = "ServiceAccountError"
@@ -279,23 +284,63 @@ func (r *StorageBasedRemediationConfigReconciler) detectOpenShift(logger logr.Lo
 	return result, nil
 }
 
-// ensureSCCPermissions ensures that the service account can use the required SCC on OpenShift.
-// We use the built-in "privileged" SCC (Option A / SNR-style): sbr-agent gets "use" via the
-// ClusterRole sbr-operator-sbr-agent-privileged-scc and a ClusterRoleBinding created in ensureServiceAccount.
-// No custom SCC is required; this function is a no-op on OpenShift.
+// ensureSCCPermissions binds the shared sbr-agent ServiceAccount to the
+// built-in privileged SCC on OpenShift. This binding is per namespace because
+// every configuration in a namespace uses the same ServiceAccount.
 func (r *StorageBasedRemediationConfigReconciler) ensureSCCPermissions(
 	ctx context.Context,
 	sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig,
 	namespaceName string,
 	logger logr.Logger,
 ) (controllerutil.OperationResult, error) {
-	if !r.isRunningOnOpenShift(logger) {
+	openShift, err := r.detectOpenShift(logger)
+	if err != nil {
+		return controllerutil.OperationResultNone, err
+	}
+	if !openShift {
 		logger.V(1).Info("Not running on OpenShift, skipping SCC management")
 		return controllerutil.OperationResultNone, nil
 	}
-	// Option A: use built-in privileged SCC; permission is granted by ClusterRoleBinding in ensureServiceAccount.
-	logger.V(1).Info("OpenShift detected; sbr-agent uses built-in privileged SCC via ClusterRoleBinding")
-	return controllerutil.OperationResultNone, nil
+	name := privilegedSCCRole + "-" + namespaceName
+	desiredLabels := map[string]string{
+		"app":                          "sbr-agent",
+		"app.kubernetes.io/name":       "sbr-agent",
+		"app.kubernetes.io/component":  "agent",
+		"app.kubernetes.io/part-of":    SBROperatorName,
+		"app.kubernetes.io/managed-by": SBROperatorName,
+	}
+	desiredSubjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: "sbr-agent", Namespace: namespaceName}}
+	desiredRoleRef := rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: privilegedSCCRole}
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		if binding.ResourceVersion != "" && binding.Labels["app.kubernetes.io/managed-by"] != SBROperatorName &&
+			!bindingGrantsRole(binding, privilegedSCCRole, "sbr-agent", namespaceName) {
+			return fmt.Errorf("SCC binding %s does not belong to the agent", name)
+		}
+		if binding.Labels == nil {
+			binding.Labels = make(map[string]string)
+		}
+		for key, value := range desiredLabels {
+			binding.Labels[key] = value
+		}
+		if binding.ResourceVersion != "" && binding.RoleRef != desiredRoleRef {
+			return fmt.Errorf("ClusterRoleBinding %s has roleRef %+v, want %+v", name, binding.RoleRef, desiredRoleRef)
+		}
+		binding.RoleRef = desiredRoleRef
+		binding.Subjects = desiredSubjects
+		return nil
+	})
+	if err != nil {
+		return result, fmt.Errorf("failed to create or update privileged SCC cluster role binding: %w", err)
+	}
+	if result == controllerutil.OperationResultCreated {
+		logger.Info("Privileged SCC ClusterRoleBinding created for SBR agent",
+			"clusterRoleBinding", name)
+		r.emitEventf(sbrConfig, EventTypeNormal, ReasonClusterRoleBindingCreated,
+			"ClusterRoleBinding '%s' created", name)
+	}
+	return result, nil
 }
 
 // validateStorageClass validates that the specified storage class is not known to be
@@ -852,39 +897,12 @@ func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context,
 	// Note: Node selector overlap validation is now handled by the admission webhook
 	// to provide immediate feedback and prevent invalid configurations from being created
 
-	// Ensure the service account and RBAC resources exist with retry logic
-	// Deploy in the same namespace as the StorageBasedRemediationConfig CR
-	result, err := r.ensureServiceAccount(ctx, &sbrConfig, sbrConfig.Namespace, logger)
+	changed, err := r.ensureAgentPermissions(ctx, &sbrConfig, logger)
 	if err != nil {
-		logger.Error(err, "Failed to ensure service account exists after retries",
-			"namespace", sbrConfig.Namespace,
-			"operation", "serviceaccount-creation")
-		r.emitEventf(&sbrConfig, EventTypeWarning, ReasonServiceAccountError,
-			"Failed to ensure service account 'sbr-agent' exists in namespace '%s': %v", sbrConfig.Namespace, err)
-
 		return ctrl.Result{RequeueAfter: InitialStorageBasedRemediationConfigRetryDelay}, err
-
-	} else if result != controllerutil.OperationResultNone {
-		return ctrl.Result{Requeue: true}, err
 	}
-
-	// Ensure SCC permissions are configured for OpenShift
-	result, err = r.ensureSCCPermissions(ctx, &sbrConfig, sbrConfig.Namespace, logger)
-
-	if err != nil {
-		logger.Error(err, "Failed to ensure SCC permissions after retries",
-			"namespace", sbrConfig.Namespace,
-			"operation", "scc-permissions")
-		// ensureSCCPermissions is currently a no-op and never returns a non-nil error; this branch
-		// is defensive in case that changes. Use the generic reconcile-error reason rather than a
-		// dedicated SCCError reason.
-		r.emitEventf(&sbrConfig, EventTypeWarning, ReasonReconcileError,
-			"Failed to ensure SCC permissions for service account 'sbr-agent' in namespace '%s': %v", sbrConfig.Namespace, err)
-
-		// Return requeue with backoff for transient errors
-		return ctrl.Result{RequeueAfter: InitialStorageBasedRemediationConfigRetryDelay}, err
-	} else if result != controllerutil.OperationResultNone {
-		return ctrl.Result{Requeue: true}, err
+	if changed {
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Validate storage class compatibility
@@ -1261,14 +1279,34 @@ echo "SBR cleanup completed successfully"
 	return err
 }
 
-// ensureServiceAccount creates the service account and RBAC resources if they don't exist
-func (r *StorageBasedRemediationConfigReconciler) ensureServiceAccount(
+func (r *StorageBasedRemediationConfigReconciler) ensureAgentPermissions(ctx context.Context, config *medik8sv1alpha1.StorageBasedRemediationConfig, logger logr.Logger) (bool, error) {
+	account, err := r.ensureAgentServiceAccount(ctx, config, config.Namespace, logger)
+	if err != nil {
+		r.emitEventf(config, EventTypeWarning, ReasonServiceAccountError, "Failed to ensure agent ServiceAccount: %v", err)
+		return false, err
+	}
+	binding, err := r.ensureAgentRBAC(ctx, config, config.Namespace, logger)
+	if err != nil {
+		r.emitEventf(config, EventTypeWarning, ReasonClusterRoleBindingError, "Failed to ensure agent ClusterRoleBinding: %v", err)
+		return false, err
+	}
+	scc, err := r.ensureSCCPermissions(ctx, config, config.Namespace, logger)
+	if err != nil {
+		r.emitEventf(config, EventTypeWarning, ReasonReconcileError, "Failed to ensure agent SCC binding: %v", err)
+		return false, err
+	}
+	return account != controllerutil.OperationResultNone || binding != controllerutil.OperationResultNone || scc != controllerutil.OperationResultNone, nil
+}
+
+// ensureAgentServiceAccount creates the shared agent ServiceAccount. It is
+// shared by every StorageBasedRemediationConfig in the namespace and therefore
+// deliberately has no owner reference.
+func (r *StorageBasedRemediationConfigReconciler) ensureAgentServiceAccount(
 	ctx context.Context,
 	sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig,
 	namespaceName string,
 	logger logr.Logger,
 ) (controllerutil.OperationResult, error) {
-	// Create the service account - SHARED across multiple StorageBasedRemediationConfigs in the same namespace
 	serviceAccount := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "sbr-agent",
@@ -1288,16 +1326,12 @@ func (r *StorageBasedRemediationConfigReconciler) ensureServiceAccount(
 	}
 
 	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, serviceAccount, func() error {
-		// DO NOT set controller reference - allow multiple StorageBasedRemediationConfigs to share this service account
-		// Instead, use labels and annotations to track management
 		if serviceAccount.Labels == nil {
 			serviceAccount.Labels = make(map[string]string)
 		}
 		if serviceAccount.Annotations == nil {
 			serviceAccount.Annotations = make(map[string]string)
 		}
-
-		// Update management labels
 		serviceAccount.Labels["app"] = "sbr-agent"
 		serviceAccount.Labels["app.kubernetes.io/name"] = "sbr-agent"
 		serviceAccount.Labels["app.kubernetes.io/component"] = "agent"
@@ -1305,99 +1339,71 @@ func (r *StorageBasedRemediationConfigReconciler) ensureServiceAccount(
 		serviceAccount.Labels["app.kubernetes.io/managed-by"] = SBROperatorName
 		serviceAccount.Annotations["sbr-operator/shared-resource"] = "true"
 		serviceAccount.Annotations["sbr-operator/managed-by"] = SBROperatorName
-
 		return nil
 	})
-
 	if err != nil {
 		return result, fmt.Errorf("failed to create or update service account: %w", err)
 	}
-
 	if result == controllerutil.OperationResultCreated {
 		logger.Info("Service account created for SBR agent", "serviceAccount", "sbr-agent", "namespace", namespaceName)
 		r.emitEventf(sbrConfig, EventTypeNormal, ReasonServiceAccountCreated,
 			"Service account 'sbr-agent' created in namespace '%s'", namespaceName)
 	}
+	return result, nil
+}
 
-	// Create the ClusterRoleBinding to use the existing sbr-agent-role
-	// Use StorageBasedRemediationConfig-specific name to avoid conflicts
-	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("sbr-agent-%s-%s", namespaceName, sbrConfig.Name),
-			Labels: map[string]string{
-				"app":                              "sbr-agent",
-				"app.kubernetes.io/name":           "sbr-agent",
-				"app.kubernetes.io/component":      "agent",
-				"app.kubernetes.io/part-of":        "sbr-operator",
-				"app.kubernetes.io/managed-by":     "sbr-operator",
-				"sbrconfig":                        sbrConfig.Name,
-				"sbrconfig-namespace":              namespaceName,
-				blockpernode.ConfigurationUIDLabel: string(sbrConfig.UID),
-			},
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      "sbr-agent",
-				Namespace: namespaceName,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "ClusterRole",
-			Name:     "sbr-operator-sbr-agent-role", // Use the generated cluster role with proper permissions
-		},
+// ensureAgentRBAC creates the per-configuration ClusterRoleBinding that lets
+// the shared agent ServiceAccount act on behalf of this configuration.
+func (r *StorageBasedRemediationConfigReconciler) ensureAgentRBAC(
+	ctx context.Context,
+	sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig,
+	namespaceName string,
+	logger logr.Logger,
+) (controllerutil.OperationResult, error) {
+	name := fmt.Sprintf("sbr-agent-%s-%s", namespaceName, sbrConfig.Name)
+	desiredLabels := map[string]string{
+		"app":                              "sbr-agent",
+		"app.kubernetes.io/name":           "sbr-agent",
+		"app.kubernetes.io/component":      "agent",
+		"app.kubernetes.io/part-of":        SBROperatorName,
+		"app.kubernetes.io/managed-by":     SBROperatorName,
+		"sbrconfig":                        sbrConfig.Name,
+		"sbrconfig-namespace":              namespaceName,
+		blockpernode.ConfigurationUIDLabel: string(sbrConfig.UID),
 	}
+	desiredSubjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: "sbr-agent", Namespace: namespaceName}}
+	desiredRoleRef := rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "sbr-operator-sbr-agent-role"}
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
 
-	result, err = controllerutil.CreateOrUpdate(ctx, r.Client, clusterRoleBinding, func() error {
-		// Do not set owner reference on cluster-scoped resources when owner is namespace-scoped
-		// This is not allowed in Kubernetes and will cause the operation to fail
-		// The ClusterRoleBinding will be managed by the operator without ownership
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		if binding.ResourceVersion != "" {
+			uid := binding.Labels[blockpernode.ConfigurationUIDLabel]
+			if binding.Labels["sbrconfig"] != sbrConfig.Name || binding.Labels["sbrconfig-namespace"] != namespaceName ||
+				uid != "" && uid != string(sbrConfig.UID) || uid == "" && !bindingGrantsRole(binding, desiredRoleRef.Name, "sbr-agent", namespaceName) {
+				return fmt.Errorf("agent binding %s does not belong to this configuration", name)
+			}
+		}
+		if binding.Labels == nil {
+			binding.Labels = make(map[string]string)
+		}
+		for key, value := range desiredLabels {
+			binding.Labels[key] = value
+		}
+		if binding.ResourceVersion != "" && binding.RoleRef != desiredRoleRef {
+			return fmt.Errorf("ClusterRoleBinding %s has roleRef %+v, want %+v", name, binding.RoleRef, desiredRoleRef)
+		}
+		binding.RoleRef = desiredRoleRef
+		binding.Subjects = desiredSubjects
 		return nil
 	})
-
 	if err != nil {
 		return result, fmt.Errorf("failed to create or update cluster role binding: %w", err)
 	}
-
 	if result == controllerutil.OperationResultCreated {
-		logger.Info("ClusterRoleBinding created for SBR agent",
-			"clusterRoleBinding", fmt.Sprintf("sbr-agent-%s-%s", namespaceName, sbrConfig.Name))
+		logger.Info("ClusterRoleBinding created for SBR agent", "clusterRoleBinding", name)
 		r.emitEventf(sbrConfig, EventTypeNormal, ReasonClusterRoleBindingCreated,
-			"ClusterRoleBinding 'sbr-agent-%s-%s' created", namespaceName, sbrConfig.Name)
+			"ClusterRoleBinding '%s' created", name)
 	}
-
-	// Bind sbr-agent SA to privileged SCC (OpenShift) so pods can run without a custom SCC.
-	privilegedSCCBindingName := fmt.Sprintf("sbr-operator-sbr-agent-privileged-scc-%s", namespaceName)
-	privilegedSCCBinding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: privilegedSCCBindingName,
-			Labels: map[string]string{
-				"app":                          "sbr-agent",
-				"app.kubernetes.io/name":       "sbr-agent",
-				"app.kubernetes.io/component":  "agent",
-				"app.kubernetes.io/part-of":    "sbr-operator",
-				"app.kubernetes.io/managed-by": "sbr-operator",
-			},
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      "sbr-agent",
-				Namespace: namespaceName,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "ClusterRole",
-			Name:     privilegedSCCRole,
-		},
-	}
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, privilegedSCCBinding, func() error { return nil })
-	if err != nil {
-		return result, fmt.Errorf("failed to create or update privileged SCC cluster role binding: %w", err)
-	}
-
 	return result, nil
 }
 
@@ -1424,6 +1430,38 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 		"managed-by": "sbr-operator",
 		"sbrconfig":  sbrConfig.Name,
 	}
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		// The watcher controller discovers this DaemonSet and its Pods by configuration UID.
+		labels[blockpernode.ConfigurationUIDLabel] = string(sbrConfig.UID)
+	}
+
+	tolerations := []corev1.Toleration{
+		{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+		{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+		{Key: "CriticalAddonsOnly", Operator: corev1.TolerationOpExists},
+		{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule},
+		{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
+	}
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		// The peer may add the OutOfService taint while the agent is still needed to
+		// finish its work. Keep the tolerance permanent: no tolerationSeconds.
+		tolerations = append(tolerations, corev1.Toleration{
+			Key:      corev1.TaintNodeOutOfService,
+			Operator: corev1.TolerationOpExists,
+			Effect:   corev1.TaintEffectNoExecute,
+		})
+	}
+
+	var updateStrategy appsv1.DaemonSetUpdateStrategy
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		updateStrategy = appsv1.DaemonSetUpdateStrategy{
+			Type: appsv1.RollingUpdateDaemonSetStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateDaemonSet{
+				MaxSurge:       ptr.To(intstr.FromInt32(0)),
+				MaxUnavailable: ptr.To(intstr.FromInt32(1)),
+			},
+		}
+	}
 
 	return &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1432,7 +1470,8 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 			Labels:    labels,
 		},
 		Spec: appsv1.DaemonSetSpec{
-			Selector: &metav1.LabelSelector{MatchLabels: sharedAgentSelector(sbrConfig.Name)},
+			Selector:       &metav1.LabelSelector{MatchLabels: sharedAgentSelector(sbrConfig.Name)},
+			UpdateStrategy: updateStrategy,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: labels,
@@ -1464,13 +1503,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 							},
 						},
 					},
-					Tolerations: []corev1.Toleration{
-						{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
-						{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
-						{Key: "CriticalAddonsOnly", Operator: corev1.TolerationOpExists},
-						{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule},
-						{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
-					},
+					Tolerations: tolerations,
 					Containers: []corev1.Container{
 						{
 							Name:  "sbr-agent",
@@ -1503,32 +1536,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 									corev1.ResourceCPU:    mustParseQuantity("100m"),
 								},
 							},
-							Env: []corev1.EnvVar{
-								{
-									Name: "NODE_NAME",
-									ValueFrom: &corev1.EnvVarSource{
-										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
-									},
-								},
-								{
-									Name: "POD_NAME",
-									ValueFrom: &corev1.EnvVarSource{
-										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
-									},
-								},
-								{
-									Name: "POD_NAMESPACE",
-									ValueFrom: &corev1.EnvVarSource{
-										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
-									},
-								},
-								{
-									Name: "POD_IP",
-									ValueFrom: &corev1.EnvVarSource{
-										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
-									},
-								},
-							},
+							Env:  r.buildSBRAgentEnv(sbrConfig),
 							Args: r.buildSBRAgentArgs(sbrConfig),
 							Ports: []corev1.ContainerPort{
 								{
@@ -1729,19 +1737,79 @@ func (r *StorageBasedRemediationConfigReconciler) warnIfMetricsNamespaceLabelMis
 	}
 }
 
+// buildSBRAgentEnv builds the container environment. Shipped modes keep the
+// original four downward-API values. BlockPerNode adds the literal probe timing
+// values that the watcher controller reads from the agent Pod (RHWA-2171/2172).
+func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentEnv(
+	sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig,
+) []corev1.EnvVar {
+	env := []corev1.EnvVar{
+		{
+			Name: "NODE_NAME",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
+			},
+		},
+		{
+			Name: "POD_NAME",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
+			},
+		},
+		{
+			Name: "POD_NAMESPACE",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+			},
+		},
+		{
+			Name: "POD_IP",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+			},
+		},
+	}
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		// Literal values, not ValueFrom: the watcher controller parses them from
+		// the producer Pod to derive read deadlines and the expiry interval.
+		env = append(env,
+			corev1.EnvVar{
+				Name:  blockpernode.ProbeIntervalEnv,
+				Value: sbrConfig.Spec.GetSBRUpdateInterval().String(),
+			},
+			corev1.EnvVar{
+				Name:  blockpernode.IOTimeoutEnv,
+				Value: sbrConfig.Spec.GetIOTimeout().String(),
+			},
+			corev1.EnvVar{
+				Name:  blockpernode.FailuresEnv,
+				Value: fmt.Sprintf("%d", sbrConfig.Spec.GetMaxConsecutiveFailures()),
+			},
+		)
+	}
+	return env
+}
+
 // buildSBRAgentArgs builds the command line arguments for the sbr-agent container
 func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) []string {
 	sbrTimeoutSeconds := sbrConfig.Spec.GetSBRTimeoutSeconds()
 	maxConsecutiveFailures := sbrConfig.Spec.GetMaxConsecutiveFailures()
 	sbrUpdateInterval := sbrConfig.Spec.GetSBRUpdateInterval()
 	peerCheckInterval := sbrConfig.Spec.GetPeerCheckInterval()
+	// Shipped Filesystem and shared Block configurations keep their historical 2s
+	// timeout. BlockPerNode uses the effective API timeout (15s default) that the
+	// private probe contract requires.
+	ioTimeout := agent.IoTimeout
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		ioTimeout = sbrConfig.Spec.GetIOTimeout()
+	}
 	args := []string{
 		fmt.Sprintf("--%s=%s", agent.FlagWatchdogPath, getEffectiveWatchdogPath(sbrConfig)),
 		fmt.Sprintf("--%s=%s", agent.FlagLogLevel, agent.LogLevel),
 		fmt.Sprintf("--%s=%s", agent.FlagClusterName, sbrConfig.Name),
 		fmt.Sprintf("--%s=%s", agent.FlagSBRConfigName, sbrConfig.Name),
 		fmt.Sprintf("--%s=%s", agent.FlagStaleNodeTimeout, agent.StaleNodeTimeout),
-		fmt.Sprintf("--%s=%s", agent.FlagIOTimeout, agent.IoTimeout),
+		fmt.Sprintf("--%s=%s", agent.FlagIOTimeout, ioTimeout),
 		fmt.Sprintf("--%s=%s", agent.FlagRebootMethod, agent.RebootMethod),
 		fmt.Sprintf("--%s=%d", agent.FlagSBRTimeoutSeconds, sbrTimeoutSeconds),
 		fmt.Sprintf("--%s=%d", agent.FlagMaxConsecutiveFailures, maxConsecutiveFailures),
@@ -1749,8 +1817,12 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *m
 		fmt.Sprintf("--%s=%s", agent.FlagPeerCheckInterval, peerCheckInterval.String()),
 	}
 
-	// Add shared storage arguments if configured
-	if sbrConfig.Spec.HasSharedStorage() {
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		// One private block device per agent Pod. The device is a volumeDevice, not
+		// a file in a shared filesystem, so file locking does not apply.
+		args = append(args, "--"+agent.FlagBlockPerNode+"=true", fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, blockpernode.ProbeDevice))
+		args = append(args, fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking))
+	} else if sbrConfig.Spec.HasSharedStorage() {
 		if sbrConfig.Spec.IsBlockMode() {
 			// Block mode: use the raw block device path directly
 			args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, agent.SharedStorageBlockDevicePath))
@@ -1794,6 +1866,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *m
 
 // buildNodeSelector builds the node selector for the DaemonSet, merging user-specified selectors with OS requirement
 func (r *StorageBasedRemediationConfigReconciler) buildNodeSelector(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) map[string]string {
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		return map[string]string{corev1.LabelOSStable: "linux", producerNodeLabel: string(sbrConfig.UID)}
+	}
 	// Start with the user-specified node selector (defaults to worker nodes only)
 	nodeSelector := make(map[string]string)
 	for k, v := range sbrConfig.Spec.GetNodeSelector() {
@@ -1811,7 +1886,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildNodeSelector(sbrConfig *m
 // resolves under that side path; otherwise the configured path (host /dev mounted at /dev) is used.
 func getEffectiveWatchdogPath(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) string {
 	watchdogPath := sbrConfig.Spec.GetWatchdogPath()
-	if sbrConfig.Spec.IsBlockMode() {
+	// BlockPerNode exposes the probe as a volumeDevice at /dev/sbr-probe, so the
+	// host /dev must not be mounted over /dev. Both raw-block modes use the side path.
+	if sbrConfig.Spec.IsBlockMode() || sbrConfig.Spec.IsBlockPerNodeMode() {
 		return filepath.Join(BlockModeHostDevMountPath, filepath.Base(watchdogPath))
 	}
 	return watchdogPath
@@ -1826,16 +1903,17 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumeMounts(sbrConfig *m
 	}
 
 	// A bind mount at destination /dev makes the OCI runtime skip creating the CSI-mapped block device
-	// node, so in block mode mount the host /dev at a side path (/host-dev); the agent resolves the
-	// watchdog under it and softdog's runtime-created device appears via the live directory mount.
-	if sbrConfig.Spec.IsBlockMode() {
+	// node, so raw-block modes mount the host /dev at a side path (/host-dev); the agent resolves the
+	// watchdog under it and the runtime-created probe/watchdog device appears via the live directory mount.
+	if sbrConfig.Spec.IsBlockMode() || sbrConfig.Spec.IsBlockPerNodeMode() {
 		mounts = append(mounts, corev1.VolumeMount{Name: "host-dev", MountPath: BlockModeHostDevMountPath})
 	} else {
 		mounts = append(mounts, corev1.VolumeMount{Name: "dev", MountPath: "/dev"})
 	}
 
-	// Add shared storage mount for filesystem mode only; block mode uses volumeDevices
-	if sbrConfig.Spec.HasSharedStorage() && !sbrConfig.Spec.IsBlockMode() {
+	// Add shared storage mount for filesystem mode only; block and BlockPerNode
+	// use volumeDevices / an ephemeral probe instead.
+	if sbrConfig.Spec.HasSharedStorage() && !sbrConfig.Spec.IsBlockMode() && !sbrConfig.Spec.IsBlockPerNodeMode() {
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      "shared-storage",
 			MountPath: sbrConfig.Spec.GetSharedStorageMountPath(),
@@ -1861,8 +1939,17 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumeMounts(sbrConfig *m
 	return mounts
 }
 
-// buildVolumeDevices builds the volume devices for the sbr-agent container (block mode only).
+// buildVolumeDevices builds the volume devices for the sbr-agent container.
+// Shared Block uses one shared device; BlockPerNode uses its private probe.
 func (r *StorageBasedRemediationConfigReconciler) buildVolumeDevices(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) []corev1.VolumeDevice {
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		return []corev1.VolumeDevice{
+			{
+				Name:       blockpernode.ProbeVolume,
+				DevicePath: blockpernode.ProbeDevice,
+			},
+		}
+	}
 	if !sbrConfig.Spec.HasSharedStorage() || !sbrConfig.Spec.IsBlockMode() {
 		return nil
 	}
@@ -1900,7 +1987,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumes(sbrConfig *medik8
 	// See buildVolumeMounts: block mode mounts the host watchdog directory at /host-dev (a bind mount
 	// at /dev makes the runtime skip the CSI block-device node). The host path is derived from the
 	// configured watchdog path so no /dev location is assumed; filesystem mode mounts the whole host /dev.
-	if sbrConfig.Spec.IsBlockMode() {
+	if sbrConfig.Spec.IsBlockMode() || sbrConfig.Spec.IsBlockPerNodeMode() {
 		volumes = append(volumes, corev1.Volume{
 			Name: "host-dev",
 			VolumeSource: corev1.VolumeSource{
@@ -1975,8 +2062,38 @@ func (r *StorageBasedRemediationConfigReconciler) buildVolumes(sbrConfig *medik8
 		)
 	}
 
-	// Add shared storage volume if configured
-	if sbrConfig.Spec.HasSharedStorage() {
+	// BlockPerNode owns one generic ephemeral probe claim per agent Pod. The Pod
+	// owns the PVC; a container restart reuses it, a replacement Pod gets a new
+	// one, and Kubernetes deletes it with the Pod. A driver may allocate more
+	// than the requested 10Mi.
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		storageClassName := sbrConfig.Spec.GetSharedStorageStorageClass()
+		volumes = append(volumes, corev1.Volume{
+			Name: blockpernode.ProbeVolume,
+			VolumeSource: corev1.VolumeSource{
+				Ephemeral: &corev1.EphemeralVolumeSource{
+					VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+						Spec: corev1.PersistentVolumeClaimSpec{
+							AccessModes: []corev1.PersistentVolumeAccessMode{
+								corev1.ReadWriteMany,
+							},
+							VolumeMode:       ptr.To(corev1.PersistentVolumeBlock),
+							StorageClassName: ptr.To(storageClassName),
+							Resources: corev1.VolumeResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceStorage: resource.MustParse(blockPerNodeProbeRequestSize),
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}
+
+	// Add shared storage volume if configured (not for BlockPerNode, which uses
+	// the ephemeral probe above).
+	if sbrConfig.Spec.HasSharedStorage() && !sbrConfig.Spec.IsBlockPerNodeMode() {
 		volumes = append(volumes, corev1.Volume{
 			Name: "shared-storage",
 			VolumeSource: corev1.VolumeSource{

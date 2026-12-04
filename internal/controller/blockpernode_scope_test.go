@@ -32,7 +32,7 @@ func reconcileWatcherFixture(t *testing.T, r *StorageBasedRemediationConfigRecon
 	}
 }
 
-func TestWatcherWithoutProducerDoesNotProvisionAgent(t *testing.T) {
+func TestWatcherWithoutProducerPodDoesNotAssignProbe(t *testing.T) {
 	ctx := context.Background()
 	config := watcherConfig()
 	node := watcherNode("target")
@@ -57,8 +57,8 @@ func TestWatcherWithoutProducerDoesNotProvisionAgent(t *testing.T) {
 		}
 		switch v := list.(type) {
 		case *appsv1.DaemonSetList:
-			if len(v.Items) != 0 {
-				t.Fatal("watcher created an agent DaemonSet")
+			if len(v.Items) != 1 || !managedProbeDaemonSet(config, &v.Items[0]) {
+				t.Fatal("expected a managed producer DaemonSet")
 			}
 		case *corev1.PersistentVolumeClaimList:
 			if len(v.Items) != 0 {
@@ -85,7 +85,6 @@ func TestWatcherDiscoversExternalProducerWithoutChangingIt(t *testing.T) {
 	ctx := context.Background()
 	config, node, daemon, pod, claim, pv := probeObjects()
 	r := watcherReconciler(config, node)
-	reconcileWatcherFixture(t, r, config)
 	for _, obj := range []client.Object{daemon, pod, claim, pv} {
 		if err := r.Create(ctx, obj); err != nil {
 			t.Fatal(err)
@@ -278,7 +277,7 @@ func TestWatcherDeletesOnlyVerifiedSharedDaemonSetBeforeReleasingConfig(t *testi
 			if err := r.Create(ctx, daemon); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := r.ensureServiceAccount(ctx, config, config.Namespace, logr.Discard()); err != nil {
+			if _, err := r.ensureAgentRBAC(ctx, config, config.Namespace, logr.Discard()); err != nil {
 				t.Fatal(err)
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "shared-agent", Namespace: config.Namespace, UID: "shared-pod",

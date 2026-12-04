@@ -35,6 +35,7 @@ import (
 )
 
 const (
+	producerNodeLabel  = "sbr.medik8s.io/producer-configuration-uid"
 	watcherGroupLabel  = "sbr.medik8s.io/watcher-group"
 	placementRepair    = "sbr.medik8s.io/placement-repair-for"
 	watcherAccountName = "sbr-watcher"
@@ -194,9 +195,26 @@ func (r *StorageBasedRemediationConfigReconciler) updateNodeAssignment(ctx conte
 	// A configured topology or selector label belongs to the administrator.
 	_, selectorInput := config.Spec.NodeSelector[blockpernode.GroupAnnotation]
 	manageLabel := !selectorInput && !slices.Contains(config.Spec.WatcherGroupLabels, blockpernode.GroupAnnotation)
+	// Keep a retiring producer scheduled until its saved release and shutdown checks finish.
+	producerUID := node.Labels[producerNodeLabel]
+	switch {
+	case phase == blockpernode.Active:
+		producerUID = string(config.UID)
+	case producerUID == string(config.UID) && (phase == blockpernode.Released ||
+		config.DeletionTimestamp == nil && !retirementInventoryPending(config.Status.Retirement) && !nodeRetirementPending(config.Status.Retirement, owner)):
+		producerUID = ""
+	}
 	assignmentChanged := node.Annotations[blockpernode.OwnerAnnotation] != string(encoded) || node.Annotations[blockpernode.GroupAnnotation] != group
-	if !assignmentChanged && (!manageLabel || node.Labels[blockpernode.GroupAnnotation] == group) {
+	if !assignmentChanged && node.Labels[producerNodeLabel] == producerUID && (!manageLabel || node.Labels[blockpernode.GroupAnnotation] == group) {
 		return node, nil
+	}
+	if producerUID != "" {
+		if node.Labels == nil {
+			node.Labels = map[string]string{}
+		}
+		node.Labels[producerNodeLabel] = producerUID
+	} else {
+		delete(node.Labels, producerNodeLabel)
 	}
 	if assignmentChanged {
 		delete(node.Annotations, blockpernode.AssignmentAnnotation)
@@ -487,7 +505,7 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	if err := r.ensureWatcherPermissions(ctx, config); err != nil {
 		return requeue, err
 	}
-	actual, producerErr := r.producerDaemonSet(ctx, config)
+	actual, producerErr := r.ensureAgentDaemonSet(ctx, config, image)
 	discoveryErr := producerErr
 	if producerErr != nil {
 		result.unavailable = true
@@ -522,17 +540,59 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	return requeue, discoveryErr
 }
 
-// producerDaemonSet discovers the future agent workload without provisioning it.
-func (r *StorageBasedRemediationConfigReconciler) producerDaemonSet(ctx context.Context, config *api.StorageBasedRemediationConfig) (*appsv1.DaemonSet, error) {
-	daemon := &appsv1.DaemonSet{}
-	key := client.ObjectKey{Namespace: config.Namespace, Name: "sbr-agent-" + config.Name}
-	if err := r.liveReader().Get(ctx, key, daemon); err != nil {
-		return nil, client.IgnoreNotFound(err)
+// An externally managed producer with the configuration UID can supply probes during migration.
+func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSet(ctx context.Context, config *api.StorageBasedRemediationConfig, image string) (*appsv1.DaemonSet, error) {
+	desired := r.buildDaemonSet(config, image)
+	actual := &appsv1.DaemonSet{}
+	err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(desired), actual)
+	missing := apierrors.IsNotFound(err)
+	if err != nil && !missing {
+		r.emitEventf(config, EventTypeWarning, ReasonDaemonSetError, "Failed to read agent DaemonSet %s: %v", desired.Name, err)
+		return nil, err
 	}
-	if daemon.UID == "" || daemon.DeletionTimestamp != nil || daemon.Labels[blockpernode.ConfigurationUIDLabel] != string(config.UID) {
-		return nil, nil
+	if !missing {
+		if actual.DeletionTimestamp != nil || actual.Labels[blockpernode.ConfigurationUIDLabel] != string(config.UID) {
+			return nil, nil
+		}
+		if !managedProbeDaemonSet(config, actual) {
+			return actual, nil
+		}
 	}
-	return daemon, nil
+	if _, err := r.ensureAgentPermissions(ctx, config, ctrl.LoggerFrom(ctx)); err != nil {
+		return nil, err
+	}
+	if missing {
+		if err := controllerutil.SetControllerReference(config, desired, r.Scheme); err != nil {
+			return nil, err
+		}
+		actual = desired
+		err = r.Create(ctx, actual)
+	} else {
+		if retirement := config.Status.Retirement; retirement != nil && retirement.Phase != blockpernode.Released {
+			return actual, nil
+		}
+		// The API defaults the Pod template. Compare the fields the controller specifies before updating it.
+		if apiequality.Semantic.DeepDerivative(desired.Spec, actual.Spec) &&
+			apiequality.Semantic.DeepEqual(desired.Spec.Template.Spec.NodeSelector, actual.Spec.Template.Spec.NodeSelector) &&
+			slices.Equal(desired.Spec.Template.Spec.Containers[0].Args, actual.Spec.Template.Spec.Containers[0].Args) {
+			return actual, nil
+		}
+		actual.Spec = desired.Spec
+		err = r.Update(ctx, actual)
+	}
+	if err != nil {
+		r.emitEventf(config, EventTypeWarning, ReasonDaemonSetError, "Failed to reconcile agent DaemonSet %s: %v", actual.Name, err)
+		return nil, err
+	}
+	return actual, nil
+}
+
+func managedProbeDaemonSet(config *api.StorageBasedRemediationConfig, daemon *appsv1.DaemonSet) bool {
+	return daemon.Name == "sbr-agent-"+config.Name && ownedBy(daemon, config.UID) &&
+		daemon.Labels[blockpernode.ConfigurationUIDLabel] == string(config.UID) &&
+		slices.ContainsFunc(daemon.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool {
+			return v.Name == blockpernode.ProbeVolume && v.Ephemeral != nil
+		})
 }
 
 // ownedBy checks the controlling UID so the watcher and future agent can reject same-name replacements.

@@ -28,12 +28,16 @@ import (
 
 type watcherWorkloadClient struct {
 	client.Client
-	updates int
+	updates         int
+	producerUpdates int
 }
 
 func (c *watcherWorkloadClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
 	if _, ok := object.(*appsv1.Deployment); ok {
 		c.updates++
+	}
+	if _, ok := object.(*appsv1.DaemonSet); ok {
+		c.producerUpdates++
 	}
 	return c.Client.Update(ctx, object, options...)
 }
@@ -192,6 +196,9 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 		}
 	}
 	checkStable("defaulted workload", 3)
+	if counted.producerUpdates != 0 {
+		t.Fatalf("unchanged producer issued %d DaemonSet updates", counted.producerUpdates)
+	}
 	beforeRepair := deployment.DeepCopy()
 	requests := counted.updates
 	if _, err := testReadyWatcherUID(r, ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
@@ -224,8 +231,8 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	}
 	reconcile()
 	daemons := &appsv1.DaemonSetList{}
-	if err := c.List(ctx, daemons, client.InNamespace(config.Namespace)); err != nil || len(daemons.Items) != 0 {
-		t.Fatalf("watcher reconciliation created an agent: daemons=%d error=%v", len(daemons.Items), err)
+	if err := c.List(ctx, daemons, client.InNamespace(config.Namespace)); err != nil || len(daemons.Items) != 1 || !managedProbeDaemonSet(config, &daemons.Items[0]) {
+		t.Fatalf("expected one managed probe DaemonSet: daemons=%d error=%v", len(daemons.Items), err)
 	}
 	alternate := watcherNode("alternate")
 	alternate.UID = ""
@@ -297,7 +304,15 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &StorageBasedRemediationConfigReconciler{Client: c, APIReader: c, Scheme: scheme}
-	if _, err := r.ensureServiceAccount(ctx, config, config.Namespace, logr.Discard()); err != nil {
+	// This configuration predates the mode change on an OpenShift installation.
+	r.isOpenShift = ptr.To(true)
+	if _, err := r.ensureSCCPermissions(ctx, config, config.Namespace, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ensureAgentServiceAccount(ctx, config, config.Namespace, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ensureAgentRBAC(ctx, config, config.Namespace, logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	legacyKey := client.ObjectKey{Name: "sbr-agent-" + config.Namespace + "-" + config.Name}
@@ -395,7 +410,7 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 			}
 			key := client.ObjectKey{Name: "sbr-agent-" + config.Namespace + "-" + config.Name}
 			if scenario == "foreign" {
-				if _, err := r.ensureServiceAccount(ctx, config, config.Namespace, logr.Discard()); err != nil {
+				if _, err := r.ensureAgentRBAC(ctx, config, config.Namespace, logr.Discard()); err != nil {
 					t.Fatal(err)
 				}
 				binding := &rbacv1.ClusterRoleBinding{}

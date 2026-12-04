@@ -169,6 +169,12 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
 Omission selects Filesystem. Block and BlockPerNode require a nonempty `spec.sharedStorageClass`.
 BlockPerNode is an SBR mode. Its Kubernetes claims use `spec.volumeMode: Block`.
 
+The configuration controller sets the Node label `sbr.medik8s.io/producer-configuration-uid` to the configuration UID when it assigns the Node.
+The agent DaemonSet selects Nodes with this label. A retiring Node keeps the label while its saved release and shutdown checks are pending.
+
+The agent in this branch exits before it opens `/dev/sbr-probe` or the watchdog in BlockPerNode mode.
+The private heartbeat writer is separate work. The controller can discover a compatible external producer with the same configuration UID.
+
 The controller records each probe in `Node.metadata.annotations["sbr.medik8s.io/heartbeat-assignment"]`.
 The record identifies the Node, configuration, agent Pod, and claim by their Kubernetes UIDs.
 It includes the current watcher Pod UID when one eligible watcher is ready.
