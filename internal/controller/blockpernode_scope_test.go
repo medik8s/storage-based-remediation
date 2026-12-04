@@ -11,6 +11,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
@@ -285,6 +286,114 @@ func TestWatcherCleanupPreservesForeignResourcesAndAdministratorLabel(t *testing
 		}
 		if object.GetLabels()[blockpernode.ConfigurationUIDLabel] != string(replacement.UID) {
 			t.Fatal("watcher cleanup changed a replacement configuration resource")
+		}
+	}
+}
+
+func TestDeselectReleasesOnlyTheNodeWhoseObligationsClear(t *testing.T) {
+	ctx := context.Background()
+	config, a, daemon, pod, _, _ := probeObjects()
+	b := watcherNode("b")
+	config.Spec.NodeSelector = map[string]string{"selected": "true"}
+	b.Labels["selected"] = "true"
+	ownerFor(config, a, "group")
+	ownerFor(config, &b, "group")
+	bPod := pod.DeepCopy()
+	bPod.Name, bPod.UID, bPod.Spec.NodeName = "agent-b", "agent-b", b.Name
+	config.Status.Retirement = &api.RetirementStatus{
+		Phase: blockpernode.Shutdown, InventoryComplete: true,
+		ReleaseChecks:  []api.RetirementReleaseCheck{{NodeName: a.Name, NodeUID: string(a.UID), OwnershipGeneration: "generation"}},
+		ShutdownChecks: []api.RetirementShutdownCheck{{PodUID: string(pod.UID), NodeUID: string(a.UID), ContainerID: "test://agent", DisarmRequired: ptr.To(true)}},
+	}
+	r := watcherReconciler(config, a, &b, daemon, pod, bPod)
+	check := func(want string) {
+		t.Helper()
+		if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.cleanupWatcherConfiguration(ctx, config, false); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range []struct {
+			node  *corev1.Node
+			phase string
+		}{{a, want}, {&b, blockpernode.Active}} {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(entry.node), entry.node); err != nil {
+				t.Fatal(err)
+			}
+			owner, err := blockpernode.DecodeOwner(entry.node.Annotations[blockpernode.OwnerAnnotation])
+			if err != nil || owner.Phase != entry.phase {
+				t.Fatalf("%s phase=%s want=%s err=%v", entry.node.Name, owner.Phase, entry.phase, err)
+			}
+		}
+	}
+	check(blockpernode.Retiring)
+	if err := r.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	check(blockpernode.Retiring)
+	config.Status.Retirement.ReleaseChecks[0].Completed = true
+	shutdown := &config.Status.Retirement.ShutdownChecks[0]
+	shutdown.TerminationEvidence = &api.RetirementTerminationEvidence{PodUID: shutdown.PodUID, ContainerID: shutdown.ContainerID}
+	if err := r.Status().Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	check(blockpernode.Retiring)
+	config.Status.Retirement.ShutdownChecks[0].DisarmConfirmed = true
+	if err := r.Status().Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	check(blockpernode.Released)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(daemon), daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(bPod), bPod); err != nil {
+		t.Fatal(err)
+	}
+	a.Labels["selected"] = "true"
+	if err := r.Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.updateNodeAssignment(ctx, config, a, blockpernode.Active, "group"); err != nil {
+		t.Fatalf("released Node did not accept a new assignment: %v", err)
+	}
+}
+
+func TestReselectedNodeStaysUnreadyWhileItsWatcherTerminates(t *testing.T) {
+	ctx := context.Background()
+	config := watcherConfig()
+	config.Spec.NodeSelector = map[string]string{"selected": "true"}
+	config.SetCondition(api.SBRConfigConditionWatcherResourcesReady, metav1.ConditionTrue, "Ready", "targets=1 mappedProbes=1 groups=1 readyGroups=1")
+	a, b, host := watcherNode("a"), watcherNode("b"), watcherNode("host")
+	a.Labels["selected"], b.Labels["selected"] = "true", "true"
+	a.Labels[corev1.LabelTopologyZone], b.Labels[corev1.LabelTopologyZone] = "a", "b"
+	ownerFor(config, &a, "old-group")
+	owner, err := blockpernode.DecodeOwner(a.Annotations[blockpernode.OwnerAnnotation])
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Phase = blockpernode.Retiring
+	value, err := json.Marshal(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Annotations[blockpernode.OwnerAnnotation] = string(value)
+	now := metav1.Now()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "terminating-watcher", Namespace: config.Namespace, DeletionTimestamp: &now, Finalizers: []string{"test.example/finalizer"}, Labels: map[string]string{watcherGroupLabel: "old-group", blockpernode.ConfigurationUIDLabel: string(config.UID)}}}
+	r := watcherReconciler(config, &a, &b, &host, csiFor(host), pod)
+	for range 2 {
+		reconcileWatcherFixture(t, r, config)
+		condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "RetirementPending" {
+			t.Fatalf("terminating selected target wrongly covered: %+v", condition)
+		}
+		deployments := &appsv1.DeploymentList{}
+		if err := r.List(ctx, deployments, client.InNamespace(config.Namespace)); err != nil || len(deployments.Items) != 1 {
+			t.Fatalf("unaffected target's Deployment count=%d err=%v", len(deployments.Items), err)
+		}
+		assignment, valid := watcherPodAssignment(&deployments.Items[0].Spec.Template.Spec, "")
+		if !valid || len(assignment.Targets) != 1 || assignment.Targets[0].UID != b.UID {
+			t.Fatalf("unaffected target was omitted: %+v", assignment)
 		}
 	}
 }

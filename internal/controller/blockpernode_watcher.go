@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,6 +38,8 @@ const (
 	watcherGroupLabel  = "sbr.medik8s.io/watcher-group"
 	placementRepair    = "sbr.medik8s.io/placement-repair-for"
 	watcherAccountName = "sbr-watcher"
+	watcherRoleName    = "sbr-operator-sbr-watcher-role"
+	privilegedSCCRole  = "sbr-operator-sbr-agent-privileged-scc"
 )
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
@@ -123,14 +126,41 @@ func selectedNodes(config *api.StorageBasedRemediationConfig, nodes []corev1.Nod
 	return selected
 }
 
-// updateNodeAssignment reads the live Node and updates both owned annotations together.
-func (r *StorageBasedRemediationConfigReconciler) updateNodeAssignment(ctx context.Context, config *api.StorageBasedRemediationConfig, expected *corev1.Node, phase, group string) (*corev1.Node, error) {
+// liveAssignmentNode rejects a stale selection and preserves unrelated Node updates.
+func (r *StorageBasedRemediationConfigReconciler) liveAssignmentNode(ctx context.Context, config *api.StorageBasedRemediationConfig, expected *corev1.Node) (*corev1.Node, error) {
 	node := &corev1.Node{}
 	if err := r.liveReader().Get(ctx, types.NamespacedName{Name: expected.Name}, node); err != nil {
 		return nil, err
 	}
-	if node.UID != expected.UID || node.ResourceVersion != expected.ResourceVersion {
-		return nil, apierrors.NewConflict(corev1.Resource("nodes"), node.Name, fmt.Errorf("Node changed before assignment update"))
+	conflict := func() (*corev1.Node, error) {
+		return nil, apierrors.NewConflict(corev1.Resource("nodes"), node.Name, fmt.Errorf("Node selection or assignment changed"))
+	}
+	if node.UID != expected.UID || !apiequality.Semantic.DeepEqual(node.DeletionTimestamp, expected.DeletionTimestamp) {
+		return conflict()
+	}
+	for _, key := range []string{blockpernode.OwnerAnnotation, blockpernode.GroupAnnotation, blockpernode.AssignmentAnnotation} {
+		if node.Annotations[key] != expected.Annotations[key] {
+			return conflict()
+		}
+	}
+	keys := append([]string{corev1.LabelOSStable, corev1.LabelTopologyRegion, corev1.LabelTopologyZone}, config.Spec.GetWatcherGroupLabels()...)
+	for key := range config.Spec.GetNodeSelector() {
+		keys = append(keys, key)
+	}
+	for _, key := range keys {
+		value, exists := node.Labels[key]
+		old, existed := expected.Labels[key]
+		if value != old || exists != existed {
+			return conflict()
+		}
+	}
+	return node, nil
+}
+
+func (r *StorageBasedRemediationConfigReconciler) updateNodeAssignment(ctx context.Context, config *api.StorageBasedRemediationConfig, expected *corev1.Node, phase, group string) (*corev1.Node, error) {
+	node, err := r.liveAssignmentNode(ctx, config, expected)
+	if err != nil {
+		return nil, err
 	}
 	oldValue := node.Annotations[blockpernode.OwnerAnnotation]
 	owner := blockpernode.ConfigurationOwner{}
@@ -193,46 +223,74 @@ func (r *StorageBasedRemediationConfigReconciler) updateNodeAssignment(ctx conte
 	return node, nil
 }
 
-// saveProbeAssignment uses the Node version from discovery. A concurrent status or
-// ownership change forces another reconciliation before granting publication rights.
-func (r *StorageBasedRemediationConfigReconciler) saveProbeAssignment(ctx context.Context, node *corev1.Node, configUID types.UID, probe *blockpernode.ProbeMapping, watcherUID types.UID) error {
-	current := blockpernode.AssignedProbe(node)
-	raw := node.Annotations[blockpernode.AssignmentAnnotation]
+func (r *StorageBasedRemediationConfigReconciler) saveProbeAssignment(ctx context.Context, expected *corev1.Node, config *api.StorageBasedRemediationConfig, probe *blockpernode.ProbeMapping, watcherUID types.UID) error {
+	current := blockpernode.AssignedProbe(expected)
+	var value string
 	if probe == nil {
-		if raw == "" {
+		if expected.Annotations[blockpernode.AssignmentAnnotation] == "" {
 			return nil
 		}
-		delete(node.Annotations, blockpernode.AssignmentAnnotation)
 	} else {
-		next := blockpernode.HeartbeatAssignment{NodeUID: node.UID, ConfigUID: configUID, AgentPodUID: probe.AgentPodUID, ClaimUID: probe.ClaimUID, WatcherPodUID: watcherUID, Generation: current.Generation}
+		next := blockpernode.HeartbeatAssignment{NodeUID: expected.UID, ConfigUID: config.UID, AgentPodUID: probe.AgentPodUID, ClaimUID: probe.ClaimUID, WatcherPodUID: watcherUID, Generation: current.Generation}
 		if current == next && current.Generation != "" {
 			return nil
 		}
 		next.Generation = string(uuid.NewUUID())
-		value, err := json.Marshal(next)
+		encoded, err := json.Marshal(next)
 		if err != nil {
 			return err
 		}
-		node.Annotations[blockpernode.AssignmentAnnotation] = string(value)
+		value = string(encoded)
 	}
-	return r.Update(ctx, node)
+	node, err := r.liveAssignmentNode(ctx, config, expected)
+	if err != nil {
+		return err
+	}
+	if value == "" {
+		delete(node.Annotations, blockpernode.AssignmentAnnotation)
+	} else {
+		node.Annotations[blockpernode.AssignmentAnnotation] = value
+	}
+	if err := r.Update(ctx, node); err != nil {
+		return err
+	}
+	*expected = *node
+	return nil
 }
 
 type structuralResult struct {
 	targets, mapped, groups, ready int
 	failures                       map[string]bool
+	warnings                       map[watcherWarning]bool
 	unavailable                    bool
 }
 
-func newStructuralResult() *structuralResult { return &structuralResult{failures: map[string]bool{}} }
+type watcherWarning struct{ reason, message string }
+
+func newStructuralResult() *structuralResult {
+	return &structuralResult{failures: map[string]bool{}, warnings: map[watcherWarning]bool{}}
+}
+
+func (s *structuralResult) warn(reason, scope, cause string) {
+	s.failures[reason] = true
+	s.warnings[watcherWarning{reason, scope + ": " + cause}] = true
+}
+
+func (g watcherGroup) eventScope() string {
+	names := make([]string, 0, len(g.Nodes))
+	for _, node := range g.Nodes {
+		names = append(names, node.Name)
+	}
+	return fmt.Sprintf("Watcher group %s, target Nodes %s", g.ID, strings.Join(names, ", "))
+}
 
 func (s *structuralResult) condition() (metav1.ConditionStatus, string, string) {
 	message := fmt.Sprintf("targets=%d mappedProbes=%d groups=%d readyGroups=%d", s.targets, s.mapped, s.groups, s.ready)
-	if s.unavailable {
-		return metav1.ConditionUnknown, "StateUnavailable", message
-	}
 	if s.failures["RetirementPending"] {
 		return metav1.ConditionFalse, "RetirementPending", "Watcher authority revoked for retiring targets. Agent or peer retirement requires confirmation."
+	}
+	if s.unavailable {
+		return metav1.ConditionUnknown, "StateUnavailable", message
 	}
 	if s.failures["SingleConfigurationRequired"] {
 		return metav1.ConditionFalse, "SingleConfigurationRequired", "BlockPerNode requires exactly one StorageBasedRemediationConfig across all namespaces"
@@ -249,6 +307,27 @@ func (s *structuralResult) condition() (metav1.ConditionStatus, string, string) 
 }
 
 func (r *StorageBasedRemediationConfigReconciler) writeWatcherStatus(ctx context.Context, config *api.StorageBasedRemediationConfig, result *structuralResult) error {
+	if !result.unavailable || len(result.warnings) != 0 {
+		previous := r.watcherWarnings[config.UID]
+		for warning := range result.warnings {
+			if !previous[warning] {
+				r.emitEvent(config, corev1.EventTypeWarning, warning.reason, warning.message)
+			}
+		}
+		if result.unavailable {
+			for warning := range previous {
+				result.warnings[warning] = true
+			}
+		}
+		if len(result.warnings) == 0 {
+			delete(r.watcherWarnings, config.UID)
+		} else {
+			if r.watcherWarnings == nil {
+				r.watcherWarnings = map[types.UID]map[watcherWarning]bool{}
+			}
+			r.watcherWarnings[config.UID] = result.warnings
+		}
+	}
 	status, reason, message := result.condition()
 	previous := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
 	if previous != nil && previous.Status == status && previous.Reason == reason && previous.Message == message && previous.ObservedGeneration == config.Generation {
@@ -259,8 +338,33 @@ func (r *StorageBasedRemediationConfigReconciler) writeWatcherStatus(ctx context
 }
 
 func (r *StorageBasedRemediationConfigReconciler) ensureWatcherPermissions(ctx context.Context, config *api.StorageBasedRemediationConfig) error {
-	return r.ensurePerNodePermissions(ctx, config, watcherAccountName, "sbr-operator-sbr-watcher-role",
-		fmt.Errorf("watcher service account belongs to another owner"), fmt.Errorf("watcher binding belongs to another owner"))
+	openShift, err := r.detectOpenShift(ctrl.LoggerFrom(ctx))
+	if err != nil {
+		return err
+	}
+	if err := r.ensurePerNodePermissions(ctx, config, watcherAccountName, watcherRoleName,
+		fmt.Errorf("watcher service account belongs to another owner"), fmt.Errorf("watcher binding belongs to another owner")); err != nil {
+		return err
+	}
+	if !openShift {
+		return nil
+	}
+	name := watcherSCCBindingName(config.Namespace)
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		if binding.ResourceVersion != "" && binding.Labels[blockpernode.ConfigurationUIDLabel] != string(config.UID) {
+			return fmt.Errorf("watcher SCC binding belongs to another owner")
+		}
+		binding.Labels = map[string]string{blockpernode.ConfigurationUIDLabel: string(config.UID), "app.kubernetes.io/managed-by": SBROperatorName}
+		binding.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: privilegedSCCRole}
+		binding.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: watcherAccountName, Namespace: config.Namespace}}
+		return nil
+	})
+	return err
+}
+
+func watcherSCCBindingName(namespace string) string {
+	return "sbr-watcher-privileged-scc-" + namespace
 }
 
 // ensurePerNodePermissions binds each watcher or future agent account to its role under the configuration UID.
@@ -309,21 +413,20 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	for _, node := range nodes.Items {
 		owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
 		if err == nil && owner.NodeUID == node.UID && owner.ConfigUID == config.UID && owner.Phase != blockpernode.Released &&
-			(!selected[node.UID] || owner.Phase != blockpernode.Active) {
+			(!selected[node.UID] || owner.Phase != blockpernode.Active || recordedNodeRetirement(config.Status.Retirement, owner)) {
 			retiring[node.UID] = true
 		}
 	}
-	if legacy := config.Status.Retirement; legacy != nil && legacy.Phase != blockpernode.Released {
-		// The legacy lifecycle controller owns the configuration until it has completed retirement.
-		return r.cleanupWatcherConfiguration(ctx, config, false)
-	}
 	if len(retiring) != 0 {
+		for _, node := range targets {
+			if retiring[node.UID] {
+				result.warn("RetirementPending", "Target Node "+node.Name, "Previous assignment is retiring")
+			}
+		}
 		cleanup, err := r.cleanupWatcherConfiguration(ctx, config, false)
 		if err != nil {
+			_ = r.writeWatcherStatus(ctx, config, result)
 			return cleanup, err
-		}
-		if current := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady); !cleanup.IsZero() && current != nil && current.Reason == "RetirementPending" {
-			result.failures["RetirementPending"] = true
 		}
 		targets = slices.DeleteFunc(targets, func(node corev1.Node) bool { return retiring[node.UID] })
 	}
@@ -340,9 +443,8 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	if controllerutil.AddFinalizer(config, StorageBasedRemediationConfigFinalizerName) {
 		return ctrl.Result{Requeue: true}, r.Update(ctx, config)
 	}
-	groups, incomplete := watcherGroups(config, targets)
+	groups, _ := watcherGroups(config, targets)
 	result.groups = len(groups)
-	result.failures["AssignmentIncomplete"] = incomplete > 0
 	// Targets without required labels retain ownership, but receive no group assignment.
 	assigned := map[types.UID]string{}
 	for _, group := range groups {
@@ -354,12 +456,13 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	for i := range targets {
 		node, e := r.updateNodeAssignment(ctx, config, &targets[i], blockpernode.Active, assigned[targets[i].UID])
 		if e != nil {
-			result.failures["AssignmentIncomplete"] = true
+			result.warn("AssignmentIncomplete", "Target Node "+targets[i].Name, "Could not update the Node assignment")
 			_ = r.writeWatcherStatus(ctx, config, result)
 			return requeue, e
 		}
 		if assigned[node.UID] == "" {
-			if err := r.saveProbeAssignment(ctx, node, config.UID, nil, ""); err != nil {
+			result.warn("AssignmentIncomplete", "Target Node "+node.Name, "Node identity or required grouping label is missing")
+			if err := r.saveProbeAssignment(ctx, node, config, nil, ""); err != nil {
 				return requeue, err
 			}
 		}
@@ -368,81 +471,24 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	if err := r.ensureWatcherPermissions(ctx, config); err != nil {
 		return requeue, err
 	}
-	actual, discoveryErr := r.producerDaemonSet(ctx, config)
-	if discoveryErr != nil {
+	actual, producerErr := r.producerDaemonSet(ctx, config)
+	discoveryErr := producerErr
+	if producerErr != nil {
 		result.unavailable = true
 	}
 	wanted := map[string]bool{}
 	for _, group := range groups {
+		name := watcherAccountName + "-" + group.ID
+		wanted[name] = true
+		if producerErr != nil {
+			continue
+		}
 		for i := range group.Nodes {
 			group.Nodes[i] = updated[group.Nodes[i].UID]
 		}
-		assignment := blockpernode.WatcherTargets{Version: 1, ConfigUID: config.UID, Group: group.ID}
-		var pvs []*corev1.PersistentVolume
-		for index, node := range group.Nodes {
-			owner, _ := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
-			target := blockpernode.WatcherTarget{Name: node.Name, UID: node.UID, OwnershipGeneration: owner.OwnershipGeneration}
-			mapping, timing, pv, e := r.discoverProbe(ctx, config, actual, &node, index)
-			if e != nil {
-				result.unavailable = true
-				discoveryErr = e
-			}
-			previous := blockpernode.AssignedProbe(&node)
-			if mapping == nil || previous.AgentPodUID != mapping.AgentPodUID || previous.ClaimUID != mapping.ClaimUID {
-				if err := r.saveProbeAssignment(ctx, &node, config.UID, mapping, ""); err != nil {
-					return requeue, err
-				}
-				group.Nodes[index] = node
-			}
-			target.Probe, target.Timing = mapping, timing
-			if mapping == nil {
-				result.failures["ProbeClaimUnavailable"] = true
-			} else {
-				result.mapped++
-				pvs = append(pvs, pv)
-				if timing == nil {
-					result.failures["AssignmentIncomplete"] = true
-				}
-			}
-			assignment.Targets = append(assignment.Targets, target)
-		}
-		hosts, e := r.eligibleWatcherHosts(ctx, group, nodes.Items, pvs)
-		if e != nil {
+		if err := r.reconcileWatcherGroup(ctx, config, group, nodes.Items, actual, name, image, result); err != nil {
 			result.unavailable = true
-		}
-		if len(hosts) == 0 {
-			result.failures["NoEligibleHost"] = true
-		}
-		desired, e := buildWatcherDeployment(config, assignment, hosts, image)
-		if e != nil {
-			return requeue, e
-		}
-		wanted[desired.Name] = true
-		deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
-		_, e = controllerutil.CreateOrUpdate(ctx, r.Client, deployment, func() error {
-			if deployment.ResourceVersion != "" && !ownedBy(deployment, config.UID) {
-				return fmt.Errorf("watcher Deployment owner does not match")
-			}
-			if revision := deployment.Spec.Template.Annotations[placementRepair]; revision != "" {
-				desired.Spec.Template.Annotations[placementRepair] = revision
-			}
-			deployment.Labels, deployment.Spec = desired.Labels, desired.Spec
-			return controllerutil.SetControllerReference(config, deployment, r.Scheme)
-		})
-		if e != nil {
-			return requeue, e
-		}
-		watcherUID, e := r.readyWatcherUID(ctx, deployment, hosts, result)
-		if e != nil {
-			result.unavailable = true
-		} else if watcherUID != "" {
-			result.ready++
-		}
-		// Only a verified watcher can report. Keep the writer assignment during a watcher lookup failure.
-		for i, target := range assignment.Targets {
-			if err := r.saveProbeAssignment(ctx, &group.Nodes[i], config.UID, target.Probe, watcherUID); err != nil {
-				return requeue, err
-			}
+			discoveryErr = err
 		}
 	}
 	var deployments appsv1.DeploymentList
@@ -535,12 +581,10 @@ func (r *StorageBasedRemediationConfigReconciler) discoverProbe(ctx context.Cont
 	for _, container := range pod.Spec.Containers {
 		if container.Name == "sbr-agent" {
 			for _, env := range container.Env {
-				if env.ValueFrom == nil {
-					if _, duplicate := values[env.Name]; duplicate {
-						values[env.Name] = ""
-					} else {
-						values[env.Name] = env.Value
-					}
+				if _, duplicate := values[env.Name]; duplicate || env.ValueFrom != nil {
+					values[env.Name] = ""
+				} else {
+					values[env.Name] = env.Value
 				}
 			}
 		}
@@ -565,12 +609,42 @@ func validProbeSpec(class *string, mode *corev1.PersistentVolumeMode, access []c
 	return false
 }
 
-func (r *StorageBasedRemediationConfigReconciler) eligibleWatcherHosts(ctx context.Context, group watcherGroup, nodes []corev1.Node, pvs []*corev1.PersistentVolume) ([]string, error) {
+type watcherPlacement struct {
+	schedulable []string
+	running     map[string][]corev1.Taint
+	unknown     map[string][]corev1.Taint
+}
+
+func (p watcherPlacement) permits(pod *corev1.Pod) bool {
+	taints, available := p.running[pod.Spec.NodeName]
+	return available && toleratesWatcherTaints(taints, pod.Spec.Tolerations, true)
+}
+
+func (p watcherPlacement) possiblyPermits(pod *corev1.Pod) bool {
+	taints, available := p.unknown[pod.Spec.NodeName]
+	return available && toleratesWatcherTaints(taints, pod.Spec.Tolerations, true)
+}
+
+func toleratesWatcherTaints(taints []corev1.Taint, tolerations []corev1.Toleration, running bool) bool {
+	for i := range taints {
+		taint := &taints[i]
+		if taint.Effect != corev1.TaintEffectNoExecute && (running || taint.Effect != corev1.TaintEffectNoSchedule) {
+			continue
+		}
+		if !slices.ContainsFunc(tolerations, func(t corev1.Toleration) bool { return t.ToleratesTaint(klog.Background(), taint, false) }) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *StorageBasedRemediationConfigReconciler) eligibleWatcherHosts(ctx context.Context, group watcherGroup, nodes []corev1.Node, pvs []*corev1.PersistentVolume, tolerations []corev1.Toleration) (watcherPlacement, error) {
 	excluded := map[string]bool{}
 	for _, node := range group.Nodes {
 		excluded[node.Name] = true
 	}
-	var hosts []string
+	placement := watcherPlacement{running: map[string][]corev1.Taint{}, unknown: map[string][]corev1.Taint{}}
+	var readErr error
 	for i := range nodes {
 		node := &nodes[i]
 		if excluded[node.Name] || node.DeletionTimestamp != nil || node.UID == "" || node.Labels[corev1.LabelOSStable] != "linux" {
@@ -581,7 +655,9 @@ func (r *StorageBasedRemediationConfigReconciler) eligibleWatcherHosts(ctx conte
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return nil, err
+			placement.unknown[node.Name] = node.Spec.Taints
+			readErr = err
+			continue
 		}
 		validOwner := false
 		for _, owner := range csi.OwnerReferences {
@@ -606,11 +682,14 @@ func (r *StorageBasedRemediationConfigReconciler) eligibleWatcherHosts(ctx conte
 			}
 		}
 		if valid {
-			hosts = append(hosts, node.Name)
+			placement.running[node.Name] = node.Spec.Taints
+			if !node.Spec.Unschedulable && toleratesWatcherTaints(node.Spec.Taints, tolerations, false) {
+				placement.schedulable = append(placement.schedulable, node.Name)
+			}
 		}
 	}
-	sort.Strings(hosts)
-	return hosts, nil
+	sort.Strings(placement.schedulable)
+	return placement, readErr
 }
 
 func volumeMatchesNode(pv *corev1.PersistentVolume, node *corev1.Node) bool {
@@ -695,17 +774,17 @@ func buildWatcherDeployment(config *api.StorageBasedRemediationConfig, assignmen
 		}
 	}
 	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: watcherAccountName + "-" + assignment.Group, Namespace: config.Namespace, Labels: managed}, Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: managed}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RollingUpdateDeploymentStrategyType, RollingUpdate: &appsv1.RollingUpdateDeployment{MaxSurge: ptr.To(intstr.FromInt32(0)), MaxUnavailable: ptr.To(intstr.FromInt32(1))}}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: managed, Annotations: map[string]string{}}, Spec: corev1.PodSpec{ServiceAccountName: watcherAccountName, Containers: []corev1.Container{container}, Volumes: volumes, NodeSelector: map[string]string{corev1.LabelOSStable: "linux"}, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: terms}}}}}}}
-	return d, validateWatcherDevices(assignment, &d.Spec.Template.Spec)
+	return d, validateWatcherDevices(assignment, &d.Spec.Template.Spec, &container)
 }
 
-func validateWatcherDevices(assignment blockpernode.WatcherTargets, spec *corev1.PodSpec) error {
+func validateWatcherDevices(assignment blockpernode.WatcherTargets, spec *corev1.PodSpec, container *corev1.Container) error {
 	for index, target := range assignment.Targets {
 		if target.Probe == nil {
 			continue
 		}
 		name := fmt.Sprintf("probe-%d", index)
 		deviceOK, claimOK := false, false
-		for _, device := range spec.Containers[0].VolumeDevices {
+		for _, device := range container.VolumeDevices {
 			if device.Name == name && device.DevicePath == target.Probe.DevicePath {
 				deviceOK = true
 			}
@@ -720,94 +799,4 @@ func validateWatcherDevices(assignment blockpernode.WatcherTargets, spec *corev1
 		}
 	}
 	return nil
-}
-
-func (r *StorageBasedRemediationConfigReconciler) currentWatcherPod(ctx context.Context, pod *corev1.Pod, deployment *appsv1.Deployment) (bool, error) {
-	owner := metav1.GetControllerOf(pod)
-	if owner == nil || owner.Kind != "ReplicaSet" {
-		return false, nil
-	}
-	rs := &appsv1.ReplicaSet{}
-	if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: owner.Name}, rs); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if rs.UID != owner.UID || !ownedBy(rs, deployment.UID) {
-		return false, nil
-	}
-	want, actual := deployment.Spec.Template.DeepCopy(), rs.Spec.Template.DeepCopy()
-	delete(actual.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	return apiequality.Semantic.DeepEqual(want, actual), nil
-}
-
-func (r *StorageBasedRemediationConfigReconciler) readyWatcherUID(ctx context.Context, deployment *appsv1.Deployment, hosts []string, result *structuralResult) (types.UID, error) {
-	var pods corev1.PodList
-	if err := r.liveReader().List(ctx, &pods, client.InNamespace(deployment.Namespace), client.MatchingLabels(deployment.Spec.Selector.MatchLabels)); err != nil {
-		return "", err
-	}
-	eligible := map[string]bool{}
-	for _, host := range hosts {
-		eligible[host] = true
-	}
-	var uid types.UID
-	readyCount := 0
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		current, err := r.currentWatcherPod(ctx, pod, deployment)
-		if err != nil {
-			return "", err
-		}
-		if !current {
-			continue
-		}
-		if pod.Spec.NodeName != "" && !eligible[pod.Spec.NodeName] && pod.DeletionTimestamp == nil {
-			if deployment.Spec.Template.Annotations[placementRepair] != string(pod.UID) {
-				if deployment.Spec.Template.Annotations == nil {
-					deployment.Spec.Template.Annotations = map[string]string{}
-				}
-				deployment.Spec.Template.Annotations[placementRepair] = string(pod.UID)
-				if err := r.Update(ctx, deployment); err != nil {
-					return "", err
-				}
-			}
-		}
-		podReady := false
-		if pod.DeletionTimestamp == nil && eligible[pod.Spec.NodeName] {
-			for _, condition := range pod.Status.Conditions {
-				if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-					uid, podReady = pod.UID, true
-					readyCount++
-					break
-				}
-			}
-		}
-		if podReady {
-			continue
-		}
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		var events corev1.EventList
-		if err := r.List(ctx, &events, client.InNamespace(pod.Namespace)); err != nil {
-			return "", err
-		}
-		for _, event := range events.Items {
-			if event.InvolvedObject.UID != pod.UID {
-				continue
-			}
-			if event.Reason == "FailedScheduling" && pod.Spec.NodeName == "" {
-				result.failures["SchedulingFailed"] = true
-			}
-			if strings.HasPrefix(event.Reason, "FailedMount") || strings.HasPrefix(event.Reason, "FailedAttachVolume") || event.Reason == "FailedMapVolume" {
-				result.failures["VolumeSetupFailed"] = true
-			}
-		}
-	}
-	if readyCount != 1 {
-		uid = ""
-		result.failures["PodNotReady"] = true
-	}
-	return uid, nil
 }

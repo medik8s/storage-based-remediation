@@ -186,6 +186,17 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	if current.Annotations["example.test/unrelated"] != "keep" || len(current.Status.Conditions) != 2 {
 		t.Fatal("atomic patch changed unrelated Node data")
 	}
+	counted := &statusPatchCounter{Client: c}
+	emptyRevision := AgentStorageObservation{Unhealthy: true, Sequence: 46}
+	if err := PatchAgentObservation(ctx, counted, current, emptyRevision, emptyRevision.Sequence, time.Now()); err == nil || counted.patches != 0 {
+		t.Fatalf("empty revision error=%v patches=%d", err, counted.patches)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+		t.Fatal(err)
+	}
+	if order, ok := CurrentOrder(current); !ok || order.FailureRevision != record.Revision || order.FailureSequence != 45 {
+		t.Fatalf("empty revision changed storage ordering: %+v", order)
+	}
 	if err := PatchCondition(ctx, otherWriter, stale, corev1.ConditionFalse, "Recovered", "earlier watcher progress", time.Now()); !apierrors.IsConflict(err) {
 		t.Fatalf("new same-status failure did not reject earlier watcher recovery: %v", err)
 	}
@@ -193,7 +204,8 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", time.Now(), 41); err == nil {
 		t.Fatal("accepted completion before failure sequence 45")
 	}
-	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", time.Now(), 46); err != nil {
+	patchTime := time.Unix(12345, 0)
+	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", patchTime, 100); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
@@ -202,11 +214,27 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	if AgentObservation(current) != annotation || Condition(current).Status != corev1.ConditionFalse {
 		t.Fatal("watcher patch changed the agent annotation")
 	}
+	if got := Condition(current).LastTransitionTime.Time; !got.Equal(patchTime) {
+		t.Fatalf("changed status transition time=%s, want %s", got, patchTime)
+	}
+	owner := ConfigurationOwner{ConfigUID: writer.ConfigUID}
+	if registered, err := RegisterWriter(ctx, counted, current, owner, writer.AgentPodUID, writer.Producer); err != nil || registered != writer || counted.patches != 0 {
+		t.Fatalf("same writer registration: writer=%+v, error=%v, patches=%d", registered, err, counted.patches)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+		t.Fatal(err)
+	}
+	if order, ok := CurrentOrder(current); !ok || order.CompletedSequence != 100 || AgentObservation(current) != annotation {
+		t.Fatalf("same writer lost accepted progress or agent observation: %+v", order)
+	}
+	lower := AgentStorageObservation{Revision: "failure-50", Unhealthy: true, Sequence: 50}
+	if err := PatchAgentObservation(ctx, counted, current, lower, lower.Sequence, time.Now()); err == nil || counted.patches != 0 {
+		t.Fatalf("lower failure accepted: error=%v, patches=%d", err, counted.patches)
+	}
 	// Restart the writer container in the same Pod on the same claim.
 	beforeRestart := current.DeepCopy()
 	producer := writer.Producer
 	producer.Incarnation = uuid.New()
-	owner := ConfigurationOwner{ConfigUID: writer.ConfigUID}
 	if _, err := RegisterWriter(ctx, c, current, owner, "retired-pod", producer); err == nil {
 		t.Fatal("registered a retired Pod")
 	}
@@ -214,13 +242,13 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	nowOrder, ok := CurrentOrder(current)
-	if !ok || nowOrder.FailureRevision != record.Revision || nowOrder.FailureSequence != 45 || nowOrder.FailureProducer != writer.Producer || nowOrder.Writer.Producer != producer {
+	if !ok || nowOrder.FailureRevision != record.Revision || nowOrder.FailureSequence != 45 || nowOrder.FailureProducer != writer.Producer || nowOrder.Writer.Producer != producer || nowOrder.CompletedSequence != 0 {
 		t.Fatalf("startup lost failure history: %+v", nowOrder)
 	}
 	if AgentObservation(current) != "" || Condition(current).Status != corev1.ConditionFalse {
 		t.Fatal("startup changed health or reused the retired producer's observation")
 	}
-	if err := PatchWatcherObservation(ctx, c, beforeRestart, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), 47); !apierrors.IsConflict(err) {
+	if err := PatchWatcherObservation(ctx, c, beforeRestart, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), 101); !apierrors.IsConflict(err) {
 		t.Fatalf("accepted a retired writer snapshot: %v", err)
 	}
 	if err := PatchAgentObservation(ctx, c, current, AgentStorageObservation{Revision: "new-process-failure", Unhealthy: true, Sequence: 2}, 2, time.Now()); err != nil {
@@ -234,6 +262,25 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 		t.Fatal("old completion cleared the new writer failure")
 	}
 
+}
+
+type statusPatchCounter struct {
+	client.Client
+	patches int
+}
+
+func (c *statusPatchCounter) Status() client.SubResourceWriter {
+	return &countedStorageStatus{SubResourceWriter: c.Client.Status(), counter: c}
+}
+
+type countedStorageStatus struct {
+	client.SubResourceWriter
+	counter *statusPatchCounter
+}
+
+func (s *countedStorageStatus) Patch(ctx context.Context, node client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	s.counter.patches++
+	return s.SubResourceWriter.Patch(ctx, node, patch, opts...)
 }
 
 func assignTestWriter(node *corev1.Node) ProbeWriter {

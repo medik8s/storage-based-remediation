@@ -47,6 +47,8 @@ func MarshalPerNodeHeartbeat(h PerNodeHeartbeat) []byte {
 	return b
 }
 
+// UnmarshalPerNodeHeartbeat reads type 0x03 from the target's per-node probe device.
+// UnmarshalHeartbeat and UnmarshalFence read the messages on shared storage.
 func UnmarshalPerNodeHeartbeat(b []byte) (PerNodeHeartbeat, error) {
 	if len(b) != PerNodeHeartbeatSlotSize || string(b[:8]) != SBD_MAGIC || binary.LittleEndian.Uint16(b[8:10]) != 1 || b[10] != PerNodeHeartbeatMessageType || binary.LittleEndian.Uint16(b[11:13]) != 2 {
 		return PerNodeHeartbeat{}, fmt.Errorf("invalid per-node heartbeat header or length")

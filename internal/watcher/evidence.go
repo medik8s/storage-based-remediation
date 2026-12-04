@@ -48,6 +48,7 @@ func (e *Evidence) Observe(now time.Time, sequence uint64, timing blockpernode.P
 		return "", ""
 	}
 	if now.Sub(e.progress) >= timing.Expiry() {
+		e.advances = 0
 		e.Classification, e.Reason = "Expired", "HeartbeatTimeout"
 		if condition == nil || condition.Status != corev1.ConditionTrue {
 			return corev1.ConditionTrue, "HeartbeatTimeout"

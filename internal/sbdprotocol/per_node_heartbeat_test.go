@@ -18,7 +18,13 @@ func TestPerNodeHeartbeatLayoutAndIntegrity(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("round trip: %+v %v", got, err)
 	}
-	for _, offset := range []int{0, 8, 10, 11, 21, 29, 37, 53, 69} {
+	wrongType := append([]byte(nil), b...)
+	wrongType[10] = SBD_MSG_TYPE_HEARTBEAT
+	binary.LittleEndian.PutUint32(wrongType[69:73], crc32.ChecksumIEEE(wrongType[:69]))
+	if _, err := UnmarshalPerNodeHeartbeat(wrongType); err == nil {
+		t.Fatal("accepted a shared-storage heartbeat type with a valid checksum")
+	}
+	for _, offset := range []int{0, 8, 11, 21, 29, 37, 53, 69} {
 		bad := append([]byte(nil), b...)
 		bad[offset] ^= 1
 		if _, err := UnmarshalPerNodeHeartbeat(bad); err == nil {

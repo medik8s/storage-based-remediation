@@ -44,20 +44,16 @@ func (s *NodeState) Invalidate() {
 	s.serial = max(s.serial, s.epoch) + 1
 	s.epoch = s.serial
 	s.versions = nil
-	s.mu.Unlock()
 	select {
 	case s.restart <- struct{}{}:
 	default:
 	}
+	s.mu.Unlock()
 }
 
 // Synchronize marks state unavailable whenever the continuing Node watch ends.
 func (s *NodeState) Synchronize(ctx context.Context, c kubernetes.Interface) {
 	for ctx.Err() == nil {
-		select {
-		case <-s.restart:
-		default:
-		}
 		err := s.listAndWatch(ctx, c)
 		s.mu.Lock()
 		s.available = false
@@ -78,6 +74,14 @@ func (s *NodeState) Synchronize(ctx context.Context, c kubernetes.Interface) {
 }
 
 func (s *NodeState) listAndWatch(ctx context.Context, c kubernetes.Interface) error {
+	s.mu.Lock()
+	generation := s.epoch
+	select {
+	case <-s.restart:
+	default:
+	}
+	s.mu.Unlock()
+
 	nodes, err := c.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -88,6 +92,10 @@ func (s *NodeState) listAndWatch(ctx context.Context, c kubernetes.Interface) er
 	}
 	defer w.Stop()
 	s.mu.Lock()
+	if s.epoch != generation {
+		s.mu.Unlock()
+		return fmt.Errorf("Node state requires synchronization")
+	}
 	s.nodes = map[string]*corev1.Node{}
 	for i := range nodes.Items {
 		n := &nodes.Items[i]

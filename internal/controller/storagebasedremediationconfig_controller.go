@@ -33,6 +33,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -52,6 +53,7 @@ import (
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
+	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 )
@@ -144,7 +146,8 @@ type StorageBasedRemediationConfigReconciler struct {
 	retryConfig retry.Config
 
 	// OpenShift detection cache
-	isOpenShift *bool
+	isOpenShift     *bool
+	watcherWarnings map[types.UID]map[watcherWarning]bool
 
 	// Filter log
 	FilterLog logr.Logger
@@ -240,19 +243,29 @@ func (r *StorageBasedRemediationConfigReconciler) getAgentImage(logger logr.Logg
 // isRunningOnOpenShift detects if the operator is running on OpenShift
 // by checking for the presence of OpenShift-specific API resources
 func (r *StorageBasedRemediationConfigReconciler) isRunningOnOpenShift(logger logr.Logger) bool {
-	// Use cached result if available
+	result, err := r.detectOpenShift(logger)
+	if err != nil {
+		logger.V(1).Info("Cannot determine platform", "error", err)
+	}
+	return result
+}
+
+func (r *StorageBasedRemediationConfigReconciler) detectOpenShift(logger logr.Logger) (bool, error) {
 	if r.isOpenShift != nil {
-		return *r.isOpenShift
+		return *r.isOpenShift, nil
 	}
 
-	// Check for OpenShift-specific API groups
-	discoveryClient := r.RESTMapper()
-
-	// Try to find security.openshift.io API group
-	_, err := discoveryClient.RESTMapping(schema.GroupKind{
+	_, err := r.RESTMapper().RESTMapping(schema.GroupKind{
 		Group: "security.openshift.io",
 		Kind:  "SecurityContextConstraints",
-	})
+	}, "v1")
+	// A discovery error can wrap a no-match error for an unknown API version.
+	// Cache absence only when the mapper confirms it directly.
+	switch err.(type) {
+	case nil, *meta.NoKindMatchError, *meta.NoResourceMatchError:
+	default:
+		return false, fmt.Errorf("discover security.openshift.io/v1 SecurityContextConstraints: %w", err)
+	}
 
 	result := err == nil
 	r.isOpenShift = &result
@@ -263,7 +276,7 @@ func (r *StorageBasedRemediationConfigReconciler) isRunningOnOpenShift(logger lo
 		logger.V(1).Info("Standard Kubernetes platform detected - SCC management disabled")
 	}
 
-	return result
+	return result, nil
 }
 
 // ensureSCCPermissions ensures that the service account can use the required SCC on OpenShift.
@@ -1312,13 +1325,14 @@ func (r *StorageBasedRemediationConfigReconciler) ensureServiceAccount(
 		ObjectMeta: metav1.ObjectMeta{
 			Name: fmt.Sprintf("sbr-agent-%s-%s", namespaceName, sbrConfig.Name),
 			Labels: map[string]string{
-				"app":                          "sbr-agent",
-				"app.kubernetes.io/name":       "sbr-agent",
-				"app.kubernetes.io/component":  "agent",
-				"app.kubernetes.io/part-of":    "sbr-operator",
-				"app.kubernetes.io/managed-by": "sbr-operator",
-				"sbrconfig":                    sbrConfig.Name,
-				"sbrconfig-namespace":          namespaceName,
+				"app":                              "sbr-agent",
+				"app.kubernetes.io/name":           "sbr-agent",
+				"app.kubernetes.io/component":      "agent",
+				"app.kubernetes.io/part-of":        "sbr-operator",
+				"app.kubernetes.io/managed-by":     "sbr-operator",
+				"sbrconfig":                        sbrConfig.Name,
+				"sbrconfig-namespace":              namespaceName,
+				blockpernode.ConfigurationUIDLabel: string(sbrConfig.UID),
 			},
 		},
 		Subjects: []rbacv1.Subject{
@@ -1376,7 +1390,7 @@ func (r *StorageBasedRemediationConfigReconciler) ensureServiceAccount(
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
-			Name:     "sbr-operator-sbr-agent-privileged-scc",
+			Name:     privilegedSCCRole,
 		},
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, privilegedSCCBinding, func() error { return nil })

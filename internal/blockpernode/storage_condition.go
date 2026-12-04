@@ -40,6 +40,9 @@ func SameStorageState(a, b *corev1.Node) bool {
 
 // PatchAgentObservation lets the future agent use the same conditional nodes/status update as the watcher.
 func PatchAgentObservation(ctx context.Context, c client.Client, node *corev1.Node, observation AgentStorageObservation, sequence uint64, now time.Time) error {
+	if observation.Revision == "" {
+		return fmt.Errorf("agent storage observation revision is missing")
+	}
 	value, err := json.Marshal(observation)
 	if err != nil {
 		return err

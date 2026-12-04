@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -85,6 +88,13 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 			t.Fatalf("create Node %s: %v", node.Name, err)
 		}
 	}
+	// The API adds the initial NotReady taint. Envtest has no controller to remove it.
+	if len(host.Spec.Taints) != 0 {
+		host.Spec.Taints = nil
+		if err := c.Update(ctx, &host); err != nil {
+			t.Fatal(err)
+		}
+	}
 	csi := &storagev1.CSINode{ObjectMeta: metav1.ObjectMeta{Name: host.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: host.Name, UID: host.UID}}}, Spec: storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{Name: "driver.example.test", NodeID: host.Name}}}}
 	if err := c.Create(ctx, csi); err != nil {
 		t.Fatalf("create host CSINode: %v", err)
@@ -135,12 +145,12 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 		return pod
 	}
 	pod := seedCurrentPod("first")
-	if current, err := r.currentWatcherPod(ctx, pod, deployment); err != nil || !current {
+	if current, err := testCurrentWatcherPod(r, ctx, pod, deployment); err != nil || !current {
 		t.Fatalf("API-defaulted Pod recognition: current=%t error=%v", current, err)
 	}
 	empty := deployment.DeepCopy()
 	empty.Spec.Template.Annotations = map[string]string{}
-	emptyCurrent, err := r.currentWatcherPod(ctx, pod, empty)
+	emptyCurrent, err := testCurrentWatcherPod(r, ctx, pod, empty)
 	if err != nil {
 		t.Fatalf("compare empty annotations representation: %v", err)
 	}
@@ -151,7 +161,7 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	if empty.Spec.Template.Annotations != nil {
 		t.Fatalf("API did not normalize empty annotations: %+v", empty.Spec.Template.Annotations)
 	}
-	if current, err := r.currentWatcherPod(ctx, pod, empty); err != nil || !current {
+	if current, err := testCurrentWatcherPod(r, ctx, pod, empty); err != nil || !current {
 		t.Fatalf("round-trip Pod recognition: current=%t error=%v", current, err)
 	}
 	checkStable := func(description string, iterations int) {
@@ -169,20 +179,22 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 			if deployment.Generation != before.Generation {
 				t.Fatalf("%s changed Deployment generation: previous=%d current=%d", description, before.Generation, deployment.Generation)
 			}
-			if current, err := r.currentWatcherPod(ctx, pod, deployment); err != nil || !current {
+			if current, err := testCurrentWatcherPod(r, ctx, pod, deployment); err != nil || !current {
 				t.Fatalf("%s lost current Pod: current=%t error=%v", description, current, err)
 			}
 			result := newStructuralResult()
-			if ready, err := r.readyWatcherUID(ctx, deployment, []string{host.Name}, result); err != nil || ready == "" {
+			if ready, err := testReadyWatcherUID(r, ctx, deployment, []string{host.Name}, result); err != nil || ready == "" {
 				t.Fatalf("%s current Pod readiness: ready=%s failures=%+v error=%v", description, ready, result.failures, err)
 			}
 		}
-		t.Logf("%s: reconciles=%d Deployment Update attempts=%d persisted template changes=0", description, iterations, counted.updates-requests)
+		if counted.updates != requests {
+			t.Fatalf("%s issued %d Deployment updates for unchanged input", description, counted.updates-requests)
+		}
 	}
 	checkStable("defaulted workload", 3)
 	beforeRepair := deployment.DeepCopy()
 	requests := counted.updates
-	if _, err := r.readyWatcherUID(ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
+	if _, err := testReadyWatcherUID(r, ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
 		t.Fatalf("repair disallowed placement after API read: %v", err)
 	}
 	if counted.updates != requests+1 {
@@ -194,7 +206,7 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	if deployment.Generation != beforeRepair.Generation+1 {
 		t.Fatalf("placement repair generation: previous=%d current=%d", beforeRepair.Generation, deployment.Generation)
 	}
-	if _, err := r.readyWatcherUID(ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
+	if _, err := testReadyWatcherUID(r, ctx, deployment, []string{"other-host"}, newStructuralResult()); err != nil {
 		t.Fatalf("repeat old Pod evaluation: %v", err)
 	}
 	if counted.updates != requests+1 {
@@ -214,6 +226,38 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	daemons := &appsv1.DaemonSetList{}
 	if err := c.List(ctx, daemons, client.InNamespace(config.Namespace)); err != nil || len(daemons.Items) != 0 {
 		t.Fatalf("watcher reconciliation created an agent: daemons=%d error=%v", len(daemons.Items), err)
+	}
+	alternate := watcherNode("alternate")
+	alternate.UID = ""
+	if err := c.Create(ctx, &alternate); err != nil {
+		t.Fatal(err)
+	}
+	if len(alternate.Spec.Taints) != 0 {
+		alternate.Spec.Taints = nil
+		if err := c.Update(ctx, &alternate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alternateCSI := &storagev1.CSINode{ObjectMeta: metav1.ObjectMeta{Name: alternate.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: alternate.Name, UID: alternate.UID}}}, Spec: storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{Name: "driver.example.test", NodeID: alternate.Name}}}}
+	if err := c.Create(ctx, alternateCSI); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, csi); err != nil {
+		t.Fatal(err)
+	}
+	requests = counted.updates
+	for range 3 {
+		reconcile()
+	}
+	if counted.updates != requests+1 {
+		t.Fatalf("changed placement issued %d Deployment updates", counted.updates-requests)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil {
+		t.Fatal(err)
+	}
+	terms := deployment.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || len(terms[0].MatchFields) != 1 || !reflect.DeepEqual(terms[0].MatchFields[0].Values, []string{alternate.Name}) {
+		t.Fatalf("required affinity did not change to the alternate host: %+v", terms)
 	}
 }
 
@@ -245,10 +289,20 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 	defer cancel()
 	config := watcherConfig()
 	config.UID, config.Generation = "", 0
+	config.Spec.SharedStorageVolumeMode = ptr.To(api.SharedStorageVolumeModeFilesystem)
 	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.Namespace}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Create(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	r := &StorageBasedRemediationConfigReconciler{Client: c, APIReader: c, Scheme: scheme}
+	if _, err := r.ensureServiceAccount(ctx, config, config.Namespace, logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := client.ObjectKey{Name: "sbr-agent-" + config.Namespace + "-" + config.Name}
+	config.Spec.SharedStorageVolumeMode = ptr.To(api.SharedStorageVolumeModeBlockPerNode)
+	if err := c.Update(ctx, config); err != nil {
 		t.Fatal(err)
 	}
 	node := watcherNode("legacy-target")
@@ -285,7 +339,6 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 	if err := c.Delete(ctx, config); err != nil {
 		t.Fatal(err)
 	}
-	r := &StorageBasedRemediationConfigReconciler{Client: c, APIReader: c, Scheme: scheme}
 	for range 2 {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 			t.Fatal(err)
@@ -310,5 +363,68 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 	condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
 	if condition == nil || condition.Reason != "RetirementPending" {
 		t.Fatalf("legacy retirement not reported: %+v", condition)
+	}
+	if err := c.Get(ctx, legacyKey, &rbacv1.ClusterRoleBinding{}); err != nil {
+		t.Fatalf("agent binding was removed with retirement pending: %v", err)
+	}
+	config.Status.Retirement = &api.RetirementStatus{Phase: blockpernode.Released, InventoryComplete: true}
+	if err := c.Status().Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, legacyKey, &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("legacy binding remains after retirement: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(config), &api.StorageBasedRemediationConfig{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("configuration finalizer remains: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: config.Namespace, Name: "sbr-agent"}, &corev1.ServiceAccount{}); err != nil {
+		t.Fatalf("shared agent account was removed: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Name: privilegedSCCRole + "-" + config.Namespace}, &rbacv1.ClusterRoleBinding{}); err != nil {
+		t.Fatalf("shared SCC binding was removed: %v", err)
+	}
+	for _, scenario := range []string{"absent", "foreign"} {
+		t.Run(scenario, func(t *testing.T) {
+			config := watcherConfig()
+			config.Name, config.UID, config.Generation = scenario, "", 0
+			if err := c.Create(ctx, config); err != nil {
+				t.Fatal(err)
+			}
+			key := client.ObjectKey{Name: "sbr-agent-" + config.Namespace + "-" + config.Name}
+			if scenario == "foreign" {
+				if _, err := r.ensureServiceAccount(ctx, config, config.Namespace, logr.Discard()); err != nil {
+					t.Fatal(err)
+				}
+				binding := &rbacv1.ClusterRoleBinding{}
+				if err := c.Get(ctx, key, binding); err != nil {
+					t.Fatal(err)
+				}
+				binding.Labels[blockpernode.ConfigurationUIDLabel] = "other-uid"
+				if err := c.Update(ctx, binding); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.Delete(ctx, config); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(config), &api.StorageBasedRemediationConfig{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("configuration finalizer remains: %v", err)
+			}
+			if scenario == "foreign" {
+				binding := &rbacv1.ClusterRoleBinding{}
+				if err := c.Get(ctx, key, binding); err != nil || binding.Labels[blockpernode.ConfigurationUIDLabel] != "other-uid" {
+					t.Fatalf("foreign binding changed: %+v %v", binding, err)
+				}
+			}
+		})
 	}
 }

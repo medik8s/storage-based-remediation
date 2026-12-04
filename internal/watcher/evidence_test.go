@@ -15,6 +15,9 @@ func defaultTiming() blockpernode.ProbeTiming {
 }
 
 func TestExpiryUsesContinuousCompletedProgress(t *testing.T) {
+	const expiry = 81 * time.Second
+	const poll = 5 * time.Second
+	const firstPoll = ((expiry + poll - 1) / poll) * poll
 	timing := defaultTiming()
 	start := time.Now()
 	for _, initial := range []corev1.ConditionStatus{corev1.ConditionFalse, corev1.ConditionUnknown, ""} {
@@ -24,33 +27,73 @@ func TestExpiryUsesContinuousCompletedProgress(t *testing.T) {
 				condition = &corev1.NodeCondition{Status: initial}
 			}
 			var e Evidence
-			for second := 0; second <= 80; second += 5 {
-				if status, _ := e.Observe(start.Add(time.Duration(second)*time.Second), 40, timing, condition); status != "" {
-					t.Fatalf("early expiry at %d", second)
+			for elapsed := time.Duration(0); elapsed < expiry; elapsed += poll {
+				if status, _ := e.Observe(start.Add(elapsed), 40, timing, condition); status != "" {
+					t.Fatalf("early expiry at %s", elapsed)
 				}
 			}
-			if status, reason := e.Observe(start.Add(81*time.Second), 40, timing, condition); status != corev1.ConditionTrue || reason != "HeartbeatTimeout" {
+			if status, reason := e.Observe(start.Add(expiry), 40, timing, condition); status != corev1.ConditionTrue || reason != "HeartbeatTimeout" {
 				t.Fatalf("threshold result %s %s", status, reason)
 			}
 		})
 	}
 	var e Evidence
 	condition := &corev1.NodeCondition{Status: corev1.ConditionFalse}
-	for second := 0; second <= 80; second += 5 {
-		e.Observe(start.Add(time.Duration(second)*time.Second), 40, timing, condition)
+	for elapsed := time.Duration(0); elapsed < expiry; elapsed += poll {
+		e.Observe(start.Add(elapsed), 40, timing, condition)
 	}
-	if status, _ := e.Observe(start.Add(81*time.Second), 41, timing, condition); status != "" || e.Classification != "Progressing" {
+	if status, _ := e.Observe(start.Add(expiry), 41, timing, condition); status != "" || e.Classification != "Progressing" {
 		t.Fatal("advance did not precede boundary expiry")
 	}
 	e.Reset("Restart")
-	first := 0
-	for second := 0; second <= 85; second += 5 {
-		if status, _ := e.Observe(start.Add(time.Duration(second)*time.Second), 40, timing, condition); status == corev1.ConditionTrue {
-			first = second
+	first := time.Duration(0)
+	for elapsed := time.Duration(0); elapsed <= firstPoll; elapsed += poll {
+		if status, _ := e.Observe(start.Add(elapsed), 40, timing, condition); status == corev1.ConditionTrue {
+			first = elapsed
+			break
 		}
 	}
-	if first != 85 {
-		t.Fatalf("first fixed poll %d", first)
+	if first != firstPoll {
+		t.Fatalf("first fixed poll=%s, want %s", first, firstPoll)
+	}
+}
+
+func TestExpiryDiscardsEarlierRecoveryAdvances(t *testing.T) {
+	for _, priorStatus := range []corev1.ConditionStatus{corev1.ConditionTrue, corev1.ConditionFalse} {
+		t.Run(string(priorStatus), func(t *testing.T) {
+			timing := defaultTiming()
+			now := time.Now()
+			condition := &corev1.NodeCondition{Status: priorStatus}
+			var evidence Evidence
+			evidence.Observe(now, 95, timing, condition)
+			evidence.Observe(now.Add(5*time.Second), 97, timing, condition)
+			progress := now.Add(10 * time.Second)
+			evidence.Observe(progress, 99, timing, condition)
+			for elapsed := 5 * time.Second; elapsed < 81*time.Second; elapsed += 5 * time.Second {
+				if status, _ := evidence.Observe(progress.Add(elapsed), 99, timing, condition); status != "" || evidence.advances != 2 {
+					t.Fatalf("repeat at %s changed status=%s or advances=%d", elapsed, status, evidence.advances)
+				}
+			}
+			expiry := progress.Add(81 * time.Second)
+			want := corev1.ConditionTrue
+			if priorStatus == corev1.ConditionTrue {
+				want = ""
+			}
+			if status, _ := evidence.Observe(expiry, 99, timing, condition); status != want || evidence.Classification != "Expired" ||
+				evidence.advances != 0 || !evidence.baseline || evidence.completed != 99 || evidence.progress != progress {
+				t.Fatalf("expiry status=%s, evidence=%+v", status, evidence)
+			}
+			condition.Status = corev1.ConditionTrue
+			for index, sequence := range []uint64{101, 102, 103} {
+				want := corev1.ConditionStatus("")
+				if index == 2 {
+					want = corev1.ConditionFalse
+				}
+				if status, _ := evidence.Observe(expiry.Add(time.Duration(index+1)*5*time.Second), sequence, timing, condition); status != want {
+					t.Fatalf("advance %d produced %s, want %s", index+1, status, want)
+				}
+			}
+		})
 	}
 }
 

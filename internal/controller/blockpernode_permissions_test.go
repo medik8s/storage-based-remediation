@@ -6,11 +6,15 @@ import (
 	"reflect"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	api "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
@@ -21,6 +25,75 @@ type permissionCreateClient struct {
 	failKind string
 	err      error
 	creates  []string
+}
+
+type watcherDiscoveryMapper struct {
+	meta.RESTMapper
+	err error
+}
+
+func (m *watcherDiscoveryMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if gk.Group == "security.openshift.io" && gk.Kind == "SecurityContextConstraints" {
+		return &meta.RESTMapping{}, m.err
+	}
+	return m.RESTMapper.RESTMapping(gk, versions...)
+}
+
+type watcherDiscoveryClient struct {
+	client.Client
+	mapper meta.RESTMapper
+}
+
+func (c watcherDiscoveryClient) RESTMapper() meta.RESTMapper { return c.mapper }
+
+func TestWatcherDiscoveryRetriesBeforeCreatingDeployment(t *testing.T) {
+	for _, platform := range []string{"OpenShift", "Kubernetes"} {
+		t.Run(platform, func(t *testing.T) {
+			ctx := context.Background()
+			config := watcherConfig()
+			node := watcherNode("target")
+			r := watcherReconciler(config, &node)
+			r.isOpenShift = nil
+			mapper := &watcherDiscoveryMapper{RESTMapper: r.RESTMapper()}
+			r.Client = watcherDiscoveryClient{Client: r.Client, mapper: mapper}
+			reconcile := func() error {
+				t.Helper()
+				if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+					t.Fatal(err)
+				}
+				_, err := r.reconcileBlockPerNode(ctx, config, "image")
+				return err
+			}
+			version := schema.GroupVersion{Group: "security.openshift.io", Version: "v1"}
+			incomplete := apiutil.ErrResourceDiscoveryFailed{version: &meta.NoResourceMatchError{PartialResource: version.WithResource("")}}
+			for _, discoveryErr := range []error{apierrors.NewServiceUnavailable("discovery unavailable"), &incomplete} {
+				mapper.err = discoveryErr
+				if err := reconcile(); !errors.Is(err, discoveryErr) || r.isOpenShift != nil {
+					t.Fatalf("inconclusive discovery was cached: %v", err)
+				}
+				deployments := &appsv1.DeploymentList{}
+				if err := r.List(ctx, deployments, client.InNamespace(config.Namespace)); err != nil || len(deployments.Items) != 0 {
+					t.Fatalf("inconclusive discovery created a watcher Deployment: %v", err)
+				}
+			}
+			mapper.err = nil
+			if platform == "Kubernetes" {
+				mapper.err = &meta.NoKindMatchError{GroupKind: version.WithKind("SecurityContextConstraints").GroupKind()}
+			}
+			if err := reconcile(); err != nil {
+				t.Fatal(err)
+			}
+			deployments := &appsv1.DeploymentList{}
+			if err := r.List(ctx, deployments, client.InNamespace(config.Namespace)); err != nil || len(deployments.Items) != 1 {
+				t.Fatalf("confirmed platform did not create one watcher Deployment: %v", err)
+			}
+			key := client.ObjectKey{Name: watcherSCCBindingName(config.Namespace)}
+			err := r.Get(ctx, key, &rbacv1.ClusterRoleBinding{})
+			if platform == "OpenShift" && err != nil || platform == "Kubernetes" && !apierrors.IsNotFound(err) {
+				t.Fatalf("unexpected SCC binding on %s: %v", platform, err)
+			}
+		})
+	}
 }
 
 func (c *permissionCreateClient) Create(ctx context.Context, object client.Object, options ...client.CreateOption) error {
@@ -157,5 +230,63 @@ func TestPerNodePermissionsCreation(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestWatcherSCCBindingIsOwnedAndRemovedSeparately(t *testing.T) {
+	ctx := context.Background()
+	config := watcherConfig()
+	name := watcherSCCBindingName(config.Namespace)
+	sharedRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: privilegedSCCRole}}
+	agentBinding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: privilegedSCCRole + "-" + config.Namespace}}
+	r := watcherReconciler(config, sharedRole, agentBinding)
+	openShift := true
+	r.isOpenShift = &openShift
+	for range 2 {
+		if err := r.ensureWatcherPermissions(ctx, config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binding := &rbacv1.ClusterRoleBinding{}
+	key := client.ObjectKey{Name: name}
+	if err := r.Get(ctx, key, binding); err != nil {
+		t.Fatal(err)
+	}
+	if binding.Labels[blockpernode.ConfigurationUIDLabel] != string(config.UID) || !bindingGrantsRole(binding, privilegedSCCRole, watcherAccountName, config.Namespace) {
+		t.Fatalf("invalid watcher SCC binding: %+v", binding)
+	}
+	binding.Labels[blockpernode.ConfigurationUIDLabel] = "other-uid"
+	if err := r.Update(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.removeWatcherPermissions(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, key, binding); err != nil || binding.Labels[blockpernode.ConfigurationUIDLabel] != "other-uid" {
+		t.Fatalf("foreign watcher SCC binding changed: %+v %v", binding, err)
+	}
+	binding.Labels[blockpernode.ConfigurationUIDLabel] = string(config.UID)
+	if err := r.Update(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ensureWatcherPermissions(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, key, binding); !apierrors.IsNotFound(err) {
+		t.Fatalf("watcher SCC binding remains: %v", err)
+	}
+	if err := r.removeWatcherPermissions(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []client.Object{sharedRole, agentBinding} {
+		if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatalf("shared SCC permission missing: %v", err)
+		}
 	}
 }

@@ -65,6 +65,9 @@ func RegisterWriter(ctx context.Context, c client.Client, node *corev1.Node, own
 			return ProbeWriter{}, fmt.Errorf("read storage order: %w", err)
 		}
 	}
+	if order.FailureRevision != "" && order.Writer == w {
+		return w, nil
+	}
 	if order.Writer.NodeUID != node.UID || order.Writer.ConfigUID != w.ConfigUID || order.FailureRevision == "" {
 		order = StorageOrder{FailureRevision: uuid.NewString()}
 	}

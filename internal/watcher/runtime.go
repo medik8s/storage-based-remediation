@@ -17,8 +17,9 @@ import (
 
 const storageVisibilityAllowance = time.Second
 
-type Reader interface {
+type probeDevice interface {
 	Read() (sbdprotocol.PerNodeHeartbeat, error)
+	Close() error
 }
 
 type Runtime struct {
@@ -26,8 +27,8 @@ type Runtime struct {
 	PodUID     types.UID
 	Nodes      *NodeState
 	Client     client.Client
-	Readers    map[types.UID]Reader
 	Log        logr.Logger
+	openDevice func(string) (probeDevice, error)
 }
 
 func (r *Runtime) Run(ctx context.Context) {
@@ -41,23 +42,86 @@ func (r *Runtime) Run(ctx context.Context) {
 			r.Log.Info("Target state", "target", target.Name, "classification", "Unknown", "reason", reason)
 			continue
 		}
-		reader := r.Readers[target.UID]
-		if reader == nil {
-			continue
-		}
 		workers.Add(1)
-		go func() { defer workers.Done(); r.runTarget(ctx, target, reader) }()
+		go func() { defer workers.Done(); r.runTarget(ctx, target) }()
 	}
 	workers.Wait()
 }
 
 type readResult struct {
-	frame     sbdprotocol.PerNodeHeartbeat
-	err       error
-	completed time.Time
+	frame      sbdprotocol.PerNodeHeartbeat
+	err        error
+	openFailed bool
+	completed  time.Time
 }
 
-func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarget, reader Reader) {
+type readEvent int
+
+const (
+	readStopped readEvent = iota
+	readCompleted
+	readPoll
+	readDeadline
+)
+
+func waitReadEvent(ctx context.Context, polls, deadline <-chan time.Time, results <-chan readResult) (readEvent, *readResult) {
+	var event readEvent
+	select {
+	case <-ctx.Done():
+		return readStopped, nil
+	case <-polls:
+		event = readPoll
+	case <-deadline:
+		event = readDeadline
+	case sample := <-results:
+		return readCompleted, &sample
+	}
+	// A poll or timer can be ready at the same time as the result.
+	select {
+	case sample := <-results:
+		return event, &sample
+	default:
+		return event, nil
+	}
+}
+
+// readDevice owns the handle so cancellation cannot close it during an open or a read.
+func (r *Runtime) readDevice(ctx context.Context, path string, requests <-chan chan<- readResult) {
+	open := r.openDevice
+	if open == nil {
+		open = func(path string) (probeDevice, error) {
+			return blockpernode.OpenDevice(path, false)
+		}
+	}
+	var device probeDevice
+	defer func() {
+		if device != nil {
+			_ = device.Close()
+		}
+	}()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case result := <-requests:
+			if device == nil {
+				handle, err := open(path)
+				if err != nil {
+					result <- readResult{err: err, openFailed: true, completed: time.Now()}
+					continue
+				}
+				device = handle
+				if ctx.Err() != nil {
+					return
+				}
+			}
+			frame, err := device.Read()
+			result <- readResult{frame: frame, err: err, completed: time.Now()}
+		}
+	}
+}
+
+func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarget) {
 	timing := *target.Timing
 	ticker := time.NewTicker(timing.ProbeInterval.Duration)
 	defer ticker.Stop()
@@ -68,10 +132,24 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	var result <-chan readResult
 	var deadline <-chan time.Time
 	var timer *time.Timer
-	var started time.Time
+	var deadlineAt time.Time
 	var readEpoch uint64
 	var readNode *corev1.Node
 	late := false
+	requests := make(chan chan<- readResult, 1)
+	deviceDone := make(chan struct{})
+	go func() {
+		defer close(deviceDone)
+		r.readDevice(ctx, target.Probe.DevicePath, requests)
+	}()
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		if result == nil {
+			<-deviceDone
+		}
+	}()
 	refresh := func() *corev1.Node {
 		node, currentEpoch, available := r.Nodes.Snapshot(target.Name)
 		if !available || !r.Assignment.Matches(node, target, r.PodUID) {
@@ -99,68 +177,69 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 		}
 		ch := make(chan readResult, 1)
 		result = ch
-		started, late = time.Now(), false
+		deadlineAt, late = time.Now().Add(timing.ReadDeadline()), false
 		readEpoch, readNode = epoch, observed
 		timer = time.NewTimer(timing.ReadDeadline())
 		deadline = timer.C
-		go func() {
-			frame, err := reader.Read()
-			ch <- readResult{frame: frame, err: err, completed: time.Now()}
-		}()
+		requests <- ch
+	}
+	handleSample := func(sample readResult) {
+		result = nil
+		timer.Stop()
+		deadline = nil
+		if sample.err != nil {
+			reason, message := "ReadError", "Probe read failed"
+			if sample.openFailed {
+				reason, message = "OpenError", "Probe open failed"
+			}
+			evidence.Reset(reason)
+			r.Log.Error(sample.err, message, "target", target.Name, "devicePath", target.Probe.DevicePath)
+			return
+		}
+		if late || sample.completed.After(deadlineAt) {
+			evidence.Reset("LateRead")
+			return
+		}
+		node := refresh()
+		if node == nil {
+			return
+		}
+		if readEpoch != epoch || !blockpernode.SameStorageState(readNode, observed) {
+			evidence.Reset("NodeStateChangedDuringRead")
+			return
+		}
+		order, ok := blockpernode.CurrentOrder(node)
+		if !ok || sample.frame.Producer != order.Writer.Producer {
+			evidence.Reset("WriterChanged")
+			return
+		}
+		status, reason := evidence.Observe(sample.completed, sample.frame.CompletedSequence, timing, blockpernode.Condition(observed))
+		if evidence.Classification == "Expired" && order.NewFailure(sample.frame.Sequence) {
+			status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
+		}
+		r.Log.V(1).Info("Target state", "target", target.Name,
+			"classification", evidence.Classification, "reason", evidence.Reason,
+			"sequence", sample.frame.Sequence, "completedSequence", sample.frame.CompletedSequence)
+		if status != "" {
+			r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame)
+		}
 	}
 	startRead()
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
 	for {
-		select {
-		case <-ctx.Done():
+		event, sample := waitReadEvent(ctx, ticker.C, deadline, result)
+		if sample != nil {
+			handleSample(*sample)
+		}
+		switch event {
+		case readStopped:
 			return
-		case <-ticker.C:
+		case readPoll:
 			startRead()
-		case <-deadline:
-			late, deadline = true, nil
-			evidence.Reset("ReadTimeout")
-			r.Log.Info("Target state", "target", target.Name, "classification", evidence.Classification, "reason", evidence.Reason)
-		case sample := <-result:
-			result = nil
-			if timer != nil {
-				timer.Stop()
-			}
-			deadline = nil
-			if late || sample.completed.Sub(started) > timing.ReadDeadline() {
-				evidence.Reset("LateRead")
-				continue
-			}
-			if sample.err != nil {
-				evidence.Reset("ReadError")
-				r.Log.Error(sample.err, "Probe read failed", "target", target.Name)
-				continue
-			}
-			node := refresh()
-			if node == nil {
-				continue
-			}
-			if readEpoch != epoch || !blockpernode.SameStorageState(readNode, observed) {
-				evidence.Reset("NodeStateChangedDuringRead")
-				continue
-			}
-			order, ok := blockpernode.CurrentOrder(node)
-			if !ok || sample.frame.Producer != order.Writer.Producer {
-				evidence.Reset("WriterChanged")
-				continue
-			}
-			status, reason := evidence.Observe(sample.completed, sample.frame.CompletedSequence, timing, blockpernode.Condition(observed))
-			if evidence.Classification == "Expired" && order.NewFailure(sample.frame.Sequence) {
-				status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
-			}
-			r.Log.Info("Target state", "target", target.Name,
-				"classification", evidence.Classification, "reason", evidence.Reason,
-				"sequence", sample.frame.Sequence, "completedSequence", sample.frame.CompletedSequence)
-			if status != "" {
-				r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame)
+		case readDeadline:
+			if sample == nil {
+				late, deadline = true, nil
+				evidence.Reset("ReadTimeout")
+				r.Log.Info("Target state", "target", target.Name, "classification", evidence.Classification, "reason", evidence.Reason)
 			}
 		}
 	}
@@ -192,9 +271,14 @@ func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTar
 		if candidate == nil {
 			candidate = current
 		}
+		previous := blockpernode.Condition(candidate)
+		// The sample completion limits evidence age. The patch attempt supplies the transition time.
 		err := blockpernode.PatchWatcherObservation(attempt, r.Client, candidate.DeepCopy(), status, reason, time.Now(), sequence)
 		cancel()
 		if err == nil {
+			if previous == nil || previous.Status != status {
+				r.Log.Info("Storage condition changed", "target", target.Name, "status", status, "reason", reason)
+			}
 			return
 		}
 		remaining = target.Timing.Gap() - time.Since(sampled)

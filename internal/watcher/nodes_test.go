@@ -64,6 +64,9 @@ func TestNodeWatchLossInvalidatesSynchronizedState(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
+	if lists.Load() != 1 || watches.Load() != 1 {
+		t.Fatalf("startup lists=%d watches=%d", lists.Load(), watches.Load())
+	}
 	close(endWatch)
 	limit = time.After(time.Second)
 	for {
@@ -79,9 +82,84 @@ func TestNodeWatchLossInvalidatesSynchronizedState(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if lists.Load() != 1 || watches.Load() != 1 {
-		t.Fatalf("startup lists=%d watches=%d", lists.Load(), watches.Load())
+}
+
+func TestInvalidationDiscardsListWhileWatchOpens(t *testing.T) {
+	state := NewNodeState()
+	watchStarted, allowWatch := make(chan struct{}), make(chan struct{})
+	var lists atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if request.URL.Query().Get("watch") != "true" {
+			version := "1"
+			if lists.Add(1) > 1 {
+				version = "2"
+			}
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+				ListMeta: metav1.ListMeta{ResourceVersion: version},
+				Items:    []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "a", ResourceVersion: version}}},
+			})
+			return
+		}
+		if request.URL.Query().Get("resourceVersion") == "1" {
+			close(watchStarted)
+			select {
+			case <-allowWatch:
+			case <-request.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-request.Context().Done()
+	}))
+	defer server.Close()
+	c, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- state.listAndWatch(ctx, c) }()
+	select {
+	case <-watchStarted:
+	case <-ctx.Done():
+		t.Fatal("first List did not reach Watch")
+	}
+	state.Invalidate()
+	_, invalidated, _ := state.Snapshot("a")
+	close(allowWatch)
+	select {
+	case err := <-first:
+		if err == nil {
+			t.Fatal("watch accepted the invalidated list")
+		}
+	case <-ctx.Done():
+		t.Fatal("watch did not discard the invalidated list")
+	}
+	if node, epoch, available := state.Snapshot("a"); available || epoch != invalidated || node != nil {
+		t.Fatalf("invalidated list changed the Node cache: node=%v generation=%d available=%t", node, epoch, available)
+	}
+	done := make(chan struct{})
+	go func() { state.Synchronize(ctx, c); close(done) }()
+	for {
+		node, epoch, available := state.Snapshot("a")
+		if available {
+			if node == nil || node.ResourceVersion != "2" || epoch <= invalidated {
+				t.Fatalf("cache did not publish a fresh list: node=%v generation=%d", node, epoch)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("fresh List and Watch did not synchronize")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
 }
 
 func TestNodeWatchRetainsRelevantEventsBetweenSnapshots(t *testing.T) {

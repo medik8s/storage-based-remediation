@@ -66,7 +66,15 @@ func TestOwnerAndAssignmentChecks(t *testing.T) {
 			t.Fatalf("accepted phase %s", phase)
 		}
 	}
-	for _, value := range []string{"{}", `{"version":2}`, `{"version":1,"phase":"other"}`} {
+	o.Phase = Active
+	valid, _ := json.Marshal(o)
+	if decoded, err := DecodeOwner(string(valid)); err != nil || decoded != o {
+		t.Fatalf("valid owner: %+v, %v", decoded, err)
+	}
+	invalid := o
+	invalid.Phase = "other"
+	badPhase, _ := json.Marshal(invalid)
+	for _, value := range []string{"{}", `{"version":2}`, string(badPhase)} {
 		if _, err := DecodeOwner(value); err == nil {
 			t.Fatal("accepted invalid owner")
 		}

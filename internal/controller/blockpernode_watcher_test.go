@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,7 +46,7 @@ func watcherReconciler(objects ...client.Object) *StorageBasedRemediationConfigR
 	_ = rbacv1.AddToScheme(scheme)
 	_ = api.AddToScheme(scheme)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} }).WithStatusSubresource(&api.StorageBasedRemediationConfig{}, &corev1.Node{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{}).WithObjects(objects...).Build()
-	return &StorageBasedRemediationConfigReconciler{Client: c, Scheme: scheme}
+	return &StorageBasedRemediationConfigReconciler{Client: c, Scheme: scheme, isOpenShift: ptr.To(false)}
 }
 
 func ownerFor(config *api.StorageBasedRemediationConfig, node *corev1.Node, group string) {
@@ -288,6 +292,78 @@ func TestNodeAssignmentsPreserveFieldsAndSkipRepeatedWrites(t *testing.T) {
 	}
 }
 
+func TestAssignmentRechecksLiveNodeInputs(t *testing.T) {
+	for _, name := range []string{"condition", "selector", "zone", "owner", "assignment", "uid", "concurrent update"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			config := watcherConfig()
+			config.Spec.NodeSelector = map[string]string{"selected": "true"}
+			node := watcherNode("target")
+			node.Labels["selected"] = "true"
+			node.Annotations = map[string]string{}
+			r := watcherReconciler(&node)
+			key := client.ObjectKeyFromObject(&node)
+			if err := r.Get(ctx, key, &node); err != nil {
+				t.Fatal(err)
+			}
+			cached := node.DeepCopy()
+			switch name {
+			case "condition":
+				node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+				if err := r.Status().Update(ctx, &node); err != nil {
+					t.Fatal(err)
+				}
+			case "selector":
+				node.Labels["selected"] = "false"
+			case "zone":
+				node.Labels[corev1.LabelTopologyZone] = "different"
+			case "owner", "assignment":
+				if node.Annotations == nil {
+					node.Annotations = map[string]string{}
+				}
+				key := blockpernode.OwnerAnnotation
+				if name == "assignment" {
+					key = blockpernode.AssignmentAnnotation
+				}
+				node.Annotations[key] = "new value"
+			case "uid":
+				cached.UID = "previous-node"
+			case "concurrent update":
+				r.Client = &nodeWriteConflictClient{Client: r.Client}
+			}
+			if name != "condition" && name != "concurrent update" {
+				if err := r.Update(ctx, &node); err != nil {
+					t.Fatal(err)
+				}
+			}
+			updated, err := r.updateNodeAssignment(ctx, config, cached, blockpernode.Active, "group")
+			if name == "condition" {
+				if err != nil || nodeReady(updated) != corev1.ConditionTrue {
+					t.Fatalf("assignment lost unrelated Node status: %+v %v", updated, err)
+				}
+			} else if !apierrors.IsConflict(err) {
+				t.Fatalf("stale assignment result: %+v %v", updated, err)
+			}
+		})
+	}
+}
+
+type nodeWriteConflictClient struct{ client.Client }
+
+func (c *nodeWriteConflictClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
+	if node, ok := object.(*corev1.Node); ok {
+		live := &corev1.Node{}
+		if err := c.Client.Get(ctx, client.ObjectKeyFromObject(node), live); err != nil {
+			return err
+		}
+		live.Labels["unrelated"] = "changed-after-get"
+		if err := c.Client.Update(ctx, live); err != nil {
+			return err
+		}
+	}
+	return c.Client.Update(ctx, object, options...)
+}
+
 func probeObjects() (*api.StorageBasedRemediationConfig, *corev1.Node, *appsv1.DaemonSet, *corev1.Pod, *corev1.PersistentVolumeClaim, *corev1.PersistentVolume) {
 	config := watcherConfig()
 	node := watcherNode("a")
@@ -353,11 +429,17 @@ func TestProbeTimingUsesOwningPodAndPendingRemovesOldDevice(t *testing.T) {
 		t.Fatalf("Pod timing not copied: %+v %v", timing, err)
 	}
 	assignment := blockpernode.WatcherTargets{Version: 1, ConfigUID: config.UID, Group: "group", Targets: []blockpernode.WatcherTarget{{Name: node.Name, UID: node.UID, OwnershipGeneration: "generation", Probe: mapping, Timing: timing}}}
-	bound, _ := buildWatcherDeployment(config, assignment, []string{"host"}, "image")
+	bound, err := buildWatcherDeployment(config, assignment, []string{"host"}, "image")
+	if err != nil {
+		t.Fatal(err)
+	}
 	pvc.Status.Phase = corev1.ClaimPending
 	pvc.Spec.VolumeName = ""
 	r = watcherReconciler(pod, pvc, pv)
-	assignment.Targets[0].Probe, assignment.Targets[0].Timing, _, _ = r.discoverProbe(context.Background(), config, daemon, node, 0)
+	assignment.Targets[0].Probe, assignment.Targets[0].Timing, _, err = r.discoverProbe(context.Background(), config, daemon, node, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pending, err := buildWatcherDeployment(config, assignment, []string{"host"}, "image")
 	if err != nil {
 		t.Fatal(err)
@@ -365,14 +447,13 @@ func TestProbeTimingUsesOwningPodAndPendingRemovesOldDevice(t *testing.T) {
 	if len(bound.Spec.Template.Spec.Volumes) != 1 || len(pending.Spec.Template.Spec.Volumes) != 0 || len(pending.Spec.Template.Spec.Containers[0].VolumeDevices) != 0 {
 		t.Fatal("pending replacement retained old reference")
 	}
-	pod.Spec.Containers[0].Env[0].ValueFrom = &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}
-	r = watcherReconciler(pod, pv)
+	pod.Spec.Containers[0].Env[0] = corev1.EnvVar{Name: blockpernode.ProbeIntervalEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}
 	pvc.Status.Phase = corev1.ClaimBound
 	pvc.Spec.VolumeName = pv.Name
-	_ = r.Create(context.Background(), pvc)
-	_, timing, _, _ = r.discoverProbe(context.Background(), config, daemon, node, 0)
-	if timing != nil {
-		t.Fatal("unresolved Pod timing accepted")
+	r = watcherReconciler(pod, pvc, pv)
+	mapping, timing, boundPV, err := r.discoverProbe(context.Background(), config, daemon, node, 0)
+	if err != nil || mapping == nil || mapping.ClaimUID != pvc.UID || boundPV == nil || boundPV.UID != pv.UID || timing != nil {
+		t.Fatalf("expected bound claim with unknown timing: mapping=%+v timing=%+v PV=%v err=%v", mapping, timing, boundPV, err)
 	}
 }
 
@@ -399,8 +480,8 @@ func TestHostSelectionIntersectsAllVolumesAndExcludesUnmappedTargets(t *testing.
 	group := watcherGroup{Nodes: []corev1.Node{a, b}}
 	nodes := []corev1.Node{a, b, rackOnly, diskOnly, both}
 	volumes := []*corev1.PersistentVolume{pv, pv2}
-	hosts, err := r.eligibleWatcherHosts(ctx, group, nodes, volumes)
-	if err != nil || !reflect.DeepEqual(hosts, []string{"both"}) {
+	hosts, err := r.eligibleWatcherHosts(ctx, group, nodes, volumes, nil)
+	if err != nil || !reflect.DeepEqual(hosts.schedulable, []string{"both"}) {
 		t.Fatalf("hosts %v %v", hosts, err)
 	}
 	csi := &storagev1.CSINode{}
@@ -412,23 +493,23 @@ func TestHostSelectionIntersectsAllVolumesAndExcludesUnmappedTargets(t *testing.
 	if err := r.Update(ctx, csi); err != nil {
 		t.Fatalf("remove host CSI driver: %v", err)
 	}
-	hosts, err = r.eligibleWatcherHosts(ctx, group, nodes, volumes)
-	if err != nil || len(hosts) != 0 {
+	hosts, err = r.eligibleWatcherHosts(ctx, group, nodes, volumes, nil)
+	if err != nil || len(hosts.schedulable) != 0 {
 		t.Fatalf("host without required CSI driver accepted: %v %v", hosts, err)
 	}
 	csi.Spec.Drivers = drivers
 	if err := r.Update(ctx, csi); err != nil {
 		t.Fatalf("restore host CSI driver: %v", err)
 	}
-	hosts, err = r.eligibleWatcherHosts(ctx, group, nodes, volumes)
-	if err != nil || !reflect.DeepEqual(hosts, []string{"both"}) {
+	hosts, err = r.eligibleWatcherHosts(ctx, group, nodes, volumes, nil)
+	if err != nil || !reflect.DeepEqual(hosts.schedulable, []string{"both"}) {
 		t.Fatalf("restored host not eligible: %v %v", hosts, err)
 	}
 	old := csiFor(both)
 	old.OwnerReferences[0].UID = "old-node"
 	r = watcherReconciler(old)
-	hosts, err = r.eligibleWatcherHosts(ctx, group, nodes, volumes)
-	if err != nil || len(hosts) != 0 {
+	hosts, err = r.eligibleWatcherHosts(ctx, group, nodes, volumes, nil)
+	if err != nil || len(hosts.schedulable) != 0 {
 		t.Fatalf("old CSI owner accepted: %v %v", hosts, err)
 	}
 }
@@ -450,7 +531,7 @@ func TestWatcherTemplatesAreStableAndCheckDevicePaths(t *testing.T) {
 		t.Fatal("unsafe watcher workload settings")
 	}
 	first.Spec.Template.Spec.Containers[0].VolumeDevices[0].DevicePath = "/dev/wrong"
-	if validateWatcherDevices(w, &first.Spec.Template.Spec) == nil {
+	if validateWatcherDevices(w, &first.Spec.Template.Spec, &first.Spec.Template.Spec.Containers[0]) == nil {
 		t.Fatal("payload/device mismatch accepted")
 	}
 	empty, _ := buildWatcherDeployment(config, w, nil, "image")
@@ -469,15 +550,35 @@ func currentWatcherFixture() (*appsv1.Deployment, *appsv1.ReplicaSet, *corev1.Po
 	return d, rs, p
 }
 
+func testCurrentWatcherPod(r *StorageBasedRemediationConfigReconciler, ctx context.Context, pod *corev1.Pod, deployment *appsv1.Deployment) (bool, error) {
+	template, err := r.watcherReplicaTemplate(ctx, pod, deployment)
+	return (watcherPod{template: template}).matches(&deployment.Spec.Template), err
+}
+
+func testReadyWatcherUID(r *StorageBasedRemediationConfigReconciler, ctx context.Context, deployment *appsv1.Deployment, hosts []string, result *structuralResult) (types.UID, error) {
+	pods, err := r.readWatcherPods(ctx, deployment)
+	if err != nil {
+		return "", err
+	}
+	placement := watcherPlacement{schedulable: hosts, running: map[string][]corev1.Taint{}}
+	for _, host := range hosts {
+		placement.running[host] = nil
+	}
+	if err := r.updateWatcherDeployment(ctx, deployment, deployment.DeepCopy(), placement, pods); err != nil {
+		return "", err
+	}
+	return readyWatcherUID(deployment, pods, placement, watcherGroup{}, result), nil
+}
+
 func TestReadinessDistinguishesMissingReplicaSetFromReadErrors(t *testing.T) {
 	d, _, pod := currentWatcherFixture()
 	r := watcherReconciler(pod)
-	current, err := r.currentWatcherPod(context.Background(), pod, d)
+	current, err := testCurrentWatcherPod(r, context.Background(), pod, d)
 	if current || err != nil {
 		t.Fatalf("missing ReplicaSet result %t %v", current, err)
 	}
 	r.Client = &assignmentClient{Client: r.Client, rsError: fmt.Errorf("cache read failed")}
-	_, err = r.readyWatcherUID(context.Background(), d, []string{"host"}, newStructuralResult())
+	_, err = testReadyWatcherUID(r, context.Background(), d, []string{"host"}, newStructuralResult())
 	if err == nil {
 		t.Fatal("ReplicaSet read error was discarded")
 	}
@@ -500,11 +601,11 @@ func TestReadinessUsesCurrentPodEventsAndRepairsPlacementOnce(t *testing.T) {
 	if d.Spec.Template.Annotations != nil {
 		t.Fatalf("client returned nonempty annotations: %+v", d.Spec.Template.Annotations)
 	}
-	if current, err := r.currentWatcherPod(ctx, pod, d); err != nil || !current {
+	if current, err := testCurrentWatcherPod(r, ctx, pod, d); err != nil || !current {
 		t.Fatalf("current Pod recognition: current=%t error=%v", current, err)
 	}
 	result := newStructuralResult()
-	_, err := r.readyWatcherUID(ctx, d, []string{"host"}, result)
+	_, err := testReadyWatcherUID(r, ctx, d, []string{"host"}, result)
 	if err != nil {
 		t.Fatalf("evaluate old Pod Event: %v", err)
 	}
@@ -516,7 +617,7 @@ func TestReadinessUsesCurrentPodEventsAndRepairsPlacementOnce(t *testing.T) {
 		t.Fatalf("create current mount Event: %v", err)
 	}
 	result = newStructuralResult()
-	if _, err := r.readyWatcherUID(ctx, d, []string{"host"}, result); err != nil {
+	if _, err := testReadyWatcherUID(r, ctx, d, []string{"host"}, result); err != nil {
 		t.Fatalf("evaluate current mount Event: %v", err)
 	}
 	if !result.failures["VolumeSetupFailed"] {
@@ -527,21 +628,21 @@ func TestReadinessUsesCurrentPodEventsAndRepairsPlacementOnce(t *testing.T) {
 		t.Fatalf("set current Pod Ready: %v", err)
 	}
 	result = newStructuralResult()
-	ready, err := r.readyWatcherUID(ctx, d, []string{"host"}, result)
+	ready, err := testReadyWatcherUID(r, ctx, d, []string{"host"}, result)
 	if err != nil || ready == "" || result.failures["VolumeSetupFailed"] {
 		t.Fatalf("old Event overrode Ready: ready=%s failures=%+v error=%v", ready, result.failures, err)
 	}
 	counted := &assignmentClient{Client: r.Client}
 	r.Client = counted
 	result = newStructuralResult()
-	_, err = r.readyWatcherUID(ctx, d, []string{"other"}, result)
+	_, err = testReadyWatcherUID(r, ctx, d, []string{"other"}, result)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.Spec.Template.Annotations[placementRepair] != string(pod.UID) || counted.updates != 1 {
 		t.Fatal("disallowed host did not request one replacement")
 	}
-	_, err = r.readyWatcherUID(ctx, d, []string{"other"}, newStructuralResult())
+	_, err = testReadyWatcherUID(r, ctx, d, []string{"other"}, newStructuralResult())
 	if err != nil || counted.updates != 1 {
 		t.Fatalf("old-template Pod caused repeated replacement: updates=%d error=%v", counted.updates, err)
 	}
@@ -557,7 +658,7 @@ func TestScheduledWatcherIgnoresEarlierSchedulingFailure(t *testing.T) {
 		t.Fatalf("read Deployment: %v", err)
 	}
 	result := newStructuralResult()
-	if _, err := r.readyWatcherUID(ctx, d, []string{"host"}, result); err != nil {
+	if _, err := testReadyWatcherUID(r, ctx, d, []string{"host"}, result); err != nil {
 		t.Fatalf("evaluate unscheduled Pod: %v", err)
 	}
 	if _, reason, _ := result.condition(); reason != "SchedulingFailed" {
@@ -579,7 +680,7 @@ func TestScheduledWatcherIgnoresEarlierSchedulingFailure(t *testing.T) {
 		t.Fatalf("earlier scheduling Event disappeared: %v", err)
 	}
 	result = newStructuralResult()
-	if _, err := r.readyWatcherUID(ctx, d, []string{"host"}, result); err != nil {
+	if _, err := testReadyWatcherUID(r, ctx, d, []string{"host"}, result); err != nil {
 		t.Fatalf("evaluate scheduled Pod mount failure: %v", err)
 	}
 	if result.failures["SchedulingFailed"] {
@@ -757,23 +858,63 @@ func (r unavailableReplicaSetReader) Get(ctx context.Context, key client.ObjectK
 	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
+type unavailableProbeReader struct {
+	client.Reader
+	resource string
+}
+
+type unavailableCSIClient struct {
+	client.Client
+	host string
+}
+
+func (c unavailableCSIClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*storagev1.CSINode); ok && key.Name == c.host {
+		return apierrors.NewTimeoutError("CSINode lookup failed", 1)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (r unavailableProbeReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && r.resource == "claim" {
+		return apierrors.NewTimeoutError("claim lookup failed", 1)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func (r unavailableProbeReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	options := (&client.ListOptions{}).ApplyOptions(opts)
+	switch list.(type) {
+	case *corev1.PodList:
+		if r.resource == "watcher pods" && options.LabelSelector != nil {
+			return apierrors.NewTimeoutError("watcher Pod list failed", 1)
+		}
+	case *corev1.EventList:
+		if r.resource == "events" {
+			return apierrors.NewTimeoutError("Event list failed", 1)
+		}
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
 func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
 	config, node, daemon, pod, claim, pv := probeObjects()
 	node.Labels["selected"] = "true"
 	config.Spec.NodeSelector = map[string]string{"selected": "true"}
-	host := watcherNode("host")
-	r := watcherReconciler(config, node, &host, csiFor(host), pod, claim, pv)
+	host, alternate := watcherNode("host"), watcherNode("alternate")
+	r := watcherReconciler(config, node, &host, &alternate, csiFor(host), csiFor(alternate), pod, claim, pv)
 	ctx := context.Background()
 	if err := r.Create(ctx, daemon); err != nil {
 		t.Fatal(err)
 	}
-	reconcile := func() blockpernode.HeartbeatAssignment {
+	image := "image"
+	reconcile := func(wantReadFailure ...bool) blockpernode.HeartbeatAssignment {
 		t.Helper()
 		if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.reconcileBlockPerNode(ctx, config, "image"); err != nil {
-			t.Fatal(err)
+		if _, err := r.reconcileBlockPerNode(ctx, config, image); (err != nil) != (len(wantReadFailure) != 0) {
+			t.Fatalf("unexpected reconcile error: %v", err)
 		}
 		if err := r.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
 			t.Fatal(err)
@@ -800,7 +941,40 @@ func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
 	}
 	watcher := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "watcher", Namespace: config.Namespace, UID: "watcher1", Labels: rs.Spec.Template.Labels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}, Spec: *rs.Spec.Template.Spec.DeepCopy(), Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 	watcher.Spec.NodeName = host.Name
+	readyStatus := watcher.Status
+	watcher.Status = corev1.PodStatus{}
 	if err := r.Create(ctx, watcher); err != nil {
+		t.Fatal(err)
+	}
+	firstMountFailure := &corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: watcher.Namespace, Name: "initial-failed-mount"},
+		InvolvedObject: corev1.ObjectReference{UID: watcher.UID}, Reason: "FailedMount", Message: "initial device mount failed"}
+	if err := r.Create(ctx, firstMountFailure); err != nil {
+		t.Fatal(err)
+	}
+	recorder := record.NewFakeRecorder(10)
+	r.Recorder = recorder
+	if pending := reconcile(); pending != initial {
+		t.Fatalf("watcher with failed mount received authority: %+v", pending)
+	}
+	condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady)
+	if condition == nil || condition.Reason != "VolumeSetupFailed" || condition.Message != "targets=1 mappedProbes=1 groups=1 readyGroups=0" {
+		t.Fatalf("mount failure changed the aggregate condition incorrectly: %+v", condition)
+	}
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "Warning VolumeSetupFailed") || !strings.Contains(event, "target Nodes "+node.Name) || !strings.Contains(event, "initial device mount failed") {
+			t.Fatalf("volume Event does not identify the target and cause: %q", event)
+		}
+	default:
+		t.Fatal("missing volume failure Event")
+	}
+	reconcile()
+	if len(recorder.Events) != 0 {
+		t.Fatalf("repeat emitted %d duplicate Events", len(recorder.Events))
+	}
+	r.Recorder = nil
+	watcher.Status = readyStatus
+	if err := r.Status().Update(ctx, watcher); err != nil {
 		t.Fatal(err)
 	}
 	active := reconcile()
@@ -818,16 +992,313 @@ func TestProbeAssignmentRevokesWatcherAndKeepsGenerationOnRetry(t *testing.T) {
 	if replaced.WatcherPodUID != watcher.UID || replaced.Generation == active.Generation {
 		t.Fatalf("old watcher remained authorized: %+v", replaced)
 	}
+	baseClient := r.Client
+	r.Client = unavailableCSIClient{Client: baseClient, host: alternate.Name}
+	if retained := reconcile(true); retained != replaced {
+		t.Fatalf("alternate CSINode lookup revoked the working watcher: %+v", retained)
+	}
+	r.Client = baseClient
+	if err := r.Get(ctx, client.ObjectKeyFromObject(&host), &host); err != nil {
+		t.Fatal(err)
+	}
+	host.Spec.Unschedulable = true
+	if err := r.Update(ctx, &host); err != nil {
+		t.Fatal(err)
+	}
+	if retained := reconcile(); retained != replaced {
+		t.Fatalf("cordon revoked a valid running watcher: %+v", retained)
+	}
+	host.Spec.Unschedulable = false
+	if err := r.Update(ctx, &host); err != nil {
+		t.Fatal(err)
+	}
 	r.APIReader = unavailableReplicaSetReader{r.Client}
-	revoked := reconcile()
-	if revoked.WatcherPodUID != "" || revoked.AgentPodUID != pod.UID || revoked.ClaimUID != claim.UID || revoked.Generation == replaced.Generation {
-		t.Fatalf("watcher lookup failure did not preserve only the writer assignment: %+v", revoked)
+	if retained := reconcile(true); retained != replaced {
+		t.Fatalf("watcher lookup failure did not preserve the assignment: %+v", retained)
+	}
+	for _, resource := range []string{"claim", "watcher pods", "events"} {
+		if resource == "events" {
+			pending := watcher.DeepCopy()
+			pending.ResourceVersion, pending.UID, pending.Name = "", "pending", "pending"
+			pending.Status.Conditions = nil
+			if err := r.Create(ctx, pending); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.APIReader = unavailableProbeReader{r.Client, resource}
+		if retained := reconcile(true); retained != replaced {
+			t.Fatalf("%s lookup failure did not preserve the assignment: %+v", resource, retained)
+		}
+		unchanged := &appsv1.Deployment{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(deployment), unchanged); err != nil || unchanged.ResourceVersion != deployment.ResourceVersion {
+			t.Fatalf("%s lookup failure changed the Deployment: %v", resource, err)
+		}
 	}
 	r.APIReader = r.Client
+	image = "replacement"
+	if retained := reconcile(); retained != replaced {
+		t.Fatalf("old watcher lost authority before its replacement was ready: %+v", retained)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil {
+		t.Fatal(err)
+	}
+	newRS := rs.DeepCopy()
+	newRS.Name, newRS.UID, newRS.ResourceVersion = "new-watchers", "new-rs", ""
+	newRS.Spec.Template = *deployment.Spec.Template.DeepCopy()
+	if err := r.Create(ctx, newRS); err != nil {
+		t.Fatal(err)
+	}
+	newWatcher := watcher.DeepCopy()
+	newWatcher.Name, newWatcher.UID, newWatcher.ResourceVersion = "replacement", "new-watcher", ""
+	newWatcher.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(newRS, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}
+	newWatcher.Spec = *newRS.Spec.Template.Spec.DeepCopy()
+	newWatcher.Spec.NodeName = host.Name
+	newWatcher.Status.Conditions = nil
+	if err := r.Create(ctx, newWatcher); err != nil {
+		t.Fatal(err)
+	}
+	mount := &corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: newWatcher.Namespace, Name: "failed-mount"}, InvolvedObject: corev1.ObjectReference{UID: newWatcher.UID}, Reason: "FailedMount", Message: "device mount failed"}
+	if err := r.Create(ctx, mount); err != nil {
+		t.Fatal(err)
+	}
+	if retained := reconcile(); retained != replaced {
+		t.Fatalf("failed replacement mount changed the old authority: %+v", retained)
+	}
+	newWatcher.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if err := r.Status().Update(ctx, newWatcher); err != nil {
+		t.Fatal(err)
+	}
+	if current := reconcile(); current.WatcherPodUID != newWatcher.UID || current.Generation == replaced.Generation {
+		t.Fatalf("current watcher did not receive authority: %+v", current)
+	}
+	devices := newWatcher.Spec.Containers[0].VolumeDevices
+	newWatcher.Spec.Containers[0].VolumeDevices = nil
+	if err := r.Update(ctx, newWatcher); err != nil {
+		t.Fatal(err)
+	}
+	if revoked := reconcile(); revoked.WatcherPodUID != "" {
+		t.Fatalf("Pod without the assigned device retained authority: %+v", revoked)
+	}
+	if condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady); condition == nil || condition.Reason != "AssignmentIncomplete" || condition.Status != metav1.ConditionFalse {
+		t.Fatalf("Pod without the assigned device reported readiness: %+v", condition)
+	}
+	newWatcher.Spec.Containers[0].VolumeDevices = devices
+	if err := r.Update(ctx, newWatcher); err != nil {
+		t.Fatal(err)
+	}
+	if current := reconcile(); current.WatcherPodUID != newWatcher.UID {
+		t.Fatalf("Pod with restored devices did not receive authority: %+v", current)
+	}
+	for _, candidate := range []corev1.Node{host, alternate} {
+		csi := &storagev1.CSINode{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(&candidate), csi); err != nil {
+			t.Fatal(err)
+		}
+		csi.Spec.Drivers = nil
+		if err := r.Update(ctx, csi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if revoked := reconcile(); revoked.WatcherPodUID != "" || revoked.ClaimUID != claim.UID {
+		t.Fatalf("confirmed loss of placement did not revoke only watcher authority: %+v", revoked)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil {
+		t.Fatal(err)
+	}
+	terms := deployment.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if !reflect.DeepEqual(terms, []corev1.NodeSelectorTerm{{}}) {
+		t.Fatalf("required affinity allows a host with no valid storage driver: %+v", terms)
+	}
 	if err := r.Delete(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
 	if stale := reconcile(); stale.Generation != "" {
 		t.Fatalf("removed claim retained its assignment: %+v", stale)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil || len(deployment.Spec.Template.Spec.Volumes) != 0 || len(deployment.Spec.Template.Spec.Containers[0].VolumeDevices) != 0 {
+		t.Fatalf("removed claim retained a Deployment device: %+v %v", deployment.Spec.Template.Spec.Volumes, err)
+	}
+}
+
+type configListReader struct {
+	client.Reader
+	calls  int
+	cached bool
+}
+
+func (r *configListReader) List(ctx context.Context, list client.ObjectList, options ...client.ListOption) error {
+	if err := r.Reader.List(ctx, list, options...); err != nil {
+		return err
+	}
+	if configs, ok := list.(*api.StorageBasedRemediationConfigList); ok {
+		r.calls++
+		if r.cached {
+			configs.Continue = "continue-not-supported"
+		}
+	}
+	return nil
+}
+
+type configListClient struct {
+	client.Client
+	lists *configListReader
+}
+
+func (c *configListClient) List(ctx context.Context, list client.ObjectList, options ...client.ListOption) error {
+	return c.lists.List(ctx, list, options...)
+}
+
+func TestBlockPerNodeEventHandlerFiltersBeforeLiveList(t *testing.T) {
+	ctx := context.Background()
+	config := watcherConfig()
+	r := watcherReconciler(config)
+	cached := &configListReader{Reader: r.Client, cached: true}
+	live := &configListReader{Reader: r.Client}
+	r.APIReader = live
+	r.Client = &configListClient{Client: r.Client, lists: cached}
+	handler := r.blockPerNodeEvents()
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	t.Cleanup(queue.ShutDown)
+	check := func(before, lists, requests int) {
+		t.Helper()
+		if live.calls-before != lists || cached.calls != 0 || queue.Len() != requests {
+			t.Fatalf("live lists change=%d cached lists=%d queued=%d", live.calls-before, cached.calls, queue.Len())
+		}
+		if requests == 1 {
+			request, _ := queue.Get()
+			queue.Done(request)
+			if request.NamespacedName != client.ObjectKeyFromObject(config) {
+				t.Fatalf("wrong configuration request: %v", request)
+			}
+		}
+	}
+	ignored := &corev1.Pod{}
+	handler.Create(ctx, event.CreateEvent{Object: ignored}, queue)
+	handler.Create(ctx, event.CreateEvent{Object: &corev1.Event{Reason: "FailedMount", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "unrelated"}}}, queue)
+	check(0, 0, 0)
+	watcher := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{watcherGroupLabel: "group"}}}
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "agent-a-storage-probe", OwnerReferences: []metav1.OwnerReference{{Kind: "Pod", Name: "agent-a", Controller: ptr.To(true)}}}}
+	pv := &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Name: claim.Name}}}
+	for _, obj := range []client.Object{watcher, claim, pv} {
+		before := live.calls
+		handler.Create(ctx, event.CreateEvent{Object: obj}, queue)
+		check(before, 1, 1)
+		before = live.calls
+		handler.Update(ctx, event.UpdateEvent{ObjectOld: obj, ObjectNew: obj.DeepCopyObject().(client.Object)}, queue)
+		check(before, 1, 1)
+		before = live.calls
+		handler.Update(ctx, event.UpdateEvent{ObjectOld: obj, ObjectNew: ignored}, queue)
+		check(before, 1, 1)
+		before = live.calls
+		handler.Delete(ctx, event.DeleteEvent{Object: obj}, queue)
+		check(before, 1, 1)
+	}
+	other := watcherConfig()
+	other.Namespace, other.UID = "other", "other-uid"
+	if err := r.Create(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	before := live.calls
+	handler.Create(ctx, event.CreateEvent{Object: watcher}, queue)
+	check(before, 1, 0)
+	if err := r.Delete(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(other), other); err != nil {
+		t.Fatal(err)
+	}
+	other.Finalizers = nil
+	if err := r.Update(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	before = live.calls
+	handler.Create(ctx, event.CreateEvent{Object: watcher}, queue)
+	check(before, 1, 0)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+		t.Fatal(err)
+	}
+	config.Finalizers = nil
+	if err := r.Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	before = live.calls
+	handler.Create(ctx, event.CreateEvent{Object: watcher}, queue)
+	check(before, 1, 0)
+}
+
+func TestWatcherWarningsTrackAffectedNodesWithoutStatusWrites(t *testing.T) {
+	ctx := context.Background()
+	config := watcherConfig()
+	r := watcherReconciler(config)
+	recorder := record.NewFakeRecorder(10)
+	r.Recorder = recorder
+	warn := func(name string) string {
+		t.Helper()
+		if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+			t.Fatal(err)
+		}
+		result := newStructuralResult()
+		result.targets, result.mapped, result.groups, result.ready = 2, 1, 1, 1
+		if name != "" {
+			result.warn("ProbeClaimUnavailable", "Target Node "+name, "No usable bound probe claim")
+		} else {
+			result.mapped++
+		}
+		if err := r.writeWatcherStatus(ctx, config, result); err != nil {
+			t.Fatal(err)
+		}
+		return config.ResourceVersion
+	}
+	checkEvent := func(want string) {
+		t.Helper()
+		select {
+		case got := <-recorder.Events:
+			if want == "" || !strings.Contains(got, want) || !strings.HasPrefix(got, "Warning ProbeClaimUnavailable ") {
+				t.Fatalf("unexpected Event %q", got)
+			}
+		default:
+			if want != "" {
+				t.Fatalf("missing Event for %s", want)
+			}
+		}
+	}
+	first := warn("a")
+	checkEvent("Target Node a")
+	if want := warn("a"); want != first {
+		t.Fatal("repeat wrote configuration status")
+	}
+	checkEvent("")
+	if changed := warn("b"); changed != first {
+		t.Fatal("target swap wrote unchanged configuration status")
+	}
+	checkEvent("Target Node b")
+	warn("")
+	if condition := config.GetCondition(api.SBRConfigConditionWatcherResourcesReady); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Fatalf("condition did not recover: %+v", condition)
+	}
+	warn("b")
+	checkEvent("Target Node b")
+}
+
+func TestWatcherPlacementChecksTaintsAndCordon(t *testing.T) {
+	target, cordoned, blocked, tolerated, spare := watcherNode("target"), watcherNode("cordoned"), watcherNode("blocked"), watcherNode("tolerated"), watcherNode("spare")
+	cordoned.Spec.Unschedulable = true
+	blocked.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}}
+	tolerated.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "watcher", Effect: corev1.TaintEffectNoSchedule}}
+	tolerations := []corev1.Toleration{{Key: "dedicated", Value: "watcher", Effect: corev1.TaintEffectNoSchedule}}
+	r := watcherReconciler(csiFor(target), csiFor(cordoned), csiFor(blocked), csiFor(tolerated), csiFor(spare))
+	group := watcherGroup{Nodes: []corev1.Node{target}}
+	nodes := []corev1.Node{target, cordoned, blocked, tolerated, spare}
+	placement, err := r.eligibleWatcherHosts(context.Background(), group, nodes, nil, tolerations)
+	if err != nil || !slices.Equal(placement.schedulable, []string{spare.Name, tolerated.Name}) {
+		t.Fatalf("schedule hosts=%v err=%v", placement.schedulable, err)
+	}
+	for _, node := range []corev1.Node{cordoned, blocked} {
+		if !placement.permits(&corev1.Pod{Spec: corev1.PodSpec{NodeName: node.Name}}) {
+			t.Fatalf("existing watcher cannot stay on %s", node.Name)
+		}
 	}
 }

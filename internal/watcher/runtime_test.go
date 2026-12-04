@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -34,19 +36,40 @@ func testFrame(sequence uint64) sbdprotocol.PerNodeHeartbeat {
 }
 
 type testReader struct {
-	calls atomic.Int32
-	block chan struct{}
+	calls    atomic.Int32
+	block    chan struct{}
+	released chan struct{}
 }
 
 func (r *testReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	n := r.calls.Add(1)
 	if r.block != nil {
 		<-r.block
+		close(r.released)
 	}
 	return testFrame(uint64(n)), nil
 }
 
-func runtimeFixture(names ...string) (*Runtime, client.Client) {
+type testDevice struct {
+	testProbeReader
+}
+
+func (testDevice) Close() error { return nil }
+
+type testProbeReader interface {
+	Read() (sbdprotocol.PerNodeHeartbeat, error)
+}
+
+type testReadFunc func() (sbdprotocol.PerNodeHeartbeat, error)
+
+func (f testReadFunc) Read() (sbdprotocol.PerNodeHeartbeat, error) { return f() }
+
+type testRuntime struct {
+	*Runtime
+	readers map[types.UID]testProbeReader
+}
+
+func runtimeFixture(names ...string) (*testRuntime, client.Client) {
 	w := blockpernode.WatcherTargets{Version: 1, ConfigUID: "config-uid", Group: "group"}
 	state := NewNodeState()
 	state.available = true
@@ -69,7 +92,19 @@ func runtimeFixture(names ...string) (*Runtime, client.Client) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Node{}).WithObjects(objects...).Build()
-	return &Runtime{PodUID: "watcher", Assignment: w, Nodes: state, Client: c, Readers: map[types.UID]Reader{}, Log: logr.Discard()}, c
+	r := &testRuntime{
+		Runtime: &Runtime{PodUID: "watcher", Assignment: w, Nodes: state, Client: c, Log: logr.Discard()},
+		readers: map[types.UID]testProbeReader{},
+	}
+	r.openDevice = func(path string) (probeDevice, error) {
+		for _, target := range w.Targets {
+			if target.Probe.DevicePath == path && r.readers[target.UID] != nil {
+				return testDevice{r.readers[target.UID]}, nil
+			}
+		}
+		return nil, fmt.Errorf("no test reader for %s", path)
+	}
+	return r, c
 }
 
 type countedClient struct {
@@ -78,6 +113,7 @@ type countedClient struct {
 	patches      atomic.Int32
 	lostResponse bool
 	changed      chan string
+	beforePatch  func(string)
 }
 
 func (c *countedClient) Get(ctx context.Context, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
@@ -95,6 +131,9 @@ type countedStatus struct {
 
 func (c *countedStatus) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.SubResourcePatchOption) error {
 	c.owner.patches.Add(1)
+	if c.owner.beforePatch != nil {
+		c.owner.beforePatch(object.GetName())
+	}
 	err := c.SubResourceWriter.Patch(ctx, object, patch, options...)
 	if err == nil && c.owner.changed != nil {
 		select {
@@ -109,37 +148,49 @@ func (c *countedStatus) Patch(ctx context.Context, object client.Object, patch c
 }
 
 func TestBlockedReaderDoesNotPreventOtherTargetTransition(t *testing.T) {
-	r, c := runtimeFixture("a", "b")
-	blocked := &testReader{block: make(chan struct{})}
-	advancing := &testReader{}
-	r.Readers["a-uid"], r.Readers["b-uid"] = blocked, advancing
-	counted := &countedClient{Client: c, changed: make(chan string, 8)}
-	r.Client = counted
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { r.Run(ctx); close(done) }()
-	select {
-	case name := <-counted.changed:
-		if name != "b" {
-			t.Fatalf("wrong target %s", name)
-		}
-	case <-ctx.Done():
-		t.Fatal("healthy target did not recover")
+	for _, name := range []string{"early exit", "other target recovers"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, c := runtimeFixture("a", "b")
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				blocked := &testReader{block: make(chan struct{}), released: make(chan struct{})}
+				t.Cleanup(func() {
+					cancel()
+					close(blocked.block)
+					<-done
+					synctest.Wait()
+					select {
+					case <-blocked.released:
+					default:
+						t.Error("cleanup did not release the blocked reader")
+					}
+					if blocked.calls.Load() != 1 {
+						t.Errorf("blocked reader calls=%d", blocked.calls.Load())
+					}
+				})
+				r.readers["a-uid"], r.readers["b-uid"] = blocked, &testReader{}
+				go func() { r.Run(ctx); close(done) }()
+				time.Sleep(storageVisibilityAllowance + 20*time.Millisecond)
+				synctest.Wait()
+				if blocked.calls.Load() != 1 {
+					t.Fatal("first read did not block")
+				}
+				if name == "early exit" {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+				synctest.Wait()
+				current := &corev1.Node{}
+				if err := c.Get(ctx, client.ObjectKey{Name: "b"}, current); err != nil {
+					t.Fatal(err)
+				}
+				if condition := blockpernode.Condition(current); condition == nil || condition.Status != corev1.ConditionFalse || condition.Reason != "Recovered" {
+					t.Fatalf("no independent transition: %+v", condition)
+				}
+			})
+		})
 	}
-	if blocked.calls.Load() != 1 {
-		t.Fatalf("blocked reader accumulated %d calls", blocked.calls.Load())
-	}
-	current := &corev1.Node{}
-	if err := c.Get(ctx, client.ObjectKey{Name: "b"}, current); err != nil {
-		t.Fatal(err)
-	}
-	if condition := blockpernode.Condition(current); condition == nil || condition.Status != corev1.ConditionFalse || condition.Reason != "Recovered" {
-		t.Fatalf("no independent transition: %+v", condition)
-	}
-	cancel()
-	<-done
-	close(blocked.block)
 }
 
 type lateCompletionReader struct {
@@ -178,7 +229,7 @@ func TestLateReadCannotContributeRecoveryWhileOtherTargetContinues(t *testing.T)
 		}
 	}()
 	independent := &testReader{}
-	r.Readers["a-uid"], r.Readers["b-uid"] = late, independent
+	r.readers["a-uid"], r.readers["b-uid"] = late, independent
 	counted := &countedClient{Client: c, changed: make(chan string, 8)}
 	r.Client = counted
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -260,102 +311,123 @@ func TestLateReadCannotContributeRecoveryWhileOtherTargetContinues(t *testing.T)
 }
 
 func TestExpiryIsEqualForEveryNodeReadyState(t *testing.T) {
-	states := []corev1.ConditionStatus{corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionUnknown, ""}
-	names := []string{"ready", "not-ready", "unknown", "missing"}
-	r, c := runtimeFixture(names...)
-	for index, name := range names {
-		node, _, _ := r.Nodes.Snapshot(name)
-		node.Status.Conditions[0].Status = corev1.ConditionFalse
-		if states[index] != "" {
-			node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{Type: corev1.NodeReady, Status: states[index]})
-		}
-		if err := c.Status().Update(context.Background(), node); err != nil {
-			t.Fatalf("set Ready=%s: %v", states[index], err)
-		}
-		r.Nodes.nodes[name] = node.DeepCopy()
-		reader := &controlledReader{}
-		reader.sequence.Store(1)
-		r.Readers[node.UID] = reader
-		r.Assignment.Targets[index].Timing.ProbeInterval.Duration = 30 * time.Millisecond
-		r.Assignment.Targets[index].Timing.IOTimeout.Duration = 20 * time.Millisecond
-	}
-	counted := &countedClient{Client: c, changed: make(chan string, len(names))}
-	r.Client = counted
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	started := time.Now()
-	go func() { r.Run(ctx); close(done) }()
-	observed := map[string]bool{}
-	for len(observed) < len(names) {
-		select {
-		case name := <-counted.changed:
-			if time.Since(started) < r.Assignment.Targets[0].Timing.Expiry() {
-				t.Fatalf("Ready state %s expired before the common threshold", name)
+	synctest.Test(t, func(t *testing.T) {
+		states := []corev1.ConditionStatus{corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionUnknown, ""}
+		names := []string{"ready", "not-ready", "unknown", "missing"}
+		r, c := runtimeFixture(names...)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		baselines := make([]time.Time, len(names))
+		for index, name := range names {
+			node, _, _ := r.Nodes.Snapshot(name)
+			node.Status.Conditions[0].Status = corev1.ConditionFalse
+			if states[index] != "" {
+				node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{Type: corev1.NodeReady, Status: states[index]})
 			}
-			observed[name] = true
-		case <-ctx.Done():
-			t.Fatalf("Ready states did not all expire: %+v", observed)
+			if err := c.Status().Update(ctx, node); err != nil {
+				t.Fatalf("set Ready=%s: %v", states[index], err)
+			}
+			r.Nodes.nodes[name] = node.DeepCopy()
+			missed := index
+			r.readers[node.UID] = testReadFunc(func() (sbdprotocol.PerNodeHeartbeat, error) {
+				if missed > 0 {
+					missed--
+					return sbdprotocol.PerNodeHeartbeat{}, fmt.Errorf("probe not yet readable")
+				}
+				if baselines[index].IsZero() {
+					baselines[index] = time.Now()
+				}
+				return testFrame(1), nil
+			})
+			*r.Assignment.Targets[index].Timing = defaultTiming()
 		}
-	}
-	cancel()
-	<-done
-	for index, name := range names {
-		node := &corev1.Node{}
-		if err := c.Get(context.Background(), client.ObjectKey{Name: name}, node); err != nil {
-			t.Fatal(err)
-		}
-		if condition := blockpernode.Condition(node); condition == nil || condition.Status != corev1.ConditionTrue || condition.Reason != "HeartbeatTimeout" {
-			t.Fatalf("Ready=%s changed expiry: %+v", states[index], condition)
-		}
-		var ready corev1.ConditionStatus
-		for _, condition := range node.Status.Conditions {
-			if condition.Type == corev1.NodeReady {
-				ready = condition.Status
+		var patchTimes sync.Mutex
+		first := map[string]time.Time{}
+		r.Client = &countedClient{Client: c, beforePatch: func(name string) {
+			patchTimes.Lock()
+			if first[name].IsZero() {
+				first[name] = time.Now()
+			}
+			patchTimes.Unlock()
+		}}
+		done := make(chan struct{})
+		go func() { r.Run(ctx); close(done) }()
+		time.Sleep(105*time.Second + time.Millisecond)
+		cancel()
+		<-done
+		synctest.Wait()
+
+		for index, name := range names {
+			if baseline, qualified := baselines[index], first[name]; baseline.IsZero() || qualified.Sub(baseline) != 85*time.Second {
+				t.Fatalf("Ready=%s: baseline=%s patch=%s, want 85s from baseline", states[index], baseline, qualified)
+			}
+			node := &corev1.Node{}
+			if err := c.Get(context.Background(), client.ObjectKey{Name: name}, node); err != nil {
+				t.Fatal(err)
+			}
+			if condition := blockpernode.Condition(node); condition == nil || condition.Status != corev1.ConditionTrue || condition.Reason != "HeartbeatTimeout" {
+				t.Fatalf("Ready=%s changed expiry: %+v", states[index], condition)
+			}
+			var ready corev1.ConditionStatus
+			for _, condition := range node.Status.Conditions {
+				if condition.Type == corev1.NodeReady {
+					ready = condition.Status
+				}
+			}
+			if ready != states[index] {
+				t.Fatalf("storage transition changed Ready: expected=%s actual=%s", states[index], ready)
 			}
 		}
-		if ready != states[index] {
-			t.Fatalf("storage transition changed Ready: expected=%s actual=%s", states[index], ready)
-		}
-	}
+	})
 }
 
 func TestOrdinaryPollsMakeNoAPIRequests(t *testing.T) {
-	r, c := runtimeFixture("a")
-	node, _, _ := r.Nodes.Snapshot("a")
-	node.Status.Conditions[0].Status = corev1.ConditionFalse
-	r.Nodes.nodes["a"] = node
-	reader := &testReader{}
-	r.Readers["a-uid"] = reader
-	counted := &countedClient{Client: c}
-	r.Client = counted
-	var logs []string
-	r.Log = funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{})
-	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-	defer cancel()
-	r.Run(ctx)
-	if reader.calls.Load() < 3 || counted.gets.Load() != 0 || counted.patches.Load() != 0 {
-		t.Fatalf("poll calls reads=%d gets=%d patches=%d", reader.calls.Load(), counted.gets.Load(), counted.patches.Load())
+	for _, verbosity := range []int{0, 1} {
+		t.Run(fmt.Sprint(verbosity), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, c := runtimeFixture("a")
+				node, _, _ := r.Nodes.Snapshot("a")
+				node.Status.Conditions[0].Status = corev1.ConditionFalse
+				r.Nodes.nodes["a"] = node
+				reader := &testReader{}
+				r.readers["a-uid"] = reader
+				counted := &countedClient{Client: c}
+				r.Client = counted
+				var logs []string
+				r.Log = funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{Verbosity: verbosity})
+				ctx, cancel := context.WithTimeout(context.Background(), 1201*time.Millisecond)
+				defer cancel()
+				r.Run(ctx)
+				if reader.calls.Load() < 3 || counted.gets.Load() != 0 || counted.patches.Load() != 0 {
+					t.Fatalf("poll calls reads=%d gets=%d patches=%d", reader.calls.Load(), counted.gets.Load(), counted.patches.Load())
+				}
+				accepted := int32(0)
+				for _, line := range logs {
+					var entry struct {
+						Target            string
+						Reason            string
+						Classification    string
+						Sequence          uint64
+						CompletedSequence uint64
+					}
+					if err := json.Unmarshal([]byte(line), &entry); err != nil {
+						t.Fatal(err)
+					}
+					if entry.Reason != "Baseline" && entry.Reason != "CompletedProgress" {
+						t.Fatalf("unexpected log for a stable condition: %s", line)
+					}
+					if entry.Target != "a" || entry.Classification == "" || entry.CompletedSequence == 0 ||
+						entry.CompletedSequence > uint64(reader.calls.Load()) || entry.Sequence != entry.CompletedSequence+1 {
+						t.Fatalf("log does not match the observed probe sample: %s", line)
+					}
+					accepted++
+				}
+				if want := int32(verbosity) * reader.calls.Load(); accepted != want {
+					t.Fatalf("verbosity %d recorded %d routine reads, want %d", verbosity, accepted, want)
+				}
+			})
+		})
 	}
-	for _, line := range logs {
-		var entry struct {
-			Target            string
-			Reason            string
-			Sequence          uint64
-			CompletedSequence uint64
-		}
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatal(err)
-		}
-		if entry.Reason != "Baseline" && entry.Reason != "CompletedProgress" {
-			continue
-		}
-		if entry.Target != "a" || entry.CompletedSequence == 0 || entry.CompletedSequence > uint64(reader.calls.Load()) || entry.Sequence != entry.CompletedSequence+1 {
-			t.Fatalf("log does not match the observed probe sample: %s", line)
-		}
-		return
-	}
-	t.Fatal("watcher did not log an accepted probe sample")
 }
 
 func TestTransitionUsesOriginalAgeAndResolvesLostResponse(t *testing.T) {
@@ -398,7 +470,7 @@ func TestAPIRecoveryRequiresRelistAndThreeFreshAdvances(t *testing.T) {
 	r.Assignment.Targets[0].Timing.IOTimeout.Duration = 20 * time.Millisecond
 	reader := &controlledReader{}
 	reader.sequence.Store(1)
-	r.Readers["a-uid"] = reader
+	r.readers["a-uid"] = reader
 	counted := &countedClient{Client: c, changed: make(chan string, 1)}
 	r.Client = counted
 	var outage atomic.Bool
@@ -505,7 +577,7 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	r.Assignment.Targets[0].Timing.IOTimeout.Duration = 20 * time.Millisecond
 	reader := &controlledReader{}
 	reader.sequence.Store(1)
-	r.Readers["a-uid"] = reader
+	r.readers["a-uid"] = reader
 	counted := &countedClient{Client: c}
 	r.Client = counted
 	ctx, cancel := context.WithCancel(context.Background())
@@ -605,7 +677,7 @@ func TestWatcherWaitsForStorageVisibilityAfterEachAgentRevision(t *testing.T) {
 			close(reader.release)
 		}
 	}()
-	r.Readers["a-uid"] = reader
+	r.readers["a-uid"] = reader
 	counted := &countedClient{Client: c}
 	r.Client = counted
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -667,7 +739,7 @@ func TestSameStatusAgentFailureDiscardsWatcherRecoveryEvidence(t *testing.T) {
 	}
 	reader := &controlledReader{}
 	reader.sequence.Store(41)
-	r.Readers["a-uid"] = reader
+	r.readers["a-uid"] = reader
 	counted := &countedClient{Client: c}
 	r.Client = counted
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
@@ -871,4 +943,209 @@ func TestRetiredWatcherCannotPublishAfterReplacement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadSpanningAssignmentChangeCannotQualify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, c := runtimeFixture("a")
+		target := r.Assignment.Targets[0]
+		*target.Timing = defaultTiming()
+		// The fourth read would complete recovery under the original assignment.
+		fourth := make(chan struct{})
+		release := make(chan struct{})
+		var reads int
+		var sequence atomic.Uint64
+		r.readers[target.UID] = testReadFunc(func() (sbdprotocol.PerNodeHeartbeat, error) {
+			reads++
+			if reads == 4 {
+				close(fourth)
+				<-release
+				return testFrame(4), nil
+			}
+			return testFrame(sequence.Load()), nil
+		})
+		counted := &countedClient{Client: c}
+		r.Client = counted
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		defer func() {
+			cancel()
+			<-done
+		}()
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		go func() { r.Run(ctx); close(done) }()
+		poll := func(next uint64) {
+			t.Helper()
+			sequence.Store(next)
+			time.Sleep(target.Timing.ProbeInterval.Duration)
+			synctest.Wait()
+		}
+		poll(1)
+		poll(2)
+		poll(3)
+		poll(4)
+		select {
+		case <-fourth:
+		default:
+			t.Fatal("read did not start before the assignment change")
+		}
+		current, _, _ := r.Nodes.Snapshot(target.Name)
+		assignment := blockpernode.AssignedProbe(current)
+		assignment.Generation = "updated"
+		data, err := json.Marshal(assignment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Annotations[blockpernode.AssignmentAnnotation] = string(data)
+		if err := c.Update(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		r.Nodes.mu.Lock()
+		r.Nodes.nodes[target.Name] = current.DeepCopy()
+		r.Nodes.mu.Unlock()
+		close(release)
+		synctest.Wait()
+		if counted.patches.Load() != 0 {
+			t.Fatal("the old sample attempted recovery")
+		}
+		poll(100)
+		poll(101)
+		poll(102)
+		if counted.patches.Load() != 0 {
+			t.Fatal("the replacement assignment retained an earlier sample")
+		}
+		poll(103)
+		if counted.patches.Load() != 1 {
+			t.Fatal("a fresh baseline and three advances did not qualify")
+		}
+	})
+}
+
+func TestAlreadyUnhealthyTargetNeedsThreeAdvancesAfterExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, c := runtimeFixture("a")
+		target := r.Assignment.Targets[0]
+		*target.Timing = defaultTiming()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		node, _, _ := r.Nodes.Snapshot(target.Name)
+		failure := blockpernode.AgentStorageObservation{Revision: "failure-100", Unhealthy: true, Sequence: 100}
+		if err := publishTestAgentObservation(c, node, failure); err != nil {
+			t.Fatal(err)
+		}
+		r.Nodes.nodes[target.Name] = node.DeepCopy()
+		var frameMu sync.Mutex
+		var frame sbdprotocol.PerNodeHeartbeat
+		r.readers[target.UID] = testReadFunc(func() (sbdprotocol.PerNodeHeartbeat, error) {
+			frameMu.Lock()
+			defer frameMu.Unlock()
+			return frame, nil
+		})
+		counted := &countedClient{Client: c}
+		r.Client = counted
+		done := make(chan struct{})
+		go func() { r.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		poll := func(submitted, completed uint64) {
+			t.Helper()
+			frameMu.Lock()
+			frame = sbdprotocol.PerNodeHeartbeat{Producer: testProducer, Sequence: submitted, CompletedSequence: completed}
+			frameMu.Unlock()
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+		}
+		poll(96, 95)
+		poll(98, 97)
+		poll(100, 99)
+		time.Sleep(85 * time.Second)
+		synctest.Wait()
+		if counted.patches.Load() != 0 {
+			t.Fatal("expiry at the recorded failure sequence attempted a patch")
+		}
+		poll(102, 101)
+		poll(103, 102)
+		if counted.patches.Load() != 0 {
+			t.Fatal("an advance from before expiry qualified recovery")
+		}
+		poll(104, 103)
+		current := &corev1.Node{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+			t.Fatal(err)
+		}
+		if condition := blockpernode.Condition(current); condition == nil || condition.Status != corev1.ConditionFalse ||
+			condition.Reason != "Recovered" || counted.patches.Load() != 1 {
+			t.Fatalf("three advances after expiry: condition=%+v patches=%d", condition, counted.patches.Load())
+		}
+	})
+}
+
+func TestTransitionUsesPatchTimeAndLogsOnlySuccessfulStatusChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, c := runtimeFixture("a")
+		target := r.Assignment.Targets[0]
+		*target.Timing = defaultTiming()
+		var logs []string
+		r.Log = funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{})
+		counted := &countedClient{Client: c, lostResponse: true}
+		r.Client = counted
+		ctx := context.Background()
+		patch := func(status corev1.ConditionStatus, reason string, sequence uint64) (time.Time, time.Time) {
+			t.Helper()
+			node, epoch, _ := r.Nodes.Snapshot(target.Name)
+			sampled := time.Now().Add(-2 * time.Second)
+			attempted := time.Now()
+			r.transition(ctx, target, node, epoch, status, reason, sampled, testFrame(sequence))
+			if err := c.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
+				t.Fatal(err)
+			}
+			r.Nodes.nodes[target.Name] = node
+			return attempted, blockpernode.Condition(node).LastTransitionTime.Time
+		}
+		patch(corev1.ConditionFalse, "Recovered", 10)
+		if len(logs) != 0 || counted.patches.Load() != 1 {
+			t.Fatalf("patch without a successful response: patches=%d logs=%v", counted.patches.Load(), logs)
+		}
+		counted.lostResponse = false
+		time.Sleep(5 * time.Second)
+		attempt, failureTime := patch(corev1.ConditionTrue, "HeartbeatTimeout", 12)
+		if !failureTime.Equal(attempt) {
+			t.Fatalf("failure transition time=%s, want patch time %s", failureTime, attempt)
+		}
+		time.Sleep(5 * time.Second)
+		_, unchanged := patch(corev1.ConditionTrue, "HeartbeatTimeout", 13)
+		if !unchanged.Equal(failureTime) || len(logs) != 1 || counted.patches.Load() != 3 {
+			t.Fatalf("same status: transition time=%s, patches=%d, logs=%v", unchanged, counted.patches.Load(), logs)
+		}
+		time.Sleep(5 * time.Second)
+		attempt, recovered := patch(corev1.ConditionFalse, "Recovered", 16)
+		if !recovered.Equal(attempt) {
+			t.Fatalf("recovery transition time=%s, want patch time %s", recovered, attempt)
+		}
+		want := []struct {
+			status corev1.ConditionStatus
+			reason string
+		}{{corev1.ConditionTrue, "HeartbeatTimeout"}, {corev1.ConditionFalse, "Recovered"}}
+		if len(logs) != len(want) {
+			t.Fatalf("transition log records=%v", logs)
+		}
+		for i, line := range logs {
+			var got struct {
+				Target string
+				Status corev1.ConditionStatus
+				Reason string
+			}
+			if err := json.Unmarshal([]byte(line), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Target != target.Name || got.Status != want[i].status || got.Reason != want[i].reason {
+				t.Fatalf("transition record %d=%s", i, line)
+			}
+		}
+	})
 }

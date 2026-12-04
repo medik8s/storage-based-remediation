@@ -36,18 +36,6 @@ func run() error {
 	if err := assignment.Validate(host); err != nil {
 		return err
 	}
-	readers := map[types.UID]watcher.Reader{}
-	for _, target := range assignment.Targets {
-		if target.Probe == nil || target.Timing == nil {
-			continue
-		}
-		device, err := blockpernode.OpenDevice(target.Probe.DevicePath, false)
-		if err != nil {
-			return err
-		}
-		defer device.Close()
-		readers[target.UID] = device
-	}
 	config, err := ctrl.GetConfig()
 	if err != nil {
 		return err
@@ -67,7 +55,7 @@ func run() error {
 	ctx := ctrl.SetupSignalHandler()
 	nodes := watcher.NewNodeState()
 	go nodes.Synchronize(ctx, kube)
-	r := watcher.Runtime{PodUID: podUID, Assignment: assignment, Nodes: nodes, Client: c, Readers: readers, Log: ctrl.Log.WithName("watcher")}
+	r := watcher.Runtime{PodUID: podUID, Assignment: assignment, Nodes: nodes, Client: c, Log: ctrl.Log.WithName("watcher")}
 	r.Run(ctx)
 	<-ctx.Done()
 	return nil
