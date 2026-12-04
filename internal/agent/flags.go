@@ -27,8 +27,6 @@ const (
 	// FlagSBRDevice specifies the path to the SBR block device
 	FlagSBRDevice = "sbr-device"
 
-	FlagBlockPerNode = "block-per-node"
-
 	// FlagSBRFileLocking enables file locking for SBR device operations
 	FlagSBRFileLocking = "sbr-file-locking"
 

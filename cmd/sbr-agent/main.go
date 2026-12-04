@@ -57,7 +57,6 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockdevice"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockformat"
-	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
@@ -84,7 +83,6 @@ import (
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list
 
 var (
-	privateProbe   = flag.Bool(agent.FlagBlockPerNode, false, "Use the BlockPerNode probe protocol")
 	watchdogPath   = flag.String(agent.FlagWatchdogPath, agent.DefaultWatchdogPath, "Path to the watchdog device")
 	sbrDevice      = flag.String(agent.FlagSBRDevice, agent.DefaultSBRDevice, "Path to the SBR block device")
 	sbrFileLocking = flag.Bool(agent.FlagSBRFileLocking, agent.DefaultSBRFileLocking,
@@ -3083,11 +3081,6 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 
 func main() {
 	flag.Parse()
-	// Older BlockPerNode Pod templates identify their private probe only by device and timing.
-	if *privateProbe || *sbrDevice == blockpernode.ProbeDevice && os.Getenv(blockpernode.ProbeIntervalEnv) != "" {
-		fmt.Fprintln(os.Stderr, "This agent does not implement the BlockPerNode heartbeat writer.")
-		os.Exit(1)
-	}
 	if *bootUnitEnabled && *bootUnitTimeoutFlag <= 0 {
 		fmt.Fprintln(os.Stderr, "boot-unit-enabled requires a positive boot-unit-timeout")
 		os.Exit(1)

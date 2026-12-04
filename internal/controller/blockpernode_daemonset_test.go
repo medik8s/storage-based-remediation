@@ -232,7 +232,6 @@ func TestBlockPerNodeAgentArgsAndEnv(t *testing.T) {
 	container := ds.Spec.Template.Spec.Containers[0]
 
 	want := map[string]bool{
-		"--" + agent.FlagBlockPerNode + "=true":                               false,
 		fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, blockpernode.ProbeDevice): false,
 		fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking):                   false,
 		"--io-timeout=20s": false,

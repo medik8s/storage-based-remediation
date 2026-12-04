@@ -63,9 +63,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 			phase = blockpernode.Shutdown
 		}
 		updated := node
-		removeProducerLabel := !deleting && node.Labels[producerNodeLabel] == string(config.UID) &&
-			!inventoryPending && !nodeRetirementPending(retirement, owner)
-		if owner.Phase != phase || removeProducerLabel {
+		if owner.Phase != phase {
 			updated, err = r.updateNodeAssignment(ctx, config, node, phase, group)
 			if err != nil {
 				return retry, err

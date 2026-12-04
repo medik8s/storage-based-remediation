@@ -58,7 +58,7 @@ const (
 func checkForDefaultReconcile(counter int, result reconcile.Result, err error) {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(result).To(Equal(reconcile.Result{}))
-	Expect(counter).To(BeNumerically("==", 6))
+	Expect(counter).To(BeNumerically("==", 7))
 }
 
 // hasEvent reports whether events contains at least one event with the given reason and type.
@@ -1554,7 +1554,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			})
 			By("expecting reconciliation to fail due to storage class incompatibility")
 			Expect(err).To(HaveOccurred())
-			Expect(counter).To(BeNumerically("==", 3))
+			Expect(counter).To(BeNumerically("==", 4))
 			Expect(result).To(Equal(reconcile.Result{}))
 			Expect(err.Error()).To(ContainSubstring("only supports ReadWriteOnce"))
 
@@ -1626,7 +1626,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 				Name:      sbrConfig.Name,
 				Namespace: sbrConfig.Namespace,
 			})
-			Expect(counter).To(BeNumerically("==", 3))
+			Expect(counter).To(BeNumerically("==", 4))
 			Expect(result).To(Equal(reconcile.Result{}))
 			Expect(err.Error()).To(ContainSubstring("no shared storage configured"))
 		})

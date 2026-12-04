@@ -35,7 +35,6 @@ import (
 )
 
 const (
-	producerNodeLabel  = "sbr.medik8s.io/producer-configuration-uid"
 	watcherGroupLabel  = "sbr.medik8s.io/watcher-group"
 	placementRepair    = "sbr.medik8s.io/placement-repair-for"
 	watcherAccountName = "sbr-watcher"
@@ -195,26 +194,9 @@ func (r *StorageBasedRemediationConfigReconciler) updateNodeAssignment(ctx conte
 	// A configured topology or selector label belongs to the administrator.
 	_, selectorInput := config.Spec.NodeSelector[blockpernode.GroupAnnotation]
 	manageLabel := !selectorInput && !slices.Contains(config.Spec.WatcherGroupLabels, blockpernode.GroupAnnotation)
-	// Keep a retiring producer scheduled until its saved release and shutdown checks finish.
-	producerUID := node.Labels[producerNodeLabel]
-	switch {
-	case phase == blockpernode.Active:
-		producerUID = string(config.UID)
-	case producerUID == string(config.UID) && (phase == blockpernode.Released ||
-		config.DeletionTimestamp == nil && !retirementInventoryPending(config.Status.Retirement) && !nodeRetirementPending(config.Status.Retirement, owner)):
-		producerUID = ""
-	}
 	assignmentChanged := node.Annotations[blockpernode.OwnerAnnotation] != string(encoded) || node.Annotations[blockpernode.GroupAnnotation] != group
-	if !assignmentChanged && node.Labels[producerNodeLabel] == producerUID && (!manageLabel || node.Labels[blockpernode.GroupAnnotation] == group) {
+	if !assignmentChanged && (!manageLabel || node.Labels[blockpernode.GroupAnnotation] == group) {
 		return node, nil
-	}
-	if producerUID != "" {
-		if node.Labels == nil {
-			node.Labels = map[string]string{}
-		}
-		node.Labels[producerNodeLabel] = producerUID
-	} else {
-		delete(node.Labels, producerNodeLabel)
 	}
 	if assignmentChanged {
 		delete(node.Annotations, blockpernode.AssignmentAnnotation)
@@ -558,7 +540,7 @@ func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSet(ctx conte
 			return actual, nil
 		}
 	}
-	if _, err := r.ensureAgentPermissions(ctx, config, ctrl.LoggerFrom(ctx)); err != nil {
+	if err := r.ensureAgentPermissions(ctx, config, ctrl.LoggerFrom(ctx)); err != nil {
 		return nil, err
 	}
 	if missing {
