@@ -102,6 +102,19 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 	if err := r.liveReader().List(ctx, &daemons, scope...); err != nil {
 		return retry, err
 	}
+	for i := range daemons.Items {
+		d := &daemons.Items[i]
+		if d.Labels[blockpernode.ConfigurationUIDLabel] != string(config.UID) || !ownedBy(d, config.UID) {
+			continue
+		}
+		waiting = true
+		if d.DeletionTimestamp.IsZero() {
+			err := r.Delete(ctx, d, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion})
+			if client.IgnoreNotFound(err) != nil {
+				return retry, err
+			}
+		}
+	}
 	var pods corev1.PodList
 	if err := r.liveReader().List(ctx, &pods, scope...); err != nil {
 		return retry, err
@@ -132,10 +145,31 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 			return retry, err
 		}
 	}
+	if deleting {
+		if err := r.removeAgentPermissions(ctx, config); err != nil {
+			return retry, err
+		}
+	}
 	if deleting && controllerutil.RemoveFinalizer(config, StorageBasedRemediationConfigFinalizerName) {
 		return ctrl.Result{}, r.Update(ctx, config)
 	}
 	return ctrl.Result{}, nil
+}
+
+// removeAgentPermissions removes the per-configuration binding created by
+// ensureAgentRBAC. The shared sbr-agent ServiceAccount remains because
+// another configuration in the namespace may still use it.
+func (r *StorageBasedRemediationConfigReconciler) removeAgentPermissions(ctx context.Context, config *api.StorageBasedRemediationConfig) error {
+	name := fmt.Sprintf("sbr-agent-%s-%s", config.Namespace, config.Name)
+	binding := &rbacv1.ClusterRoleBinding{}
+	if err := r.liveReader().Get(ctx, client.ObjectKey{Name: name}, binding); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if len(binding.Subjects) != 1 || binding.Subjects[0].Kind != "ServiceAccount" ||
+		binding.Subjects[0].Name != "sbr-agent" || binding.Subjects[0].Namespace != config.Namespace {
+		return fmt.Errorf("agent binding identity does not match %s", name)
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, binding, client.Preconditions{UID: &binding.UID, ResourceVersion: &binding.ResourceVersion}))
 }
 
 func (r *StorageBasedRemediationConfigReconciler) removeWatcherPermissions(ctx context.Context, config *api.StorageBasedRemediationConfig) error {
