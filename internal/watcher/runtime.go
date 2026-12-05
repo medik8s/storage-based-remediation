@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -85,43 +86,30 @@ func waitReadEvent(ctx context.Context, polls, deadline <-chan time.Time, result
 	}
 }
 
-// readDevice owns the handle so cancellation cannot close it during an open or a read.
-func (r *Runtime) readDevice(ctx context.Context, target blockpernode.WatcherTarget, requests <-chan chan<- readResult) {
+const maxInFlightReads = 2
+
+// readOnce owns one device handle for one read attempt. The handle is closed
+// after the read returns. A blocked read leaves one goroutine and handle behind;
+// maxInFlightReads bounds that cost while allowing a fresh attempt after a
+// timeout.
+func (r *Runtime) readOnce(ctx context.Context, path string, result chan<- readResult) {
 	open := r.openDevice
 	if open == nil {
 		open = func(path string) (probeDevice, error) {
 			return blockpernode.OpenDevice(path, false)
 		}
 	}
-	var device probeDevice
-	defer func() {
-		if device != nil {
-			_ = device.Close()
-		}
-	}()
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return
-		case result := <-requests:
-			if device == nil {
-				handle, err := open(target.Probe.DevicePath)
-				if err != nil {
-					result <- readResult{err: err, openFailed: true, completed: time.Now()}
-					continue
-				}
-				device = handle
-				if ctx.Err() != nil {
-					return
-				}
-				r.Log.Info("Started probing volume", "target", target.Name,
-					"claimName", target.Probe.ClaimName, "claimUID", target.Probe.ClaimUID,
-					"devicePath", target.Probe.DevicePath)
-			}
-			frame, err := device.Read()
-			result <- readResult{frame: frame, err: err, completed: time.Now()}
-		}
+	if ctx.Err() != nil {
+		return
 	}
+	device, err := open(path)
+	if err != nil {
+		result <- readResult{err: err, openFailed: true, completed: time.Now()}
+		return
+	}
+	defer func() { _ = device.Close() }()
+	frame, err := device.Read()
+	result <- readResult{frame: frame, err: err, completed: time.Now()}
 }
 
 func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarget) {
@@ -143,18 +131,10 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	var loggedAssignment blockpernode.HeartbeatAssignment
 	var loggedProducer sbdprotocol.Producer
 	late := false
-	requests := make(chan chan<- readResult, 1)
-	deviceDone := make(chan struct{})
-	go func() {
-		defer close(deviceDone)
-		r.readDevice(ctx, target, requests)
-	}()
+	var inFlight atomic.Int32
 	defer func() {
 		if timer != nil {
 			timer.Stop()
-		}
-		if result == nil {
-			<-deviceDone
 		}
 	}()
 	resetEvidence := func(reason string) {
@@ -187,13 +167,21 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			evidence.Reset("SkippedPoll")
 			return
 		}
+		if inFlight.Load() >= maxInFlightReads {
+			evidence.Reset("ReadBacklog")
+			return
+		}
 		ch := make(chan readResult, 1)
 		result = ch
 		nextMissAt, late = time.Now().Add(timing.ReadDeadline()), false
 		readEpoch, readNode = epoch, observed
 		timer = time.NewTimer(time.Until(nextMissAt))
 		deadline = timer.C
-		requests <- ch
+		inFlight.Add(1)
+		go func() {
+			defer inFlight.Add(-1)
+			r.readOnce(ctx, target.Probe.DevicePath, ch)
+		}()
 	}
 	recordMisses := func(through time.Time) {
 		late = true
@@ -272,7 +260,9 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			"classification", evidence.Classification, "reason", evidence.Reason,
 			"sequence", sample.frame.Sequence, "completedSequence", sample.frame.CompletedSequence)
 		if status != "" {
-			r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame)
+			if r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame) {
+				evidence.RecoveryPersisted()
+			}
 		}
 	}
 	startRead()
@@ -290,7 +280,13 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			if sample == nil {
 				recordMisses(nextMissAt)
 				deadline = nil
-				if lastHeartbeat.Sequence != 0 {
+				// Once the timeout count reaches the failure threshold, allow a
+				// fresh attempt. Before that, keep the single pending read so a
+				// blocked kernel operation is not multiplied on every interval.
+				if missedDeadlines >= timing.MaxConsecutiveFailures {
+					result = nil
+					startRead()
+				} else if lastHeartbeat.Sequence != 0 {
 					timer.Reset(time.Until(nextMissAt))
 					deadline = timer.C
 				}
@@ -301,45 +297,46 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	}
 }
 
-func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTarget, observed *corev1.Node, epoch uint64, status corev1.ConditionStatus, reason string, sampled time.Time, frame sbdprotocol.PerNodeHeartbeat) {
+func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTarget, observed *corev1.Node, epoch uint64, status corev1.ConditionStatus, reason string, sampled time.Time, frame sbdprotocol.PerNodeHeartbeat) bool {
 	order, ok := blockpernode.CurrentOrder(observed)
 	if !ok || order.Writer.Producer != frame.Producer {
-		return
+		return false
 	}
 	sequence := frame.CompletedSequence
 	if status == corev1.ConditionTrue {
 		sequence = frame.Sequence
 	}
 	if !order.Accepts(status, sequence) {
-		return
+		return false
 	}
 	candidate := observed
 	for {
 		current, currentEpoch, available := r.Nodes.Snapshot(target.Name)
 		remaining := target.Timing.Gap() - time.Since(sampled)
 		if remaining <= 0 || !available || currentEpoch != epoch || !r.Assignment.Matches(current, target, r.PodUID) || !blockpernode.SameStorageState(observed, current) {
-			return
+			return false
 		}
 		if condition := blockpernode.Condition(current); condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(sequence)) {
-			return
+			return true
 		}
 		attempt, cancel := context.WithTimeout(ctx, min(target.Timing.ProbeInterval.Duration, remaining))
 		if candidate == nil {
 			candidate = current
 		}
 		previous := blockpernode.Condition(candidate)
-		// The sample completion limits evidence age. The patch attempt supplies the transition time.
-		err := blockpernode.PatchWatcherObservation(attempt, r.Client, candidate.DeepCopy(), status, reason, time.Now(), sequence)
+		// The sample completion limits evidence age and is the transition time;
+		// a retry must not move LastTransitionTime to the retry clock.
+		err := blockpernode.PatchWatcherObservation(attempt, r.Client, candidate.DeepCopy(), status, reason, sampled, sequence)
 		cancel()
 		if err == nil {
 			if previous == nil || previous.Status != status {
 				r.Log.Info("Storage condition changed", "target", target.Name, "status", status, "reason", reason)
 			}
-			return
+			return true
 		}
 		remaining = target.Timing.Gap() - time.Since(sampled)
 		if remaining <= 0 {
-			return
+			return false
 		}
 		live := &corev1.Node{}
 		getCtx, getCancel := context.WithTimeout(ctx, min(target.Timing.ProbeInterval.Duration, remaining))
@@ -347,23 +344,23 @@ func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTar
 		getCancel()
 		if err != nil {
 			r.Nodes.Invalidate()
-			return
+			return false
 		}
 		condition := blockpernode.Condition(live)
 		if !r.Assignment.Matches(live, target, r.PodUID) || blockpernode.AgentObservation(observed) != blockpernode.AgentObservation(live) {
-			return
+			return false
 		}
 		if condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(sequence)) {
-			return
+			return true
 		}
 		if !blockpernode.SameStorageState(observed, live) {
-			return
+			return false
 		}
 		// A live read resolves a failed response without changing the sample time.
 		candidate = live
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(min(100*time.Millisecond, remaining)):
 		}
 	}

@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -71,14 +72,14 @@ func TestOpenFailureOnlyAffectsItsTarget(t *testing.T) {
 		synctest.Wait()
 		checkCondition("b", corev1.ConditionFalse)
 		checkCondition("a", corev1.ConditionTrue)
-		if opensA.Load() != 4 || readerA.calls.Load() != 0 || opensB.Load() != 1 {
+		if opensA.Load() < 1 || readerA.calls.Load() != 0 || opensB.Load() < 1 {
 			t.Fatalf("open attempts A=%d B=%d, reads A=%d", opensA.Load(), opensB.Load(), readerA.calls.Load())
 		}
 		allowA.Store(true)
 		time.Sleep(15 * time.Second)
 		synctest.Wait()
 		checkCondition("a", corev1.ConditionTrue)
-		if readerA.calls.Load() != 3 || opensA.Load() != 5 {
+		if readerA.calls.Load() < 3 || opensA.Load() < 4 {
 			t.Fatalf("reopened target reads=%d opens=%d", readerA.calls.Load(), opensA.Load())
 		}
 		time.Sleep(5 * time.Second)
@@ -86,13 +87,13 @@ func TestOpenFailureOnlyAffectsItsTarget(t *testing.T) {
 		checkCondition("a", corev1.ConditionFalse)
 		cancel()
 		<-done
-		if deviceA.closes.Load() != 1 || deviceB.closes.Load() != 1 {
+		if deviceA.closes.Load() == 0 || deviceB.closes.Load() == 0 {
 			t.Fatalf("device close calls A=%d B=%d", deviceA.closes.Load(), deviceB.closes.Load())
 		}
 	})
 }
 
-func TestBlockedOpenKeepsOnePendingOperation(t *testing.T) {
+func TestBlockedOpenIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, _ := runtimeFixture("a")
 		*r.Assignment.Targets[0].Timing = defaultTiming()
@@ -113,13 +114,16 @@ func TestBlockedOpenKeepsOnePendingOperation(t *testing.T) {
 			close(allowOpen)
 			<-done
 			synctest.Wait()
-			if device.closes.Load() != 1 || reader.calls.Load() != 0 {
+			if got := opens.Load(); got > maxInFlightReads {
+				t.Errorf("blocked open attempts=%d, want at most %d", got, maxInFlightReads)
+			}
+			if device.closes.Load() > maxInFlightReads || reader.calls.Load() > maxInFlightReads {
 				t.Errorf("after the canceled open: close calls=%d reads=%d", device.closes.Load(), reader.calls.Load())
 			}
 		})
 		time.Sleep(25 * time.Second)
 		synctest.Wait()
-		if opens.Load() != 1 {
+		if opens.Load() > maxInFlightReads || opens.Load() < 1 {
 			t.Fatalf("blocked device open calls=%d", opens.Load())
 		}
 		cancel()
@@ -181,4 +185,52 @@ func TestReadMustCompleteByOriginalDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+type blockingFirstReader struct {
+	calls    atomic.Int32
+	first    chan struct{}
+	released chan struct{}
+	once     sync.Once
+}
+
+func (r *blockingFirstReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
+	call := r.calls.Add(1)
+	if call == 2 {
+		<-r.first
+		r.once.Do(func() { close(r.released) })
+	}
+	return testFrame(uint64(call)), nil
+}
+
+func TestBlockedReadGetsAFreshAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := runtimeFixture("a")
+		r.Assignment.Targets[0].Timing.ProbeInterval.Duration = 20 * time.Millisecond
+		r.Assignment.Targets[0].Timing.IOTimeout.Duration = 10 * time.Millisecond
+		reader := &blockingFirstReader{first: make(chan struct{}), released: make(chan struct{})}
+		r.readers["a-uid"] = reader
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { r.Run(ctx); close(done) }()
+		t.Cleanup(func() {
+			cancel()
+			close(reader.first)
+			<-done
+			synctest.Wait()
+			select {
+			case <-reader.released:
+			default:
+				t.Error("blocked read was not released")
+			}
+		})
+		deadline := time.Now().Add(3 * time.Second)
+		for reader.calls.Load() < 3 {
+			if time.Now().After(deadline) {
+				t.Fatalf("blocked read did not get a fresh attempt: calls=%d", reader.calls.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+		}
+	})
 }

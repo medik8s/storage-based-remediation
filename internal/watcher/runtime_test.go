@@ -38,13 +38,16 @@ type testReader struct {
 	calls    atomic.Int32
 	block    chan struct{}
 	released chan struct{}
+	closeOne sync.Once
 }
 
 func (r *testReader) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	n := r.calls.Add(1)
 	if r.block != nil {
 		<-r.block
-		close(r.released)
+		if r.released != nil {
+			r.closeOne.Do(func() { close(r.released) })
+		}
 	}
 	return testFrame(uint64(n)), nil
 }
@@ -172,7 +175,7 @@ func TestBlockedReaderDoesNotPreventOtherTargetTransition(t *testing.T) {
 					default:
 						t.Error("cleanup did not release the blocked reader")
 					}
-					if blocked.calls.Load() != 1 {
+					if blocked.calls.Load() < 1 || blocked.calls.Load() > maxInFlightReads {
 						t.Errorf("blocked reader calls=%d", blocked.calls.Load())
 					}
 				})
@@ -180,7 +183,7 @@ func TestBlockedReaderDoesNotPreventOtherTargetTransition(t *testing.T) {
 				go func() { r.Run(ctx); close(done) }()
 				time.Sleep(storageVisibilityAllowance + 20*time.Millisecond)
 				synctest.Wait()
-				if blocked.calls.Load() != 1 {
+				if blocked.calls.Load() < 1 {
 					t.Fatal("first read did not block")
 				}
 				if name == "early exit" {
@@ -257,8 +260,8 @@ func TestLateReadCannotContributeRecoveryWhileOtherTargetContinues(t *testing.T)
 		case <-time.After(time.Millisecond):
 		}
 	}
-	if late.calls.Load() != 2 {
-		t.Fatalf("blocked device accumulated calls=%d", late.calls.Load())
+	if late.calls.Load() < 2 {
+		t.Fatalf("blocked device did not attempt a fresh read: calls=%d", late.calls.Load())
 	}
 	select {
 	case name := <-counted.changed:
@@ -1063,7 +1066,7 @@ func TestAlreadyUnhealthyTargetNeedsThreeAdvancesAfterExpiry(t *testing.T) {
 	})
 }
 
-func TestTransitionUsesPatchTimeAndPreservesSameStatusTimestamp(t *testing.T) {
+func TestTransitionUsesSampleTimeAndLogsOnlySuccessfulStatusChanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, c := runtimeFixture("a")
 		target := r.Assignment.Targets[0]
@@ -1075,13 +1078,12 @@ func TestTransitionUsesPatchTimeAndPreservesSameStatusTimestamp(t *testing.T) {
 			t.Helper()
 			node, epoch, _ := r.Nodes.Snapshot(target.Name)
 			sampled := time.Now().Add(-2 * time.Second)
-			attempted := time.Now()
 			r.transition(ctx, target, node, epoch, status, reason, sampled, testFrame(sequence))
 			if err := c.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
 				t.Fatal(err)
 			}
 			r.Nodes.nodes[target.Name] = node
-			return attempted, blockpernode.Condition(node).LastTransitionTime.Time
+			return sampled, blockpernode.Condition(node).LastTransitionTime.Time
 		}
 		patch(corev1.ConditionFalse, "Recovered", 10)
 		if counted.patches.Load() != 1 {
@@ -1089,9 +1091,9 @@ func TestTransitionUsesPatchTimeAndPreservesSameStatusTimestamp(t *testing.T) {
 		}
 		counted.lostResponse = false
 		time.Sleep(5 * time.Second)
-		attempt, failureTime := patch(corev1.ConditionTrue, "HeartbeatTimeout", 12)
-		if !failureTime.Equal(attempt) {
-			t.Fatalf("failure transition time=%s, want patch time %s", failureTime, attempt)
+		sampled, failureTime := patch(corev1.ConditionTrue, "HeartbeatTimeout", 12)
+		if !failureTime.Equal(sampled) {
+			t.Fatalf("failure transition time=%s, want sample time %s", failureTime, sampled)
 		}
 		time.Sleep(5 * time.Second)
 		_, unchanged := patch(corev1.ConditionTrue, "HeartbeatTimeout", 13)
@@ -1099,9 +1101,9 @@ func TestTransitionUsesPatchTimeAndPreservesSameStatusTimestamp(t *testing.T) {
 			t.Fatalf("same status: transition time=%s, patches=%d", unchanged, counted.patches.Load())
 		}
 		time.Sleep(5 * time.Second)
-		attempt, recovered := patch(corev1.ConditionFalse, "Recovered", 16)
-		if !recovered.Equal(attempt) {
-			t.Fatalf("recovery transition time=%s, want patch time %s", recovered, attempt)
+		sampled, recovered := patch(corev1.ConditionFalse, "Recovered", 16)
+		if !recovered.Equal(sampled) {
+			t.Fatalf("recovery transition time=%s, want sample time %s", recovered, sampled)
 		}
 	})
 }

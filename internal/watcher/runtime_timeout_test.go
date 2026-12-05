@@ -107,8 +107,8 @@ func TestPendingReadFailureThreshold(t *testing.T) {
 					}
 					time.Sleep(10 * time.Second)
 					synctest.Wait()
-					if got := calls.Load(); got != 2 {
-						t.Fatalf("pending read permitted %d read calls, want 2", got)
+					if got := calls.Load(); got != 3 {
+						t.Fatalf("read calls after timeout threshold = %d, want 3 (baseline, blocked read, recovery read)", got)
 					}
 				})
 			})

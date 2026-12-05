@@ -96,6 +96,9 @@ func watcherGroups(config *api.StorageBasedRemediationConfig, nodes []corev1.Nod
 	sort.Strings(partitionKeys)
 	var groups []watcherGroup
 	size := int(config.Spec.GetWatcherGroupSize())
+	if size < 1 {
+		size = 1
+	}
 	for _, partition := range partitionKeys {
 		members := partitions[partition]
 		sort.Slice(members, func(i, j int) bool { return members[i].Name < members[j].Name })
@@ -345,6 +348,9 @@ func (r *StorageBasedRemediationConfigReconciler) ensureWatcherPermissions(ctx c
 	if err != nil {
 		return err
 	}
+	if err := r.ensureWatcherRole(ctx); err != nil {
+		return err
+	}
 	if err := r.ensurePerNodePermissions(ctx, config, watcherAccountName, watcherRoleName,
 		fmt.Errorf("watcher service account belongs to another owner"), fmt.Errorf("watcher binding belongs to another owner")); err != nil {
 		return err
@@ -361,6 +367,27 @@ func (r *StorageBasedRemediationConfigReconciler) ensureWatcherPermissions(ctx c
 		binding.Labels = map[string]string{blockpernode.ConfigurationUIDLabel: string(config.UID), "app.kubernetes.io/managed-by": SBROperatorName}
 		binding.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: privilegedSCCRole}
 		binding.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: watcherAccountName, Namespace: config.Namespace}}
+		return nil
+	})
+	return err
+}
+
+// ensureWatcherRole creates the shared, read-only watcher ClusterRole. OLM may
+// install the bundle copy, but the operator must not depend on that: a missing
+// role leaves every BlockPerNode configuration unable to reconcile.
+func (r *StorageBasedRemediationConfigReconciler) ensureWatcherRole(ctx context.Context) error {
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: watcherRoleName}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		if role.Labels == nil {
+			role.Labels = map[string]string{}
+		}
+		role.Labels["app.kubernetes.io/name"] = watcherAccountName
+		role.Labels["app.kubernetes.io/part-of"] = SBROperatorName
+		role.Labels["app.kubernetes.io/managed-by"] = SBROperatorName
+		role.Rules = []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch"}},
+			{APIGroups: []string{""}, Resources: []string{"nodes/status"}, Verbs: []string{"patch"}},
+		}
 		return nil
 	})
 	return err

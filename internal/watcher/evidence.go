@@ -9,16 +9,19 @@ import (
 )
 
 type Evidence struct {
-	baseline       bool
-	completed      uint64
-	lastValid      time.Time
-	progress       time.Time
-	advances       int
-	Classification string
-	Reason         string
+	baseline        bool
+	completed       uint64
+	lastValid       time.Time
+	progress        time.Time
+	advances        int
+	recoveryPending bool
+	Classification  string
+	Reason          string
 }
 
 func (e *Evidence) Reset(reason string) { *e = Evidence{Classification: "Unknown", Reason: reason} }
+
+func (e *Evidence) RecoveryPersisted() { e.recoveryPending = false }
 
 func (e *Evidence) Observe(now time.Time, sequence uint64, timing blockpernode.ProbeTiming, condition *corev1.NodeCondition) (corev1.ConditionStatus, string) {
 	if e.baseline && now.Sub(e.lastValid) > timing.Gap() {
@@ -39,6 +42,7 @@ func (e *Evidence) Observe(now time.Time, sequence uint64, timing blockpernode.P
 		e.advances++
 		e.Classification, e.Reason = "Progressing", "CompletedProgress"
 		if (condition == nil || condition.Status != corev1.ConditionFalse) && e.advances >= 3 {
+			e.recoveryPending = true
 			reason := "HeartbeatProgressObserved"
 			if condition != nil && condition.Status == corev1.ConditionTrue {
 				reason = "Recovered"
@@ -47,8 +51,20 @@ func (e *Evidence) Observe(now time.Time, sequence uint64, timing blockpernode.P
 		}
 		return "", ""
 	}
+	// A recovery qualified by three advances may have failed to persist because
+	// the Node patch conflicted until its deadline. A fresh read at the same
+	// completed sequence can retry that recovery; it creates no fourth advance
+	// and does not extend the evidence deadline.
+	if e.recoveryPending && e.advances >= 3 && (condition == nil || condition.Status != corev1.ConditionFalse) {
+		reason := "HeartbeatProgressObserved"
+		if condition != nil && condition.Status == corev1.ConditionTrue {
+			reason = "Recovered"
+		}
+		return corev1.ConditionFalse, reason
+	}
 	if now.Sub(e.progress) >= timing.Expiry() {
 		e.advances = 0
+		e.recoveryPending = false
 		e.Classification, e.Reason = "Expired", "HeartbeatTimeout"
 		if condition == nil || condition.Status != corev1.ConditionTrue {
 			return corev1.ConditionTrue, "HeartbeatTimeout"
