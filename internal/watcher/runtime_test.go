@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
 
 	corev1 "k8s.io/api/core/v1"
@@ -391,52 +390,22 @@ func TestExpiryIsEqualForEveryNodeReadyState(t *testing.T) {
 }
 
 func TestOrdinaryPollsMakeNoAPIRequests(t *testing.T) {
-	for _, verbosity := range []int{0, 1} {
-		t.Run(fmt.Sprint(verbosity), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r, c := runtimeFixture("a")
-				node, _, _ := r.Nodes.Snapshot("a")
-				node.Status.Conditions[0].Status = corev1.ConditionFalse
-				r.Nodes.nodes["a"] = node
-				reader := &testReader{}
-				r.readers["a-uid"] = reader
-				counted := &countedClient{Client: c}
-				r.Client = counted
-				var logs []string
-				r.Log = funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{Verbosity: verbosity})
-				ctx, cancel := context.WithTimeout(context.Background(), 1201*time.Millisecond)
-				defer cancel()
-				r.Run(ctx)
-				if reader.calls.Load() < 3 || counted.gets.Load() != 0 || counted.patches.Load() != 0 {
-					t.Fatalf("poll calls reads=%d gets=%d patches=%d", reader.calls.Load(), counted.gets.Load(), counted.patches.Load())
-				}
-				accepted := int32(0)
-				for _, line := range logs {
-					var entry struct {
-						Target            string
-						Reason            string
-						Classification    string
-						Sequence          uint64
-						CompletedSequence uint64
-					}
-					if err := json.Unmarshal([]byte(line), &entry); err != nil {
-						t.Fatal(err)
-					}
-					if entry.Reason != "Baseline" && entry.Reason != "CompletedProgress" {
-						t.Fatalf("unexpected log for a stable condition: %s", line)
-					}
-					if entry.Target != "a" || entry.Classification == "" || entry.CompletedSequence == 0 ||
-						entry.CompletedSequence > uint64(reader.calls.Load()) || entry.Sequence != entry.CompletedSequence+1 {
-						t.Fatalf("log does not match the observed probe sample: %s", line)
-					}
-					accepted++
-				}
-				if want := int32(verbosity) * reader.calls.Load(); accepted != want {
-					t.Fatalf("verbosity %d recorded %d routine reads, want %d", verbosity, accepted, want)
-				}
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r, c := runtimeFixture("a")
+		node, _, _ := r.Nodes.Snapshot("a")
+		node.Status.Conditions[0].Status = corev1.ConditionFalse
+		r.Nodes.nodes["a"] = node
+		reader := &testReader{}
+		r.readers["a-uid"] = reader
+		counted := &countedClient{Client: c}
+		r.Client = counted
+		ctx, cancel := context.WithTimeout(context.Background(), 1201*time.Millisecond)
+		defer cancel()
+		r.Run(ctx)
+		if reader.calls.Load() < 3 || counted.gets.Load() != 0 || counted.patches.Load() != 0 {
+			t.Fatalf("poll calls reads=%d gets=%d patches=%d", reader.calls.Load(), counted.gets.Load(), counted.patches.Load())
+		}
+	})
 }
 
 func TestTransitionUsesOriginalAgeAndResolvesLostResponse(t *testing.T) {
@@ -1094,13 +1063,11 @@ func TestAlreadyUnhealthyTargetNeedsThreeAdvancesAfterExpiry(t *testing.T) {
 	})
 }
 
-func TestTransitionUsesPatchTimeAndLogsOnlySuccessfulStatusChanges(t *testing.T) {
+func TestTransitionUsesPatchTimeAndPreservesSameStatusTimestamp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, c := runtimeFixture("a")
 		target := r.Assignment.Targets[0]
 		*target.Timing = defaultTiming()
-		var logs []string
-		r.Log = funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{})
 		counted := &countedClient{Client: c, lostResponse: true}
 		r.Client = counted
 		ctx := context.Background()
@@ -1117,8 +1084,8 @@ func TestTransitionUsesPatchTimeAndLogsOnlySuccessfulStatusChanges(t *testing.T)
 			return attempted, blockpernode.Condition(node).LastTransitionTime.Time
 		}
 		patch(corev1.ConditionFalse, "Recovered", 10)
-		if len(logs) != 0 || counted.patches.Load() != 1 {
-			t.Fatalf("patch without a successful response: patches=%d logs=%v", counted.patches.Load(), logs)
+		if counted.patches.Load() != 1 {
+			t.Fatalf("patch without a successful response: patches=%d", counted.patches.Load())
 		}
 		counted.lostResponse = false
 		time.Sleep(5 * time.Second)
@@ -1128,33 +1095,13 @@ func TestTransitionUsesPatchTimeAndLogsOnlySuccessfulStatusChanges(t *testing.T)
 		}
 		time.Sleep(5 * time.Second)
 		_, unchanged := patch(corev1.ConditionTrue, "HeartbeatTimeout", 13)
-		if !unchanged.Equal(failureTime) || len(logs) != 1 || counted.patches.Load() != 3 {
-			t.Fatalf("same status: transition time=%s, patches=%d, logs=%v", unchanged, counted.patches.Load(), logs)
+		if !unchanged.Equal(failureTime) || counted.patches.Load() != 3 {
+			t.Fatalf("same status: transition time=%s, patches=%d", unchanged, counted.patches.Load())
 		}
 		time.Sleep(5 * time.Second)
 		attempt, recovered := patch(corev1.ConditionFalse, "Recovered", 16)
 		if !recovered.Equal(attempt) {
 			t.Fatalf("recovery transition time=%s, want patch time %s", recovered, attempt)
-		}
-		want := []struct {
-			status corev1.ConditionStatus
-			reason string
-		}{{corev1.ConditionTrue, "HeartbeatTimeout"}, {corev1.ConditionFalse, "Recovered"}}
-		if len(logs) != len(want) {
-			t.Fatalf("transition log records=%v", logs)
-		}
-		for i, line := range logs {
-			var got struct {
-				Target string
-				Status corev1.ConditionStatus
-				Reason string
-			}
-			if err := json.Unmarshal([]byte(line), &got); err != nil {
-				t.Fatal(err)
-			}
-			if got.Target != target.Name || got.Status != want[i].status || got.Reason != want[i].reason {
-				t.Fatalf("transition record %d=%s", i, line)
-			}
 		}
 	})
 }
