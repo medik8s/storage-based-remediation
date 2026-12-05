@@ -2,6 +2,12 @@
 
 ## Overview
 
+When you use `BlockPerNode`, use exactly one `StorageBasedRemediationConfig` in the cluster.
+The controller deploys read-only watchers using the `sbr-watcher` service account.
+Each target needs an external agent Pod with a bound probe claim and a registered writer.
+Until these inputs are available, the watcher preserves the Node storage condition.
+The shared-mode service account descriptions below apply to Filesystem and shared Block configurations.
+
 StorageBasedRemediationConfig is a **namespaced** Kubernetes custom resource that configures the Storage-Based Remediation (SBR) operator for high-availability clustering with automatic node remediation. The SBR operator provides watchdog-based fencing to ensure cluster integrity by automatically rebooting unresponsive nodes.
 
 ## Key Features
@@ -155,7 +161,7 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
   - Raw Block storage must support direct I/O from participating nodes.
 - **Examples**: `"efs-sc"`, `"nfs-client"`, `"cephfs"`, `"glusterfs"`
 - **Behavior**: Implemented shared modes create a shared PVC from this StorageClass and provide it to the agents.
-  BlockPerNode requires separate runtime work for per-node claims and read-only watcher mounts.
+  BlockPerNode agents use one claim per node. Assigned watchers mount those claims in read-only mode.
 
 #### Storage mode and duration API
 
@@ -163,9 +169,26 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
 Omission selects Filesystem. Block and BlockPerNode require a nonempty `spec.sharedStorageClass`.
 BlockPerNode is an SBR mode. Its Kubernetes claims use `spec.volumeMode: Block`.
 
-The BlockPerNode API defines the following controller contract.
-This API update does not implement BlockPerNode agents, peer reconcilers, or watchers.
-The `spec.ioTimeout` field does not change the timeout of running agents.
+The controller records each probe in `Node.metadata.annotations["sbr.medik8s.io/heartbeat-assignment"]`.
+The record identifies the Node, configuration, agent Pod, and claim by their Kubernetes UIDs.
+It includes the current watcher Pod UID when one eligible watcher is ready.
+The controller changes the assignment generation when it replaces the writer, claim, or watcher.
+The group label is `sbr.medik8s.io/heartbeat-group`. If the configuration uses that label as input, the controller preserves its value.
+The watcher checks the writer's boot ID and process UUID against `Node.metadata.annotations["sbr.medik8s.io/storage-order"]`.
+Each probe frame contains both IDs and the submitted and completed sequences.
+The watcher discards frames from a previous process and starts a fresh baseline after an assignment or producer change.
+Watcher expiry records the producer and submitted sequence with the failure revision in the same Node status patch.
+Recovery from the same producer requires a completed sequence above that failure.
+A replacement producer starts a new sequence and must supply fresh storage evidence.
+
+The watcher reads `sbr.medik8s.io/agent-storage-observation` on the Node to detect a newer local decision.
+The watcher preserves the agent record when it changes the effective condition that Node Healthcheck reads.
+After each relevant Node change, the watcher waits one second before it starts a new baseline read from the assigned probe.
+Supported storage must make acknowledged durable writes visible within this interval.
+Valid reads with no completed progress for the full expiry interval can report failure.
+Recovery requires three separate valid reads that advance the completion sequence after the new baseline.
+Read errors, repeated frames, or one delayed completion cannot report recovery.
+The annotation records transitions. Its age does not establish whether the agent can reach the API.
 
 | JSON field under `spec` | Effective default | Valid values | Applicable modes |
 | --- | --- | --- | --- |
