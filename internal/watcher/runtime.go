@@ -86,7 +86,7 @@ func waitReadEvent(ctx context.Context, polls, deadline <-chan time.Time, result
 }
 
 // readDevice owns the handle so cancellation cannot close it during an open or a read.
-func (r *Runtime) readDevice(ctx context.Context, path string, requests <-chan chan<- readResult) {
+func (r *Runtime) readDevice(ctx context.Context, target blockpernode.WatcherTarget, requests <-chan chan<- readResult) {
 	open := r.openDevice
 	if open == nil {
 		open = func(path string) (probeDevice, error) {
@@ -105,7 +105,7 @@ func (r *Runtime) readDevice(ctx context.Context, path string, requests <-chan c
 			return
 		case result := <-requests:
 			if device == nil {
-				handle, err := open(path)
+				handle, err := open(target.Probe.DevicePath)
 				if err != nil {
 					result <- readResult{err: err, openFailed: true, completed: time.Now()}
 					continue
@@ -114,6 +114,9 @@ func (r *Runtime) readDevice(ctx context.Context, path string, requests <-chan c
 				if ctx.Err() != nil {
 					return
 				}
+				r.Log.Info("Started probing volume", "target", target.Name,
+					"claimName", target.Probe.ClaimName, "claimUID", target.Probe.ClaimUID,
+					"devicePath", target.Probe.DevicePath)
 			}
 			frame, err := device.Read()
 			result <- readResult{frame: frame, err: err, completed: time.Now()}
@@ -126,21 +129,25 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	ticker := time.NewTicker(timing.ProbeInterval.Duration)
 	defer ticker.Stop()
 	var evidence Evidence
+	var lastHeartbeat sbdprotocol.PerNodeHeartbeat
+	var missedDeadlines int
 	var observed *corev1.Node
 	var observedSince time.Time
 	var epoch uint64
 	var result <-chan readResult
 	var deadline <-chan time.Time
 	var timer *time.Timer
-	var deadlineAt time.Time
+	var nextMissAt time.Time
 	var readEpoch uint64
 	var readNode *corev1.Node
+	var loggedAssignment blockpernode.HeartbeatAssignment
+	var loggedProducer sbdprotocol.Producer
 	late := false
 	requests := make(chan chan<- readResult, 1)
 	deviceDone := make(chan struct{})
 	go func() {
 		defer close(deviceDone)
-		r.readDevice(ctx, target.Probe.DevicePath, requests)
+		r.readDevice(ctx, target, requests)
 	}()
 	defer func() {
 		if timer != nil {
@@ -150,15 +157,20 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			<-deviceDone
 		}
 	}()
+	resetEvidence := func(reason string) {
+		evidence.Reset(reason)
+		lastHeartbeat = sbdprotocol.PerNodeHeartbeat{}
+		missedDeadlines = 0
+	}
 	refresh := func() *corev1.Node {
 		node, currentEpoch, available := r.Nodes.Snapshot(target.Name)
 		if !available || !r.Assignment.Matches(node, target, r.PodUID) {
-			evidence.Reset("StateUnavailable")
+			resetEvidence("StateUnavailable")
 			observed, epoch, observedSince = nil, currentEpoch, time.Time{}
 			return nil
 		}
 		if observedSince.IsZero() || epoch != currentEpoch || !blockpernode.SameStorageState(observed, node) {
-			evidence.Reset("NodeStateChanged")
+			resetEvidence("NodeStateChanged")
 			observedSince = time.Now()
 		}
 		observed, epoch = node, currentEpoch
@@ -177,26 +189,50 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 		}
 		ch := make(chan readResult, 1)
 		result = ch
-		deadlineAt, late = time.Now().Add(timing.ReadDeadline()), false
+		nextMissAt, late = time.Now().Add(timing.ReadDeadline()), false
 		readEpoch, readNode = epoch, observed
-		timer = time.NewTimer(timing.ReadDeadline())
+		timer = time.NewTimer(time.Until(nextMissAt))
 		deadline = timer.C
 		requests <- ch
+	}
+	recordMisses := func(through time.Time) {
+		late = true
+		evidence.Reset("ReadTimeout")
+		node := refresh()
+		if node == nil || readEpoch != epoch || lastHeartbeat.Sequence == 0 {
+			return
+		}
+		// A blocked read misses its first deadline and one more deadline per probe interval.
+		interval := timing.ProbeInterval.Duration
+		additional := through.Sub(nextMissAt) / interval
+		lastMiss := nextMissAt.Add(additional * interval)
+		nextMissAt = lastMiss.Add(interval)
+		missedDeadlines = min(timing.MaxConsecutiveFailures, missedDeadlines+1+int(additional))
+		if missedDeadlines == timing.MaxConsecutiveFailures {
+			evidence.Classification, evidence.Reason = "Expired", "ProbeReadTimeout"
+			r.transition(ctx, target, node, epoch, corev1.ConditionTrue, "ProbeReadTimeout", lastMiss, lastHeartbeat)
+		}
 	}
 	handleSample := func(sample readResult) {
 		result = nil
 		timer.Stop()
 		deadline = nil
+		if sample.completed.After(nextMissAt) {
+			// A result queued exactly at a deadline meets that deadline.
+			recordMisses(sample.completed.Add(-time.Nanosecond))
+		}
 		if sample.err != nil {
 			reason, message := "ReadError", "Probe read failed"
 			if sample.openFailed {
 				reason, message = "OpenError", "Probe open failed"
 			}
-			evidence.Reset(reason)
-			r.Log.Error(sample.err, message, "target", target.Name, "devicePath", target.Probe.DevicePath)
+			resetEvidence(reason)
+			r.Log.Error(sample.err, message, "target", target.Name,
+				"claimName", target.Probe.ClaimName, "claimUID", target.Probe.ClaimUID,
+				"devicePath", target.Probe.DevicePath)
 			return
 		}
-		if late || sample.completed.After(deadlineAt) {
+		if late {
 			evidence.Reset("LateRead")
 			return
 		}
@@ -205,15 +241,30 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			return
 		}
 		if readEpoch != epoch || !blockpernode.SameStorageState(readNode, observed) {
-			evidence.Reset("NodeStateChangedDuringRead")
+			resetEvidence("NodeStateChangedDuringRead")
 			return
 		}
 		order, ok := blockpernode.CurrentOrder(node)
 		if !ok || sample.frame.Producer != order.Writer.Producer {
-			evidence.Reset("WriterChanged")
+			resetEvidence("WriterChanged")
 			return
 		}
+		assignment := blockpernode.AssignedProbe(node)
+		if assignment != loggedAssignment || sample.frame.Producer != loggedProducer {
+			r.Log.Info("First heartbeat observed", "target", target.Name,
+				"claimName", target.Probe.ClaimName, "claimUID", target.Probe.ClaimUID,
+				"devicePath", target.Probe.DevicePath, "assignmentGeneration", assignment.Generation,
+				"bootID", sample.frame.Producer.BootID, "incarnation", sample.frame.Producer.Incarnation,
+				"sequence", sample.frame.Sequence, "completedSequence", sample.frame.CompletedSequence)
+			loggedAssignment, loggedProducer = assignment, sample.frame.Producer
+		}
 		status, reason := evidence.Observe(sample.completed, sample.frame.CompletedSequence, timing, blockpernode.Condition(observed))
+		missedDeadlines = 0
+		if evidence.baseline {
+			lastHeartbeat = sample.frame
+		} else {
+			lastHeartbeat = sbdprotocol.PerNodeHeartbeat{}
+		}
 		if evidence.Classification == "Expired" && order.NewFailure(sample.frame.Sequence) {
 			status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
 		}
@@ -237,9 +288,14 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			startRead()
 		case readDeadline:
 			if sample == nil {
-				late, deadline = true, nil
-				evidence.Reset("ReadTimeout")
-				r.Log.Info("Target state", "target", target.Name, "classification", evidence.Classification, "reason", evidence.Reason)
+				recordMisses(nextMissAt)
+				deadline = nil
+				if lastHeartbeat.Sequence != 0 {
+					timer.Reset(time.Until(nextMissAt))
+					deadline = timer.C
+				}
+				r.Log.Info("Target state", "target", target.Name, "classification", evidence.Classification,
+					"reason", evidence.Reason, "missedDeadlines", missedDeadlines)
 			}
 		}
 	}

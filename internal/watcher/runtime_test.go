@@ -114,6 +114,7 @@ type countedClient struct {
 	lostResponse bool
 	changed      chan string
 	beforePatch  func(string)
+	patchData    func([]byte)
 }
 
 func (c *countedClient) Get(ctx context.Context, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
@@ -131,6 +132,13 @@ type countedStatus struct {
 
 func (c *countedStatus) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.SubResourcePatchOption) error {
 	c.owner.patches.Add(1)
+	if c.owner.patchData != nil {
+		data, err := patch.Data(object)
+		if err != nil {
+			return err
+		}
+		c.owner.patchData(data)
+	}
 	if c.owner.beforePatch != nil {
 		c.owner.beforePatch(object.GetName())
 	}
@@ -218,6 +226,7 @@ func TestLateReadCannotContributeRecoveryWhileOtherTargetContinues(t *testing.T)
 	for index := range r.Assignment.Targets {
 		r.Assignment.Targets[index].Timing.ProbeInterval.Duration = 50 * time.Millisecond
 		r.Assignment.Targets[index].Timing.IOTimeout.Duration = 40 * time.Millisecond
+		r.Assignment.Targets[index].Timing.MaxConsecutiveFailures = 10
 	}
 	late := &lateCompletionReader{started: make(chan struct{}), release: make(chan struct{})}
 	late.sequence.Store(3)
