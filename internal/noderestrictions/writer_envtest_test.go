@@ -585,6 +585,34 @@ func TestEnvCheckErrorLeavesNode(t *testing.T) {
 	}
 }
 
+// An annotation that holds a record without owners names nobody. Every
+// operation that leaves the record empty removes it, even when it changes no
+// restriction.
+func TestEnvEmptyRecordIsRemoved(t *testing.T) {
+	nodes := envNodes(t)
+	for name, run := range operations {
+		t.Run(name, func(t *testing.T) {
+			// An administrator cordoned and tainted this Node, so no
+			// operation adds a restriction or an owner here.
+			node := newEnvNode(t, nodes, func(n *corev1.Node) {
+				n.Annotations = map[string]string{AnnotationKey: "{}"}
+				n.Spec.Unschedulable = true
+				n.Spec.Taints = []corev1.Taint{outOfServiceTaint}
+			})
+			writer := Writer{Nodes: nodes, Retry: envRetry}
+
+			if err := run(writer, context.Background(), node.Name, node.UID, crA, nil); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+
+			checkNode(t, nodes, node.Name, nodeState{
+				unschedulable: true,
+				taints:        []corev1.Taint{outOfServiceTaint},
+			})
+		})
+	}
+}
+
 // An annotation that cannot be read stays as it is, and so do the
 // restrictions: no owner is guessed, for a release or for a new restriction.
 // The check does not run, because there is no record to give it.

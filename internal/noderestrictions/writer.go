@@ -176,8 +176,10 @@ func (w Writer) update(ctx context.Context, nodeName string, nodeUID, crUID type
 		if err := apply(record, node, crUID); err != nil {
 			return err
 		}
-		// An unchanged record keeps the annotation exactly as it was read.
-		if *record == before {
+		// An unchanged record keeps the annotation as it was read, unless the
+		// annotation is empty: a Node without owners carries no annotation.
+		_, found := node.Annotations[AnnotationKey]
+		if *record == before && !(record.empty() && found) {
 			return nil
 		}
 		return setRecord(node, record)
