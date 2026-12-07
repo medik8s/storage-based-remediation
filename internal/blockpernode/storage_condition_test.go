@@ -266,7 +266,15 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 
 type statusPatchCounter struct {
 	client.Client
+	gets    int
 	patches int
+}
+
+func (c *statusPatchCounter) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+) error {
+	c.gets++
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 func (c *statusPatchCounter) Status() client.SubResourceWriter {

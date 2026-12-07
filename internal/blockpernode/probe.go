@@ -48,6 +48,7 @@ type ProbeStatus struct {
 	Reason        string
 	LastError     string
 	Sequence      uint64
+	Submitted     uint64
 	Completed     uint64
 	LastAttemptAt time.Time
 }
@@ -73,6 +74,7 @@ type Probe struct {
 
 	mu          sync.Mutex
 	sequence    uint64
+	submitted   uint64
 	completed   uint64
 	failures    int
 	healthy     bool
@@ -114,8 +116,8 @@ func (p *Probe) Status() ProbeStatus {
 	defer p.mu.Unlock()
 	return ProbeStatus{
 		Healthy: p.healthy, Failures: p.failures, Reason: p.reason,
-		LastError: p.lastError, Sequence: p.sequence, Completed: p.completed,
-		LastAttemptAt: p.lastAttempt,
+		LastError: p.lastError, Sequence: p.sequence, Submitted: p.submitted,
+		Completed: p.completed, LastAttemptAt: p.lastAttempt,
 	}
 }
 
@@ -225,6 +227,7 @@ func (p *Probe) attempt() (sbdprotocol.PerNodeHeartbeat, error) {
 	p.mu.Lock()
 	next := p.sequence + 1
 	completed := p.completed
+	p.submitted = next
 	p.mu.Unlock()
 
 	frame := sbdprotocol.PerNodeHeartbeat{

@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
@@ -27,6 +28,40 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
 )
+
+// blockPerNodeScheme registers the types the BlockPerNode peer manager and
+// the observation writer use. It is separate from the shared-storage scheme so
+// the agent does not need the full operator scheme in this mode.
+func blockPerNodeScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add SBR types to scheme: %w", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add core types to scheme: %w", err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add apps types to scheme: %w", err)
+	}
+	if err := storagev1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add storage types to scheme: %w", err)
+	}
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("add coordination types to scheme: %w", err)
+	}
+	return scheme, nil
+}
+
+// newBlockPerNodeClient returns a direct, uncached client for the observation
+// writer. It must not depend on the peer manager cache: the writer has to keep
+// working while the peer manager is starting or recovering.
+func newBlockPerNodeClient(restConfig *rest.Config) (client.Client, error) {
+	scheme, err := blockPerNodeScheme()
+	if err != nil {
+		return nil, err
+	}
+	return client.NewWithWatch(restConfig, client.Options{Scheme: scheme})
+}
 
 // startBlockPerNodePeerManager starts the API-side peer controller before the
 // local probe is opened. Its lifetime is tied to ctx, not to probe I/O. This
@@ -46,21 +81,9 @@ func startBlockPerNodePeerManager(
 			return fmt.Errorf("get Kubernetes config: %w", err)
 		}
 	}
-	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		return fmt.Errorf("add SBR types to scheme: %w", err)
-	}
-	if err := corev1.AddToScheme(scheme); err != nil {
-		return fmt.Errorf("add core types to scheme: %w", err)
-	}
-	if err := appsv1.AddToScheme(scheme); err != nil {
-		return fmt.Errorf("add apps types to scheme: %w", err)
-	}
-	if err := storagev1.AddToScheme(scheme); err != nil {
-		return fmt.Errorf("add storage types to scheme: %w", err)
-	}
-	if err := coordinationv1.AddToScheme(scheme); err != nil {
-		return fmt.Errorf("add coordination types to scheme: %w", err)
+	scheme, err := blockPerNodeScheme()
+	if err != nil {
+		return err
 	}
 	ctrl.SetLogger(log)
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{Scheme: scheme})
@@ -106,8 +129,19 @@ func runBlockPerNodeMode(
 	if configName == "" {
 		configName = strings.TrimSpace(os.Getenv("SBR_CONFIG_NAME"))
 	}
+	if restConfig == nil {
+		var err error
+		restConfig, err = ctrl.GetConfig()
+		if err != nil {
+			return fmt.Errorf("get Kubernetes config: %w", err)
+		}
+	}
 	if err := startBlockPerNodePeerManager(ctx, restConfig, nodeID, nodeName, configName, namespace, log); err != nil {
 		return err
+	}
+	observationClient, err := newBlockPerNodeClient(restConfig)
+	if err != nil {
+		log.Error(err, "Cannot create BlockPerNode observation client; the storage condition will not be published")
 	}
 	if journal == nil {
 		log.Info("BlockPerNode journal is unavailable; reboot history is Unknown until a later AGT-06/09 slice wires it")
@@ -206,6 +240,10 @@ func runBlockPerNodeMode(
 				}
 			}
 		}()
+		if observationClient != nil {
+			go runAgentObservationLoop(ctx, observationClient, nodeName,
+				producer, interval, timeout, maxFailures, probe.Status, log)
+		}
 		<-ctx.Done()
 		<-probeDone
 		// Do not close the device here. A kernel read/write may still be
@@ -216,6 +254,126 @@ func runBlockPerNodeMode(
 			"failures", status.Failures, "reason", status.Reason)
 		return nil
 	}
+}
+
+// runAgentObservationLoop publishes the local storage condition independently
+// of probe I/O, journal writes and watchdog feeds. It watches its own Node so
+// stable probes in agreement with the Node cause no health GETs or PATCHes.
+// A failed API call is retried without cancelling the probe or the watchdog,
+// and an agent that starts without API access keeps probing until the watch
+// can sync.
+func runAgentObservationLoop(
+	ctx context.Context,
+	c client.Client,
+	nodeName string,
+	producer sbdprotocol.Producer,
+	interval, publishTimeout time.Duration,
+	maxFailures int,
+	status func() blockpernode.ProbeStatus,
+	log logr.Logger,
+) {
+	if publishTimeout <= 0 {
+		publishTimeout = interval
+	}
+	// The writer may sleep for up to one interval of failure jitter before it
+	// sends the patch, so the API deadline includes that delay.
+	publishDeadline := publishTimeout + interval
+	writer, err := blockpernode.NewAgentObservationWriter(
+		c, nodeName, producer, maxFailures, interval, log)
+	if err != nil {
+		log.Error(err, "Cannot start BlockPerNode storage condition writer")
+		return
+	}
+	store := &blockpernode.OwnNodeStore{}
+	writer.NodeSource = store
+	trigger := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case trigger <- struct{}{}:
+		default:
+		}
+	}
+	watchSupported := false
+	if _, ok := c.(client.WithWatch); ok {
+		watchSupported = true
+		go func() {
+			for {
+				if err := blockpernode.WatchOwnNode(ctx, c, nodeName, store, notify); err == nil {
+					return
+				} else if ctx.Err() == nil {
+					log.Error(err, "Own Node watch unavailable; retrying without blocking the probe")
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(interval):
+				}
+			}
+		}()
+	} else {
+		// A client without watch support cannot meet the zero-GET contract.
+		// Keep the old periodic-read behaviour rather than going silent.
+		writer.NodeSource = nil
+		log.Info("Client does not support watch; publishing on every interval")
+	}
+	publish := func() bool {
+		if watchSupported && store.Current() == nil {
+			// The watch has not delivered the Node yet, or the Node is gone.
+			// Do not fall back to a GET on every tick while the API is down.
+			return true
+		}
+		// Bound the Node read and patch so a stalled API request cannot block
+		// every later publication. The watch keeps the parent context.
+		publishCtx, cancel := context.WithTimeout(ctx, publishDeadline)
+		err := writer.Publish(publishCtx, status)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Error(err, "Publish BlockPerNode storage condition")
+		}
+		return err == nil
+	}
+	if !watchSupported {
+		publish()
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var lastSignature string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-trigger:
+			if publish() {
+				lastSignature = probeStatusSignature(status())
+			} else {
+				// Retry on the next tick even when the probe result is
+				// unchanged. A failed Node update must not wait for a new
+				// probe transition or watch event.
+				lastSignature = ""
+			}
+		case <-ticker.C:
+			if !watchSupported {
+				publish()
+				continue
+			}
+			signature := probeStatusSignature(status())
+			if signature != lastSignature {
+				if publish() {
+					lastSignature = signature
+				} else {
+					lastSignature = ""
+				}
+			}
+		}
+	}
+}
+
+// probeStatusSignature covers the fields that can require a publication. It
+// deliberately excludes timestamps so a stable probe does not trigger writes.
+func probeStatusSignature(status blockpernode.ProbeStatus) string {
+	return fmt.Sprintf("%t|%d|%s|%s|%d|%d|%d",
+		status.Healthy, status.Failures, status.Reason,
+		status.LastError, status.Sequence, status.Submitted, status.Completed)
 }
 
 // blockPerNodePetInterval derives the watchdog feed interval from the
