@@ -97,6 +97,30 @@ func TestExpiryDiscardsEarlierRecoveryAdvances(t *testing.T) {
 	}
 }
 
+func TestRecoveryCanRetryAfterAQualifiedRead(t *testing.T) {
+	timing := defaultTiming()
+	start := time.Now()
+	condition := &corev1.NodeCondition{Status: corev1.ConditionTrue}
+	var e Evidence
+	for i, sequence := range []uint64{10, 11, 12, 13} {
+		status, reason := e.Observe(start.Add(time.Duration(i)*5*time.Second), sequence, timing, condition)
+		if i == 3 && (status != corev1.ConditionFalse || reason != "Recovered") {
+			t.Fatalf("qualified recovery = %s %s", status, reason)
+		}
+	}
+	// The patch failed until the sample deadline. A fresh read at the same
+	// completed sequence may request recovery again.
+	status, reason := e.Observe(start.Add(20*time.Second), 13, timing, condition)
+	if status != corev1.ConditionFalse || reason != "Recovered" {
+		t.Fatalf("retry = %s %s, want recovery", status, reason)
+	}
+	// Once the condition is false, the same evidence does not need a patch.
+	condition.Status = corev1.ConditionFalse
+	if status, _ := e.Observe(start.Add(25*time.Second), 13, timing, condition); status != "" {
+		t.Fatalf("recovery repeated after condition changed: %s", status)
+	}
+}
+
 func TestRecoveryRequiresThreeDistinctAdvances(t *testing.T) {
 	timing := defaultTiming()
 	start := time.Now()
