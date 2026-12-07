@@ -2363,7 +2363,6 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 		Watches(&storagev1.CSIDriver{}, r.blockPerNodeEvents()).
 		Watches(&appsv1.ReplicaSet{}, r.blockPerNodeEvents()).
 		Watches(&appsv1.DaemonSet{}, r.blockPerNodeEvents()).
-		Watches(&corev1.Event{}, r.blockPerNodeEvents()).
 		Watches(&medik8sv1alpha1.StorageBasedRemediationConfig{}, r.blockPerNodeEvents(), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("sbrconfig").
 		Complete(r)
