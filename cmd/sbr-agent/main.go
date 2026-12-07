@@ -128,7 +128,7 @@ var (
 			"from the configuration; the default matches the API default.")
 
 	// I/O timeout configuration
-	ioTimeout = flag.Duration("io-timeout", 2*time.Second,
+	ioTimeout = flag.Duration(agent.FlagIOTimeout, agent.IoTimeout,
 		"Timeout for I/O operations (prevents indefinite hanging when storage becomes unresponsive)")
 
 	// Init mode: initialize block device superblock and exit

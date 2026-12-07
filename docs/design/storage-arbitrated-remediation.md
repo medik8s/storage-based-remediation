@@ -372,6 +372,10 @@ If the configuration is terminating, a peer stops OutOfService updates and workl
 
 If no eligible peer remains, the configuration controller reports that it cannot complete the required Node updates and waits for a peer.
 
+When the selector removes one Node, the configuration controller sets `Retiring` in that Node's `metadata.annotations["sbr.medik8s.io/configuration-owner"]`. It removes `metadata.annotations["sbr.medik8s.io/heartbeat-assignment"]` from the same Node. The controller reads the watcher Pod and Deployment references to the target. It also reads the producer Pods and the release and shutdown records for the target in `StorageBasedRemediationConfig.status.retirement`.
+
+The component that manages the producer removes the target's Pod after the peers release its restrictions. It also waits for the agent to disarm its watchdog when disarm is required. The configuration controller then sets the Node owner phase to `Released`. During configuration deletion it waits for these checks across all targets before it removes the finalizer.
+
 The current deletion handler removes role-based access control (RBAC) and uses garbage collection to delete the DaemonSet. Add a separate BlockPerNode path to [the configuration controller](../../internal/controller/storagebasedremediationconfig_controller.go) to release restrictions before removing the RBAC and DaemonSet. Let Kubernetes delete the generic ephemeral PVCs with their owning Pods. Skip the shared-PV cleanup path for these claims.
 
 ### 5.5. Per-node probe and watchers
@@ -442,7 +446,11 @@ Use required node affinity to select a watcher node outside its group. That node
 
 A watcher rejects an assignment that includes its own node. The operator replaces affected watcher Pods when it changes group membership. Label changes alone do not move a running Pod.
 
+The configuration controller sets one replica and uses a replacement strategy with no extra Pod. Before it enables overlap for a driver, both watcher Pods must be able to mount the same probe read-only. The controller can keep the existing Pod authorized while it is ready and its mapping and placement stay valid. The controller transfers authority through one update to `Node.metadata.annotations["sbr.medik8s.io/heartbeat-assignment"]` after the replacement Pod is ready. If the previous Pod stops first, the controller removes its authority and reports the loss of coverage. The replacement watcher waits for a fresh baseline after it reads the new assignment.
+
 Each target has one agent Pod, one probe PVC, and its PV. The peer controller runs in the agent Pod. With N targets and at most S targets per group, `ceil(N / S)` is the minimum number of groups before grouping by topology. One failed mount can prevent the watcher from reading all probes in its group. Report for each target whether a watcher can read its probe.
+
+The configuration controller writes aggregate readiness to `StorageBasedRemediationConfig.status.conditions[type=WatcherResourcesReady]`. It records affected Node names and the cause of assignment, placement, and volume setup failures in Warning Events for that configuration. The operator process keeps the previous warnings for each configuration UID in memory. If one target has no usable claim, the controller omits its device from the watcher Pod. The watcher can still monitor the mapped devices for other targets. A volume setup failure affects the targets that depend on the Pod with that volume.
 
 The configuration controller writes `sbr.medik8s.io/heartbeat-assignment` in the target Node's `metadata.annotations`. It records the Node, configuration, agent Pod, PVC, and watcher Pod UIDs, and the assignment generation. Only the assigned watcher Pod can publish a result for that probe.
 

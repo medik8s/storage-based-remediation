@@ -49,6 +49,7 @@ cluster/
 .cursorrules
 cspell.json
 .codex/
+graphify-out/
 
 # Generated manifests and test-specific configurations
 dist/

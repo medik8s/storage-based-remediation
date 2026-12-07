@@ -175,7 +175,8 @@ by the operator — do not set `spec.image` (the field does not exist in the CRD
 
 BlockPerNode defines one RWX Block claim per node with read-only watchers. Its Kubernetes claims use `volumeMode: Block`.
 Filesystem and shared Block continue to require RWX storage.
-This change adds API definitions only. It does not implement BlockPerNode operation or apply `ioTimeout` to running agents.
+The controller puts the BlockPerNode probe and its effective `ioTimeout` in the agent Pod template.
+The per-node heartbeat writer is separate work.
 The API server does not store defaults for the new duration fields.
 Omitted BlockPerNode-only durations return zero in existing modes. Explicit values remain invalid in those modes.
 See the [API contract](sbr-config-user-guide.md#storage-mode-and-duration-api) for update rules and remediation status fields.
