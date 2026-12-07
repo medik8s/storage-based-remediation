@@ -1850,6 +1850,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *m
 	if sbrConfig.Spec.IsBlockPerNodeMode() {
 		// One private block device per agent Pod. The device is a volumeDevice, not
 		// a file in a shared filesystem, so file locking does not apply.
+		args = append(args, fmt.Sprintf("--%s=true", agent.FlagBlockPerNode))
 		args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, blockpernode.ProbeDevice))
 		args = append(args, fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking))
 	} else if sbrConfig.Spec.HasSharedStorage() {

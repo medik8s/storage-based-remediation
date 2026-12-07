@@ -17,4 +17,7 @@ func OpenDevice(path string, writable bool) (*Device, error) {
 func (d *Device) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	return sbdprotocol.PerNodeHeartbeat{}, fmt.Errorf("per-node direct I/O requires Linux")
 }
+func (d *Device) WriteFrame(sbdprotocol.PerNodeHeartbeat) error {
+	return fmt.Errorf("per-node direct I/O requires Linux")
+}
 func (d *Device) Close() error { return nil }

@@ -51,4 +51,21 @@ func (d *Device) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	return sbdprotocol.UnmarshalPerNodeHeartbeat(b)
 }
 
+// WriteFrame writes one complete per-node heartbeat slot. The caller must
+// serialize writes: this package never queues a second operation behind a
+// blocked one.
+func (d *Device) WriteFrame(h sbdprotocol.PerNodeHeartbeat) error {
+	raw := sbdprotocol.MarshalPerNodeHeartbeat(h)
+	b := blockdevice.DirectIOAlloc(len(raw))
+	copy(b, raw)
+	n, err := d.file.WriteAt(b, 0)
+	if err != nil {
+		return err
+	}
+	if n != len(b) {
+		return fmt.Errorf("short probe write: %d", n)
+	}
+	return d.file.Sync()
+}
+
 func (d *Device) Close() error { return d.file.Close() }
