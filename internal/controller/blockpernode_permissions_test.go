@@ -103,8 +103,6 @@ func (c *permissionCreateClient) Create(ctx context.Context, object client.Objec
 		kind = "ServiceAccount"
 	case *rbacv1.ClusterRoleBinding:
 		kind = "ClusterRoleBinding"
-	case *rbacv1.ClusterRole:
-		kind = "ClusterRole"
 	}
 	c.creates = append(c.creates, kind)
 	if kind == c.failKind {
@@ -215,7 +213,7 @@ func TestPerNodePermissionsCreation(t *testing.T) {
 					if err := entry.ensure(r, ctx, config); !errors.Is(err, failure) {
 						t.Fatalf("create error = %v, want %v", err, failure)
 					}
-					wantCreates := []string{"ClusterRole", "ServiceAccount"}
+					wantCreates := []string{"ServiceAccount"}
 					if failedKind == "ClusterRoleBinding" {
 						wantCreates = append(wantCreates, "ClusterRoleBinding")
 						sa := &corev1.ServiceAccount{}
