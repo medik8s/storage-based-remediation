@@ -89,6 +89,10 @@ const (
 	// the configuration; the default matches the API default (5 minutes).
 	FlagAutonomousRebootRecoveryPeriod = "autonomous-reboot-recovery-period"
 
+	// FlagBlockPerNode selects the private per-node probe runtime. It is not
+	// valid for shared Filesystem or shared Block configurations.
+	FlagBlockPerNode = "block-per-node"
+
 	// FlagInit runs block device initialization (write superblock) and exits.
 	FlagInit = "init"
 )

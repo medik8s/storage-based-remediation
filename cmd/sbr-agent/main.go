@@ -131,6 +131,9 @@ var (
 	ioTimeout = flag.Duration(agent.FlagIOTimeout, agent.IoTimeout,
 		"Timeout for I/O operations (prevents indefinite hanging when storage becomes unresponsive)")
 
+	blockPerNode = flag.Bool(agent.FlagBlockPerNode, false,
+		"Use the private per-node probe runtime (BlockPerNode mode)")
+
 	// Init mode: initialize block device superblock and exit
 	initMode = flag.Bool(agent.FlagInit, false,
 		"Initialize block device with V1 superblock and exit (used by init job)")
@@ -3079,6 +3082,28 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 	return blockformat.InitDevice(dev, deviceSize, ioBuffer, zeroBuffer, log)
 }
 
+// openNodeJournal opens the single node-local journal used by the agent and
+// the pre-kubelet boot unit. A nil journal is a deliberate no-op for modes
+// that do not write node-local state.
+func openNodeJournal(logger logr.Logger) *bootunit.Journal {
+	if !*journalEnabled {
+		logger.Info("Node-local journal is not enabled; shutdown state, storage outcomes and reboot decisions are not recorded",
+			"path", bootunit.HostStateRoot)
+		return nil
+	}
+	if err := bootunit.EnsureStateRoot(); err != nil {
+		logger.Error(err, "Cannot secure the node-local state directory; the journal will likely be unavailable",
+			"path", bootunit.HostStateRoot)
+	}
+	journal, err := bootunit.NewJournal("")
+	if err != nil {
+		logger.Error(err, "Cannot open the node-local journal; shutdown state and storage health will not be recorded",
+			"path", bootunit.HostStateRoot)
+		return nil
+	}
+	return journal
+}
+
 func main() {
 	flag.Parse()
 	if *bootUnitEnabled && *bootUnitTimeoutFlag <= 0 {
@@ -3193,13 +3218,54 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := validateSBRDevice(*sbrDevice); err != nil {
-		logger.Error(err, "SBR device validation failed", "sbrDevice", *sbrDevice)
-		os.Exit(1)
+	// BlockPerNode selects its startup path before storage preflight: the peer
+	// manager must start without waiting for the probe device, and OpenProbe
+	// classifies and retries an absent device itself.
+	if !*blockPerNode {
+		if err := validateSBRDevice(*sbrDevice); err != nil {
+			logger.Error(err, "SBR device validation failed", "sbrDevice", *sbrDevice)
+			os.Exit(1)
+		}
 	}
 
 	// Run pre-flight checks before creating the agent
 	// Pass detectOnlyMode to skip watchdog check when not needed
+	if *blockPerNode {
+		// The BlockPerNode path starts the API/peer manager before it opens
+		// the private probe. A probe failure must not cancel peer work.
+		journal := openNodeJournal(logger)
+		blockCtx, blockCancel := context.WithCancel(context.Background())
+		blockSignals := make(chan os.Signal, 1)
+		signal.Notify(blockSignals, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-blockSignals
+			blockCancel()
+		}()
+		err := runBlockPerNodeMode(
+			blockCtx,
+			nil,
+			*sbrDevice,
+			*watchdogPath,
+			nodeNameValue,
+			*sbrConfigNameFlag,
+			os.Getenv("POD_NAMESPACE"),
+			nodeIDValue,
+			*sbrUpdateInterval,
+			*ioTimeout,
+			*maxConsecutiveFailuresFlag,
+			*detectOnlyMode,
+			journal,
+			logger,
+		)
+		blockCancel()
+		signal.Stop(blockSignals)
+		if err != nil {
+			logger.Error(err, "BlockPerNode agent failed")
+			os.Exit(1)
+		}
+		logger.Info("BlockPerNode agent shutdown complete")
+		return
+	}
 	if err := runPreflightChecks(*watchdogPath, *sbrDevice, nodeNameValue, nodeIDValue, *detectOnlyMode); err != nil {
 		logger.Error(err, "Pre-flight checks failed")
 		os.Exit(1)
@@ -3228,36 +3294,9 @@ func main() {
 		logger.Info("Kubernetes clients initialized successfully for fencing operations")
 	}
 
-	// The journal is the agent's single writer over the node-local state file
-	// that the pre-kubelet boot unit reads. It is opened once here and shared
-	// with every later user: two Stores in one process would each run their
-	// own load-modify-write and silently lose each other's updates.
-	//
-	// The controller enables it per volume mode (BlockPerNode today); when the
-	// flag is absent the journal stays nil and every journal write is a no-op,
-	// so a mode without node-local state writes nothing under the state root.
-	var journal *bootunit.Journal
-	if *journalEnabled {
-		// Adopt the state root before writing to it: kubelet creates the
-		// hostPath directory 0755 before the agent runs, and the nodestate
-		// security policy rejects that mode on every operation. The agent
-		// deployed that mount, so tightening it is the agent's job — the
-		// library reports the violation and never repairs it by design.
-		if err := bootunit.EnsureStateRoot(); err != nil {
-			logger.Error(err, "Cannot secure the node-local state directory; the journal will likely be unavailable",
-				"path", bootunit.HostStateRoot)
-		}
-		j, jerr := bootunit.NewJournal("")
-		if jerr != nil {
-			logger.Error(jerr, "Cannot open the node-local journal; shutdown state and storage health will not be recorded",
-				"path", bootunit.HostStateRoot)
-		} else {
-			journal = j
-		}
-	} else {
-		logger.Info("Node-local journal is not enabled; shutdown state, storage outcomes and reboot decisions are not recorded",
-			"path", bootunit.HostStateRoot)
-	}
+	// The journal is opened once and shared with every later user. See
+	// openNodeJournal for the volume-mode and state-root contract.
+	journal := openNodeJournal(logger)
 
 	// nodeUID binds a future reboot decision to this Node object. It is filled
 	// in by setupBootUnit as soon as it has read the object; an empty value
