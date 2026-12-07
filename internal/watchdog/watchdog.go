@@ -76,6 +76,14 @@ const (
 	SysfsTimeoutFile = "timeout"
 )
 
+// Characters used with the Linux watchdog API. Writing the magic-close
+// character before close makes the stop intentional for magic-close drivers;
+// any other byte is a plain keepalive.
+const (
+	magicCloseChar = 'V'
+	keepaliveChar  = '1'
+)
+
 // Watchdog represents a Linux kernel watchdog device interface.
 // It provides methods to interact with hardware watchdog devices through
 // the Linux watchdog subsystem.
@@ -92,6 +100,12 @@ type Watchdog struct {
 	retryConfig retry.Config
 	// isSoftdog indicates if this watchdog is using the software watchdog (softdog) module
 	isSoftdog bool
+	// sysfsPath is the /sys/class/watchdog entry matched during
+	// qualification; DisarmVerified reads the device state from it
+	sysfsPath string
+	// nowayout is the sysfs nowayout flag recorded during qualification; a
+	// nowayout device cannot be disarmed
+	nowayout bool
 }
 
 // NewWithSoftdogFallback creates a new Watchdog instance, attempting to use the specified path first,
@@ -331,28 +345,34 @@ func New(path string) (*Watchdog, error) {
 	return NewWithLogger(path, logr.Discard())
 }
 
-// NewWithLogger creates a new Watchdog instance with a logger for retry operations
-func NewWithLogger(path string, logger logr.Logger) (*Watchdog, error) {
-	if path == "" {
-		return nil, fmt.Errorf("watchdog device path cannot be empty")
-	}
-
-	// Configure retry settings for watchdog operations
-	retryConfig := retry.Config{
+func watchdogRetryConfig(logger logr.Logger) retry.Config {
+	return retry.Config{
 		MaxRetries:    MaxWatchdogRetries,
 		InitialDelay:  InitialWatchdogRetryDelay,
 		MaxDelay:      MaxWatchdogRetryDelay,
 		BackoffFactor: WatchdogRetryBackoffFactor,
 		Logger:        logger.WithName("watchdog-retry"),
 	}
+}
+
+// NewWithLogger creates a new Watchdog instance with a logger for retry operations
+func NewWithLogger(path string, logger logr.Logger) (*Watchdog, error) {
+	if path == "" {
+		return nil, fmt.Errorf("watchdog device path cannot be empty")
+	}
+
+	retryConfig := watchdogRetryConfig(logger)
 
 	var fd int
 	var err error
 
-	// Retry watchdog opening for transient errors
+	// Retry watchdog opening for transient errors. O_CLOEXEC keeps the
+	// watchdog descriptor out of child processes (for example the nsenter
+	// calls that load the softdog module): a duplicated descriptor keeps the
+	// kernel release handler from running when this process closes it.
 	ctx := context.Background()
 	err = retry.Do(ctx, retryConfig, "open watchdog device", func() error {
-		fd, err = unix.Open(path, unix.O_WRONLY, 0)
+		fd, err = unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return retry.NewRetryableError(err, retry.IsTransientError(err), "open watchdog device")
 		}
@@ -412,9 +432,10 @@ func (w *Watchdog) Pet() error {
 			w.logger.V(2).Info("WDIOC_KEEPALIVE not supported, falling back to write-based keep-alive")
 
 			// Fallback method: Use write-based keep-alive
-			// Many watchdog devices accept any write as a keep-alive signal
-			dummy := []byte{0}
-			_, writeErr := unix.Write(w.fd, dummy)
+			// Many watchdog devices accept any write as a keep-alive signal.
+			// Use a printable non-'V' byte: the watchdog core scans written
+			// data for the magic-close character.
+			_, writeErr := unix.Write(w.fd, []byte{keepaliveChar})
 			if writeErr != nil {
 				return retry.NewRetryableError(
 					fmt.Errorf("write-based keep-alive failed: %w", writeErr),
@@ -447,6 +468,13 @@ func (w *Watchdog) Pet() error {
 // - Others continue running and will reset the system if not reopened and pet
 // - Some require writing 'V' to the device before closing to stop the timer
 //
+// Close is an UNVERIFIED transport close: it writes the magic-close character
+// best effort and closes the descriptor without checking the sysfs state, so
+// it never counts as a disarm (AGT-02). Callers that own a qualified
+// BlockPerNode watchdog must call DisarmVerified first; Close afterwards is a
+// no-op once the disarm closed the descriptor. The BlockPerNode shutdown path
+// does exactly that (DisarmVerified, then Close as an idempotent fallback).
+//
 // Returns:
 //   - error: An error if the device cannot be closed properly
 //
@@ -465,7 +493,7 @@ func (w *Watchdog) Close() error {
 	// Some watchdog devices require writing 'V' to stop the timer before closing
 	// This is known as the "magic close" feature and prevents accidental system resets
 	// We'll write 'V' to attempt graceful shutdown, but don't fail if it doesn't work
-	_, _ = unix.Write(w.fd, []byte("V"))
+	_, _ = unix.Write(w.fd, []byte{magicCloseChar})
 
 	err := unix.Close(w.fd)
 	w.isOpen = false

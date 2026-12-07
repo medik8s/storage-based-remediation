@@ -93,6 +93,10 @@ const (
 	// valid for shared Filesystem or shared Block configurations.
 	FlagBlockPerNode = "block-per-node"
 
+	// FlagWatchdogTestOnly permits a non-watchdog character device for tests.
+	// The production DaemonSet never sets it.
+	FlagWatchdogTestOnly = "watchdog-test-only"
+
 	// FlagInit runs block device initialization (write superblock) and exits.
 	FlagInit = "init"
 )
