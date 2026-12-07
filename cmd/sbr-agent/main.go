@@ -28,10 +28,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
@@ -61,6 +64,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
+	"github.com/medik8s/storage-based-remediation/v5/internal/probe"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
@@ -183,6 +187,8 @@ const (
 	// RemediationCheckTimeout is the timeout for checking if a StorageBasedRemediation CR exists
 	// when SBR is unhealthy; used to avoid blocking the watchdog loop.
 	RemediationCheckTimeout = 5 * time.Second
+
+	probeDevicePath = "/dev/sbr-probe"
 )
 
 // sbrUnhealthyConditionStaleAge is the duration after which SBRStorageUnhealthy=True is
@@ -225,6 +231,13 @@ const (
 	EventReasonSBRWriteFailed        = "SBRWriteFailed"        // Emitted when SBR device write failures exceed threshold
 	EventReasonHeartbeatWriteFailed  = "HeartbeatWriteFailed"  // Emitted when heartbeat write failures exceed threshold
 	EventReasonFenceMessageDetected  = "FenceMessageDetected"  // Emitted when a fence message is read from the agent's own slot
+
+	EventReasonProbeNotProvisioned  = "ProbeNotProvisioned"  // Emitted when the probe PVC is not provisioned
+	EventReasonProbeNotAttached     = "ProbeNotAttached"     // Emitted when the probe device cannot be opened
+	EventReasonProbeIOFailed        = "ProbeIOFailed"        // Emitted when a probe write, flush, read or verification fails
+	EventReasonStoragePathUnhealthy = "StoragePathUnhealthy" // Emitted when failures reach maxConsecutiveFailures
+	EventReasonBackendUnqualified   = "BackendUnqualified"   // Emitted when the backend rejects the probe's access requirements
+
 )
 
 // metricsOnce ensures metrics are only registered once
@@ -654,6 +667,9 @@ type SBRAgent struct {
 	// heartbeat path — the ledger serializes itself.
 	budgetLedger *budget.Ledger
 
+	// prober runs the BlockPerNode probe. Nil in shared-storage modes.
+	prober *probe.Prober
+
 	// budgetRefusalReported latches the once-per-outage BudgetExhausted
 	// report. The watchdog loop evaluates every tick, so an unlatched event
 	// would flood the API with identical warnings for as long as storage
@@ -836,32 +852,49 @@ func NewSBRAgentWithWatchdog(
 		recorder:            nil,
 		recorderObject:      nil,
 	}
-
-	// Initialize heartbeat and fence devices
-	if err := sbrAgent.initializeSBRDevices(); err != nil {
-		sbrAgent.cancel()
-		return nil, fmt.Errorf("failed to initialize SBR devices: %w", err)
-	}
-
-	// Initialize node managers for consistent slot assignment on both devices
-	if err := sbrAgent.initializeNodeManagers(clusterName, fileLockingEnabled); err != nil {
-		sbrAgent.cancel()
-		if sbrAgent.heartbeatDevice != nil {
-			if closeErr := sbrAgent.heartbeatDevice.Close(); closeErr != nil {
-				logger.Error(closeErr, "Failed to close heartbeat device during cleanup")
-			}
+	if *journalEnabled {
+		agentInstanceID, err := newAgentInstanceID()
+		if err != nil {
+			sbrAgent.cancel()
+			return nil, fmt.Errorf("failed to create agent instance ID: %w", err)
 		}
-		if sbrAgent.fenceDevice != nil {
-			if closeErr := sbrAgent.fenceDevice.Close(); closeErr != nil {
-				logger.Error(closeErr, "Failed to close fence device during cleanup")
-			}
+		device, err := blockdevice.OpenWithTimeout(heartbeatDevicePath, ioTimeout,
+			logger.WithName("storage-probe"))
+		if err != nil {
+			sbrAgent.cancel()
+			return nil, fmt.Errorf("failed to open probe %s: %w", heartbeatDevicePath, err)
 		}
-		return nil, fmt.Errorf("failed to initialize node managers: %w", err)
+		sbrAgent.prober = probe.New(device, agentInstanceID, sbrUpdateInterval, *maxConsecutiveFailuresFlag)
+		logger.Info("BlockPerNode: opened the private probe",
+			"probeDevicePath", heartbeatDevicePath,
+			"ioTimeout", ioTimeout,
+			"probeInterval", sbrUpdateInterval)
+	} else {
+		// Initialize heartbeat and fence devices
+		if err := sbrAgent.initializeSBRDevices(); err != nil {
+			sbrAgent.cancel()
+			return nil, fmt.Errorf("failed to initialize SBR devices: %w", err)
+		}
+
+		// Initialize node managers for consistent slot assignment on both devices
+		if err := sbrAgent.initializeNodeManagers(clusterName, fileLockingEnabled); err != nil {
+			sbrAgent.cancel()
+			if sbrAgent.heartbeatDevice != nil {
+				if closeErr := sbrAgent.heartbeatDevice.Close(); closeErr != nil {
+					logger.Error(closeErr, "Failed to close heartbeat device during cleanup")
+				}
+			}
+			if sbrAgent.fenceDevice != nil {
+				if closeErr := sbrAgent.fenceDevice.Close(); closeErr != nil {
+					logger.Error(closeErr, "Failed to close fence device during cleanup")
+				}
+			}
+			return nil, fmt.Errorf("failed to initialize node managers: %w", err)
+		}
+
+		// Initialize the PeerMonitor
+		sbrAgent.peerMonitor = newPeerMonitor(sbrTimeoutSeconds, nodeID, sbrAgent.nodeManager, logger)
 	}
-
-	// Initialize the PeerMonitor
-	sbrAgent.peerMonitor = newPeerMonitor(sbrTimeoutSeconds, nodeID, sbrAgent.nodeManager, logger)
-
 	// Initialize metrics
 	sbrAgent.initMetrics()
 
@@ -1660,8 +1693,9 @@ func (s *SBRAgent) StartWithContext(ctx context.Context) error {
 	// Start the watchdog monitoring goroutine
 	go s.watchdogLoop()
 
-	// Start SBR device monitoring if available
-	if s.heartbeatDevicePath != "" {
+	if *journalEnabled {
+		go s.probePerNodeLoop()
+	} else if s.heartbeatDevicePath != "" { // Start SBR device monitoring if available
 		go s.heartbeatLoop()
 		go s.peerMonitorLoop()
 	}
@@ -1911,6 +1945,27 @@ func (s *SBRAgent) handleWatchdogTickSBRUnhealthy(budgetSpent bool) {
 	watchdogPetsCounter.Inc()
 	logger.Info("SBR unhealthy but no remediation CR for this node; petting watchdog to allow NHC to decide",
 		"sbrDevicePath", s.heartbeatDevicePath, "nodeName", s.nodeName)
+}
+
+// probePerNodeLoop runs one BlockPerNode probe every sbrUpdateInterval, each under ioTimeout.
+func (s *SBRAgent) probePerNodeLoop() {
+	ticker := time.NewTicker(s.sbrUpdateInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(s.ctx, s.ioTimeout)
+			err := s.prober.Run(ctx)
+			cancel()
+			if err != nil {
+				logger.Error(err, "Storage probe failed",
+					"failures", s.prober.Failures(), "reason", s.prober.Reason())
+			}
+		}
+	}
 }
 
 // heartbeatLoop continuously writes heartbeat messages to the SBR device
@@ -2352,7 +2407,6 @@ func (s *SBRAgent) clearPreflightSlot() error {
 	if s.heartbeatDevice == nil {
 		return fmt.Errorf("heartbeat device is nil")
 	}
-
 	// If device is closed, try to reinitialize before clearing
 	if s.heartbeatDevice.IsClosed() {
 		logger.V(1).Info("Heartbeat device closed, reinitializing before slot 1 cleanup")
@@ -3192,19 +3246,26 @@ func main() {
 		logger.Error(nil, "SBR device is required - watchdog-only mode is no longer supported")
 		os.Exit(1)
 	}
+	if *journalEnabled {
+		if !*detectOnlyMode {
+			if err := checkWatchdogDevice(*watchdogPath); err != nil {
+				logger.Error(err, "Pre-flight watchdog check failed")
+				os.Exit(1)
+			}
+		}
+	} else {
+		if err := validateSBRDevice(*sbrDevice); err != nil {
+			logger.Error(err, "SBR device validation failed", "sbrDevice", *sbrDevice)
+			os.Exit(1)
+		}
 
-	if err := validateSBRDevice(*sbrDevice); err != nil {
-		logger.Error(err, "SBR device validation failed", "sbrDevice", *sbrDevice)
-		os.Exit(1)
+		// Run pre-flight checks before creating the agent
+		// Pass detectOnlyMode to skip watchdog check when not needed
+		if err := runPreflightChecks(*watchdogPath, *sbrDevice, nodeNameValue, nodeIDValue, *detectOnlyMode); err != nil {
+			logger.Error(err, "Pre-flight checks failed")
+			os.Exit(1)
+		}
 	}
-
-	// Run pre-flight checks before creating the agent
-	// Pass detectOnlyMode to skip watchdog check when not needed
-	if err := runPreflightChecks(*watchdogPath, *sbrDevice, nodeNameValue, nodeIDValue, *detectOnlyMode); err != nil {
-		logger.Error(err, "Pre-flight checks failed")
-		os.Exit(1)
-	}
-
 	if err := createPreflightSentinel(); err != nil {
 		logger.Error(err, "Failed to create pre-flight sentinel file; readiness probe will not pass")
 		os.Exit(1)
@@ -3383,4 +3444,19 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("SBR Agent shutdown complete")
+}
+
+// TODO remove this when #184 is merged and adjust the logic
+// newAgentInstanceID returns the host boot ID followed by a new per-process ID.
+func newAgentInstanceID() ([]byte, error) {
+	bootIDText, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, fmt.Errorf("read boot ID: %w", err)
+	}
+	bootID, err := uuid.Parse(strings.TrimSpace(string(bootIDText)))
+	if err != nil {
+		return nil, fmt.Errorf("parse boot ID: %w", err)
+	}
+	incarnation := uuid.New()
+	return append(bootID[:], incarnation[:]...), nil
 }
