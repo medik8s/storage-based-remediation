@@ -108,8 +108,8 @@ func TestRecoveryCanRetryAfterAQualifiedRead(t *testing.T) {
 			t.Fatalf("qualified recovery = %s %s", status, reason)
 		}
 	}
-	// The patch failed until the sample deadline. A fresh read at the same
-	// completed sequence may request recovery again.
+	// A repeated completion may request a retry. Publication must retain the
+	// original qualifying time instead of renewing the report deadline.
 	status, reason := e.Observe(start.Add(20*time.Second), 13, timing, condition)
 	if status != corev1.ConditionFalse || reason != "Recovered" {
 		t.Fatalf("retry = %s %s, want recovery", status, reason)
@@ -145,6 +145,29 @@ func TestRecoveryRequiresThreeDistinctAdvances(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestPendingRecoveryCannotOverrideExpiry(t *testing.T) {
+	timing := defaultTiming()
+	start := time.Now()
+	condition := &corev1.NodeCondition{Status: corev1.ConditionTrue}
+	var evidence Evidence
+	for index, sequence := range []uint64{40, 41, 42, 43} {
+		status, _ := evidence.Observe(start.Add(time.Duration(index)*timing.ProbeInterval.Duration), sequence, timing, condition)
+		if index == 3 && status != corev1.ConditionFalse {
+			t.Fatal("three advances did not qualify recovery")
+		}
+	}
+	progress := evidence.progress
+	for now := progress.Add(timing.ProbeInterval.Duration); now.Before(progress.Add(timing.Expiry())); now = now.Add(timing.ProbeInterval.Duration) {
+		evidence.Observe(now, 43, timing, condition)
+	}
+	if status, _ := evidence.Observe(progress.Add(timing.Expiry()), 43, timing, condition); status != "" || evidence.Classification != "Expired" || evidence.recoveryPending || evidence.advances != 0 {
+		t.Fatalf("pending recovery survived expiry: status=%s evidence=%+v", status, evidence)
+	}
+	if status, _ := evidence.Observe(progress.Add(timing.Expiry()+timing.ProbeInterval.Duration), 43, timing, condition); status == corev1.ConditionFalse {
+		t.Fatal("the expired recovery returned on a repeated completion")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -133,7 +135,20 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
 		t.Fatal(err)
 	}
-	writer := assignTestWriter(current)
+	for i := range current.Status.Conditions {
+		if current.Status.Conditions[i].Type == corev1.NodeConditionType(StorageCondition) {
+			current.Status.Conditions[i].Status = corev1.ConditionTrue
+			current.Status.Conditions[i].Reason = "StorageProbeFailed"
+		}
+	}
+	if err := c.Status().Update(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	producer := sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+	observation := ` {"revision":"agent-failure-45","unhealthy":true,"sequence":45} `
+	current.Annotations[AgentObservationAnnotation] = observation
+	raw, _ := json.Marshal(StorageOrder{FailureRevision: "agent-failure-45", FailureProducer: producer, FailureSequence: 45})
+	current.Annotations[StorageOrderAnnotation] = string(raw)
 	if err := c.Update(ctx, current); err != nil {
 		t.Fatal(err)
 	}
@@ -142,125 +157,81 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Stop()
-	record := AgentStorageObservation{Revision: "failure-42", Unhealthy: true, Sequence: 42}
-	if err := PatchAgentObservation(ctx, c, current, record, record.Sequence, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	assertAtomic := func(expected AgentStorageObservation) {
+	assertAtomic := func(status corev1.ConditionStatus, reason string, expectedProducer sbdprotocol.Producer, sequence uint64) *corev1.Node {
 		t.Helper()
 		select {
 		case event := <-stream.ResultChan():
 			changed, ok := event.Object.(*corev1.Node)
 			if !ok {
-				t.Fatalf("unexpected watch object: %+v", event)
+				t.Fatalf("unexpected Watch object: %+v", event)
 			}
-			var observation AgentStorageObservation
 			order, valid := CurrentOrder(changed)
-			if !valid || order.FailureRevision != expected.Revision || order.FailureSequence != expected.Sequence || order.FailureProducer != writer.Producer {
-				t.Fatalf("missing failure boundary in watch event: %+v", order)
+			condition := Condition(changed)
+			if !valid || condition == nil || condition.Status != status || condition.Reason != reason || AgentObservation(changed) != observation {
+				t.Fatalf("condition and order differ in Watch event: order=%+v condition=%+v agent=%q", order, condition, AgentObservation(changed))
 			}
-			if err := json.Unmarshal([]byte(AgentObservation(changed)), &observation); err != nil || observation != expected || Condition(changed).Status != corev1.ConditionTrue {
-				t.Fatalf("annotation and condition were not atomic: record=%+v condition=%+v error=%v", observation, Condition(changed), err)
+			if status == corev1.ConditionTrue {
+				if order.FailureProducer != expectedProducer || order.FailureSequence != sequence || order.FailureRevision == "" {
+					t.Fatalf("failure record=%+v", order)
+				}
+			} else if order.CompletedProducer != expectedProducer || order.CompletedSequence != sequence {
+				t.Fatalf("completion record=%+v", order)
 			}
+			return changed
 		case <-time.After(5 * time.Second):
-			t.Fatal("atomic update did not reach the Node watch")
+			t.Fatal("atomic update did not reach Node Watch")
 		}
+		return nil
 	}
-	assertAtomic(record)
-	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
-		t.Fatal(err)
-	}
-	stale = current.DeepCopy()
-	transition = Condition(current).LastTransitionTime
-	record.Revision, record.Sequence = "failure-45", 45
-	if err := PatchAgentObservation(ctx, c, current, record, record.Sequence, time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	assertAtomic(record)
-	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
-		t.Fatal(err)
-	}
-	if !Condition(current).LastTransitionTime.Equal(&transition) || current.ResourceVersion == stale.ResourceVersion {
-		t.Fatal("same-status failure did not change the revision while preserving transition time")
-	}
-	if current.Annotations["example.test/unrelated"] != "keep" || len(current.Status.Conditions) != 2 {
-		t.Fatal("atomic patch changed unrelated Node data")
-	}
-	counted := &statusPatchCounter{Client: c}
-	emptyRevision := AgentStorageObservation{Unhealthy: true, Sequence: 46}
-	if err := PatchAgentObservation(ctx, counted, current, emptyRevision, emptyRevision.Sequence, time.Now()); err == nil || counted.patches != 0 {
-		t.Fatalf("empty revision error=%v patches=%d", err, counted.patches)
-	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
-		t.Fatal(err)
-	}
-	if order, ok := CurrentOrder(current); !ok || order.FailureRevision != record.Revision || order.FailureSequence != 45 {
-		t.Fatalf("empty revision changed storage ordering: %+v", order)
-	}
-	if err := PatchCondition(ctx, otherWriter, stale, corev1.ConditionFalse, "Recovered", "earlier watcher progress", time.Now()); !apierrors.IsConflict(err) {
-		t.Fatalf("new same-status failure did not reject earlier watcher recovery: %v", err)
-	}
-	annotation := AgentObservation(current)
-	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", time.Now(), 41); err == nil {
-		t.Fatal("accepted completion before failure sequence 45")
+	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionFalse, "Recovered", time.Now(), producer, 41); err == nil {
+		t.Fatal("recovery below failure 45 was accepted")
 	}
 	patchTime := time.Unix(12345, 0)
-	if err := PatchWatcherObservation(ctx, otherWriter, current, corev1.ConditionFalse, "Recovered", patchTime, 100); err != nil {
+	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionFalse, "Recovered", patchTime, producer, 100); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+	current = assertAtomic(corev1.ConditionFalse, "Recovered", producer, 100)
+	if !Condition(current).LastTransitionTime.Time.Equal(patchTime) {
+		t.Fatal("watcher changed the decision time")
+	}
+	stale = current.DeepCopy()
+	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), producer, 101); err != nil {
 		t.Fatal(err)
 	}
-	if AgentObservation(current) != annotation || Condition(current).Status != corev1.ConditionFalse {
-		t.Fatal("watcher patch changed the agent annotation")
+	current = assertAtomic(corev1.ConditionTrue, "HeartbeatTimeout", producer, 101)
+	if err := PatchWatcherObservation(ctx, c, stale, corev1.ConditionFalse, "Recovered", time.Now(), producer, 102); !apierrors.IsConflict(err) {
+		t.Fatalf("stale watcher error=%v", err)
 	}
-	if got := Condition(current).LastTransitionTime.Time; !got.Equal(patchTime) {
-		t.Fatalf("changed status transition time=%s, want %s", got, patchTime)
-	}
-	owner := ConfigurationOwner{ConfigUID: writer.ConfigUID}
-	if registered, err := RegisterWriter(ctx, counted, current, owner, writer.AgentPodUID, writer.Producer); err != nil || registered != writer || counted.patches != 0 {
-		t.Fatalf("same writer registration: writer=%+v, error=%v, patches=%d", registered, err, counted.patches)
-	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+	originalCondition := *Condition(current)
+	originalOrder, _ := CurrentOrder(current)
+	replacement := producer
+	replacement.Incarnation = uuid.New()
+	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionTrue, "ProbeReadTimeout", time.Now(), replacement, 1); err != nil {
 		t.Fatal(err)
 	}
-	if order, ok := CurrentOrder(current); !ok || order.CompletedSequence != 100 || AgentObservation(current) != annotation {
-		t.Fatalf("same writer lost accepted progress or agent observation: %+v", order)
+	current = assertAtomic(corev1.ConditionTrue, "HeartbeatTimeout", replacement, 1)
+	order, _ := CurrentOrder(current)
+	if order.FailureRevision == originalOrder.FailureRevision || !reflect.DeepEqual(*Condition(current), originalCondition) || order.CompletedProducer != producer || order.CompletedSequence != 100 {
+		t.Fatalf("same-status failure changed condition or completion: order=%+v condition=%+v", order, Condition(current))
 	}
-	lower := AgentStorageObservation{Revision: "failure-50", Unhealthy: true, Sequence: 50}
-	if err := PatchAgentObservation(ctx, counted, current, lower, lower.Sequence, time.Now()); err == nil || counted.patches != 0 {
-		t.Fatalf("lower failure accepted: error=%v, patches=%d", err, counted.patches)
-	}
-	// Restart the writer container in the same Pod on the same claim.
-	beforeRestart := current.DeepCopy()
-	producer := writer.Producer
-	producer.Incarnation = uuid.New()
-	if _, err := RegisterWriter(ctx, c, current, owner, "retired-pod", producer); err == nil {
-		t.Fatal("registered a retired Pod")
-	}
-	if _, err := RegisterWriter(ctx, c, current, owner, writer.AgentPodUID, producer); err != nil {
+	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionFalse, "Recovered", time.Now(), replacement, 2); err != nil {
 		t.Fatal(err)
 	}
-	nowOrder, ok := CurrentOrder(current)
-	if !ok || nowOrder.FailureRevision != record.Revision || nowOrder.FailureSequence != 45 || nowOrder.FailureProducer != writer.Producer || nowOrder.Writer.Producer != producer || nowOrder.CompletedSequence != 0 {
-		t.Fatalf("startup lost failure history: %+v", nowOrder)
+	current = assertAtomic(corev1.ConditionFalse, "Recovered", replacement, 2)
+	if current.Annotations["example.test/unrelated"] != "keep" || len(current.Status.Conditions) != 2 {
+		t.Fatal("watcher changed unrelated fields")
 	}
-	if AgentObservation(current) != "" || Condition(current).Status != corev1.ConditionFalse {
-		t.Fatal("startup changed health or reused the retired producer's observation")
+	wrongUID := current.DeepCopy()
+	wrongUID.UID = "replacement-node"
+	if err := PatchWatcherObservation(ctx, c, wrongUID, corev1.ConditionTrue, "ProbeReadTimeout", time.Now(), replacement, 3); err == nil {
+		t.Fatal("replacement Node UID accepted")
 	}
-	if err := PatchWatcherObservation(ctx, c, beforeRestart, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), 101); !apierrors.IsConflict(err) {
-		t.Fatalf("accepted a retired writer snapshot: %v", err)
+	current.Annotations[StorageOrderAnnotation] = "invalid JSON"
+	counted := &statusPatchCounter{Client: c}
+	if err := PatchWatcherObservation(ctx, counted, current, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), replacement, 3); err == nil || counted.patches != 0 {
+		t.Fatalf("malformed ordering caused PATCH: error=%v count=%d", err, counted.patches)
 	}
-	if err := PatchAgentObservation(ctx, c, current, AgentStorageObservation{Revision: "new-process-failure", Unhealthy: true, Sequence: 2}, 2, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	newOrder, ok := CurrentOrder(current)
-	if !ok || newOrder.FailureSequence != 2 || newOrder.FailureProducer != producer || newOrder.FailureRevision == record.Revision {
-		t.Fatalf("new writer compared against retired sequence: %+v", newOrder)
-	}
-	if err := PatchWatcherObservation(ctx, c, current, corev1.ConditionFalse, "Recovered", time.Now(), 1); err == nil {
-		t.Fatal("old completion cleared the new writer failure")
-	}
+	t.Run("competing agent kubelet watcher and metadata writes", func(t *testing.T) { testWatcherCompetingNodeWriters(t, c) })
 
 }
 
@@ -291,19 +262,162 @@ func (s *countedStorageStatus) Patch(ctx context.Context, node client.Object, pa
 	return s.SubResourceWriter.Patch(ctx, node, patch, opts...)
 }
 
-func assignTestWriter(node *corev1.Node) ProbeWriter {
-	w := ProbeWriter{NodeUID: node.UID, ConfigUID: "config-uid", AgentPodUID: "pod", ClaimUID: "claim", Producer: sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}}
-	assignment, _ := json.Marshal(HeartbeatAssignment{NodeUID: node.UID, ConfigUID: w.ConfigUID, AgentPodUID: w.AgentPodUID, ClaimUID: w.ClaimUID, Generation: "first", WatcherPodUID: "watcher"})
-	order, _ := json.Marshal(StorageOrder{Writer: w, FailureRevision: "startup"})
-	node.Annotations[AssignmentAnnotation] = string(assignment)
-	node.Annotations[StorageOrderAnnotation] = string(order)
-	return w
-}
-
 // PatchCondition preserves other Node fields and rejects a changed resource version.
 func PatchCondition(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason, message string, now time.Time) error {
 	if old := Condition(node); old != nil && old.Status == status {
 		return nil
 	}
 	return patchStorageState(ctx, c, node, status, reason, message, now, nil)
+}
+
+func testWatcherCompetingNodeWriters(t *testing.T, c client.WithWatch) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a := sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+	b := sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+	recoveryProducer := sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+	originalAgent := ` {"revision":"agent-45","unhealthy":true,"sequence":45} `
+	originalOrder := StorageOrder{FailureRevision: "agent-45", FailureProducer: a, FailureSequence: 45, CompletedProducer: a, CompletedSequence: 40}
+	raw, _ := json.Marshal(originalOrder)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "competing-storage-writers", Labels: map[string]string{"example.test/unrelated": "keep"}, Annotations: map[string]string{AgentObservationAnnotation: originalAgent, StorageOrderAnnotation: string(raw), "example.test/unrelated": "keep"}}, Spec: corev1.NodeSpec{Unschedulable: true, Taints: []corev1.Taint{{Key: "example.test/unrelated", Effect: corev1.TaintEffectNoSchedule}}}}
+	if err := c.Create(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", Message: "ready"}, {Type: corev1.NodeConditionType(StorageCondition), Status: corev1.ConditionTrue, Reason: "StorageProbeFailed", Message: "retain this complete condition", LastHeartbeatTime: metav1.NewTime(time.Unix(1234, 0)), LastTransitionTime: metav1.NewTime(time.Unix(1200, 0))}}
+	if err := c.Status().Update(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	initial := node.DeepCopy()
+	stream, err := c.Watch(ctx, &corev1.NodeList{}, &client.ListOptions{Raw: &metav1.ListOptions{ResourceVersion: node.ResourceVersion, FieldSelector: "metadata.name=" + node.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	changedAgent := ` {"revision":"agent-46","unhealthy":true,"sequence":46} `
+	changedOrder := originalOrder
+	changedOrder.FailureRevision, changedOrder.FailureSequence = "agent-46", 46
+	changedRaw, _ := json.Marshal(changedOrder)
+	metadata := func(annotations map[string]string) map[string]any {
+		fields := map[string]any{"uid": node.UID, "resourceVersion": node.ResourceVersion}
+		if annotations != nil {
+			fields["annotations"] = annotations
+		}
+		return fields
+	}
+	agentPatch, _ := json.Marshal(map[string]any{"metadata": metadata(map[string]string{AgentObservationAnnotation: changedAgent, StorageOrderAnnotation: string(changedRaw)}), "status": map[string]any{"conditions": []corev1.NodeCondition{*Condition(node)}}})
+	kubeletPatch, _ := json.Marshal(map[string]any{"metadata": metadata(nil), "status": map[string]any{"conditions": []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady", Message: "new kubelet report"}}}})
+	unrelatedPatch, _ := json.Marshal(map[string]any{"metadata": metadata(map[string]string{"example.test/race": "keep-race-value"})})
+	type result struct {
+		name string
+		err  error
+	}
+	results := make(chan result, 4)
+	start := make(chan struct{})
+	writes := map[string]func() error{
+		"watcher": func() error {
+			return PatchWatcherObservation(ctx, c, node.DeepCopy(), corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), b, 1)
+		},
+		"agent": func() error {
+			return c.Status().Patch(ctx, node.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, agentPatch))
+		},
+		"kubelet": func() error {
+			return c.Status().Patch(ctx, node.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, kubeletPatch))
+		},
+		"metadata": func() error {
+			return c.Patch(ctx, node.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, unrelatedPatch))
+		},
+	}
+	for name, write := range writes {
+		go func() { <-start; results <- result{name: name, err: write()} }()
+	}
+	close(start)
+	winner := ""
+	for range 4 {
+		result := <-results
+		if result.err == nil {
+			if winner != "" {
+				t.Fatalf("both %s and %s accepted one resource version", winner, result.name)
+			}
+			winner = result.name
+		} else if !apierrors.IsConflict(result.err) {
+			t.Fatalf("%s write failed: %v", result.name, result.err)
+		}
+	}
+	if winner == "" {
+		t.Fatal("no competing write succeeded")
+	}
+	nextEvent := func() *corev1.Node {
+		t.Helper()
+		select {
+		case event := <-stream.ResultChan():
+			current, ok := event.Object.(*corev1.Node)
+			if !ok {
+				t.Fatalf("unexpected Watch object: %+v", event)
+			}
+			return current
+		case <-ctx.Done():
+			t.Fatal("accepted write did not reach Node Watch")
+		}
+		return nil
+	}
+	current := nextEvent()
+	expectedAgent := originalAgent
+	if winner == "agent" {
+		expectedAgent = changedAgent
+	}
+	if AgentObservation(current) != expectedAgent || !reflect.DeepEqual(Condition(current), Condition(initial)) {
+		t.Fatalf("%s changed the agent annotation or complete storage condition", winner)
+	}
+	order, valid := CurrentOrder(current)
+	if !valid {
+		t.Fatal("accepted write has invalid ordering")
+	}
+	if winner == "watcher" {
+		if order.FailureProducer != b || order.FailureSequence != 1 || order.FailureRevision == "" || order.CompletedProducer != a || order.CompletedSequence != 40 {
+			t.Fatalf("watcher event lacks atomic failure evidence: %+v", order)
+		}
+	} else if winner == "agent" {
+		if order != changedOrder {
+			t.Fatalf("agent event lacks matching ordering: %+v", order)
+		}
+	} else if order != originalOrder {
+		t.Fatal("unrelated write changed ordering")
+	}
+	if current.Annotations["example.test/unrelated"] != "keep" || !reflect.DeepEqual(current.Labels, initial.Labels) || !reflect.DeepEqual(current.Spec, initial.Spec) {
+		t.Fatal("competing writer changed unrelated Node fields")
+	}
+	if winner == "metadata" && current.Annotations["example.test/race"] != "keep-race-value" {
+		t.Fatal("metadata update did not persist")
+	}
+	var ready corev1.NodeCondition
+	for _, condition := range current.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			ready = condition
+		}
+	}
+	if winner == "kubelet" {
+		if ready.Status != corev1.ConditionFalse || ready.Reason != "KubeletNotReady" {
+			t.Fatal("kubelet update did not persist")
+		}
+	} else if !reflect.DeepEqual(ready, initial.Status.Conditions[0]) {
+		t.Fatal("another writer changed the Ready condition")
+	}
+	beforeRecovery := current.DeepCopy()
+	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionFalse, "Recovered", time.Now(), recoveryProducer, 3); err != nil {
+		t.Fatal(err)
+	}
+	current = nextEvent()
+	order, valid = CurrentOrder(current)
+	if !valid || order.CompletedProducer != recoveryProducer || order.CompletedSequence != 3 || Condition(current).Status != corev1.ConditionFalse || AgentObservation(current) != expectedAgent {
+		t.Fatalf("recovery event lacks preserved agent data and completion: %+v", order)
+	}
+	for _, condition := range current.Status.Conditions {
+		if condition.Type == corev1.NodeReady && !reflect.DeepEqual(condition, ready) {
+			t.Fatal("watcher recovery changed the kubelet condition")
+		}
+	}
+	if !reflect.DeepEqual(current.Spec, beforeRecovery.Spec) || !reflect.DeepEqual(current.Labels, beforeRecovery.Labels) || current.Annotations["example.test/unrelated"] != "keep" || current.Annotations["example.test/race"] != beforeRecovery.Annotations["example.test/race"] {
+		t.Fatal("watcher recovery changed unrelated Node data")
+	}
 }

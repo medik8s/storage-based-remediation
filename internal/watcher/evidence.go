@@ -51,17 +51,6 @@ func (e *Evidence) Observe(now time.Time, sequence uint64, timing blockpernode.P
 		}
 		return "", ""
 	}
-	// A recovery qualified by three advances may have failed to persist because
-	// the Node patch conflicted until its deadline. A fresh read at the same
-	// completed sequence can retry that recovery; it creates no fourth advance
-	// and does not extend the evidence deadline.
-	if e.recoveryPending && e.advances >= 3 && (condition == nil || condition.Status != corev1.ConditionFalse) {
-		reason := "HeartbeatProgressObserved"
-		if condition != nil && condition.Status == corev1.ConditionTrue {
-			reason = "Recovered"
-		}
-		return corev1.ConditionFalse, reason
-	}
 	if now.Sub(e.progress) >= timing.Expiry() {
 		e.advances = 0
 		e.recoveryPending = false
@@ -69,6 +58,15 @@ func (e *Evidence) Observe(now time.Time, sequence uint64, timing blockpernode.P
 		if condition == nil || condition.Status != corev1.ConditionTrue {
 			return corev1.ConditionTrue, "HeartbeatTimeout"
 		}
+	}
+	// Repeated completions can retry a qualified recovery before expiry.
+	// Publication keeps the time of the completion increase that qualified it.
+	if e.recoveryPending && e.advances >= 3 && (condition == nil || condition.Status != corev1.ConditionFalse) {
+		reason := "HeartbeatProgressObserved"
+		if condition != nil && condition.Status == corev1.ConditionTrue {
+			reason = "Recovered"
+		}
+		return corev1.ConditionFalse, reason
 	}
 	return "", ""
 }
