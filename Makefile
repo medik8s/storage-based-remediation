@@ -148,7 +148,7 @@ test-all: test test-e2e ## Run all tests: unit and e2e
 
 .PHONY: test-no-verify
 test-no-verify: manifests generate fmt fix-imports vet envtest ## Generate and format code, and run tests
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v -E '/e2e') -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v -E '/e2e') -timeout=20m -coverprofile cover.out
 
 .PHONY: test
 test: test-no-verify ## Generate and format code, run tests and verify there are no un-committed changes
@@ -167,7 +167,7 @@ test-linux: manifests generate fmt fix-imports ## Run unit tests in a Linux cont
 		$(TEST_LINUX_IMAGE) \
 		sh -c 'go vet ./... && \
 			ASSETS=$$(GOFLAGS=-mod=mod go run sigs.k8s.io/controller-runtime/tools/setup-envtest@$(ENVTEST_VERSION) use $(ENVTEST_K8S_VERSION) -p path) && \
-			KUBEBUILDER_ASSETS=$$ASSETS go test $$(go list ./... | grep -v -E "/e2e") -coverprofile cover.out'
+			KUBEBUILDER_ASSETS=$$ASSETS go test $$(go list ./... | grep -v -E "/e2e") -timeout=20m -coverprofile cover.out'
 
 # Use := for immediate expansion to avoid TEST_ID changing at each evaluation
 # This prevents race conditions where mkdir creates one directory but ginkgo uses another

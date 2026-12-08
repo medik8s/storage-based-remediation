@@ -82,10 +82,6 @@ func blockPerNodeEventRelevant(object client.Object) bool {
 		return owner != nil && owner.Kind == "Pod" && o.Name == owner.Name+probeSuffix
 	case *corev1.PersistentVolume:
 		return o.Spec.ClaimRef != nil && strings.HasSuffix(o.Spec.ClaimRef.Name, probeSuffix)
-	case *corev1.Event:
-		ref := o.InvolvedObject
-		return ref.Kind == "Pod" && strings.HasPrefix(ref.Name, watcherAccountName+"-") &&
-			(o.Reason == "FailedScheduling" || watcherVolumeEvent(o.Reason))
 	}
 	return false
 }
