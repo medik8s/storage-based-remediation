@@ -97,7 +97,13 @@ func TestProbeAttemptAdvancesCompletedSequence(t *testing.T) {
 	if first.Sequence != 1 || first.CompletedSequence != 0 {
 		t.Fatalf("first frame = %+v", first)
 	}
+	if status := p.Status(); status.Submitted != 1 || status.Sequence != 0 || status.Completed != 0 {
+		t.Fatalf("first attempt status = %+v, want submitted 1 and no completion", status)
+	}
 	p.recordSuccess(first)
+	if status := p.Status(); status.Submitted != 1 || status.Sequence != 1 || status.Completed != 1 {
+		t.Fatalf("first success status = %+v, want submitted/sequence/completed 1", status)
+	}
 	second, err := p.attempt()
 	if err != nil {
 		t.Fatal(err)
@@ -105,8 +111,63 @@ func TestProbeAttemptAdvancesCompletedSequence(t *testing.T) {
 	if second.Sequence != 2 || second.CompletedSequence != 1 {
 		t.Fatalf("second frame = %+v, want sequence 2 and completed 1", second)
 	}
+	if status := p.Status(); status.Submitted != 2 || status.Sequence != 1 || status.Completed != 1 {
+		t.Fatalf("second attempt status = %+v, want submitted 2", status)
+	}
 	if second.Timestamp < first.Timestamp {
 		t.Fatalf("probe timestamp moved backwards: %d -> %d", first.Timestamp, second.Timestamp)
+	}
+}
+
+func TestProbeSubmittedAdvancesOnFailedWrite(t *testing.T) {
+	device := &fakeProbeDevice{writeErr: fmt.Errorf("write failed")}
+	p, err := NewProbe(device, time.Second, time.Second, 3, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.attempt(); err == nil {
+		t.Fatal("expected write failure")
+	}
+	status := p.Status()
+	if status.Submitted != 1 || status.Sequence != 0 || status.Completed != 0 {
+		t.Fatalf("failed write status = %+v, want submitted 1 and no completion", status)
+	}
+	// A retry reuses the same submission. It must not invent a newer
+	// sequence that a watcher never saw.
+	if _, err := p.attempt(); err == nil {
+		t.Fatal("expected write failure on retry")
+	}
+	if status := p.Status(); status.Submitted != 1 {
+		t.Fatalf("retry advanced the submitted sequence: %+v", status)
+	}
+}
+
+func TestProbeReadFailureKeepsLastCompleted(t *testing.T) {
+	device := &fakeProbeDevice{}
+	p, err := NewProbe(device, time.Second, time.Second, 3, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := p.attempt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.recordSuccess(first)
+	device.readErr = fmt.Errorf("read failed")
+	if _, err := p.attempt(); err == nil {
+		t.Fatal("expected read failure")
+	}
+	status := p.Status()
+	if status.Submitted != 2 || status.Sequence != 1 || status.Completed != 1 {
+		t.Fatalf("failed read status = %+v", status)
+	}
+	device.readErr = nil
+	next, err := p.attempt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Sequence != 2 || next.CompletedSequence != 1 {
+		t.Fatalf("next frame = %+v, want sequence 2 and completed 1", next)
 	}
 }
 
@@ -158,7 +219,9 @@ func TestProbeTimeoutKeepsOneOperationInFlight(t *testing.T) {
 }
 
 func TestProbeLateResultCannotRestoreHealth(t *testing.T) {
-	device := &fakeProbeDevice{block: make(chan struct{}), blockLater: make(chan struct{}), laterStarted: make(chan struct{})}
+	device := &fakeProbeDevice{
+		block: make(chan struct{}), blockLater: make(chan struct{}), laterStarted: make(chan struct{}),
+	}
 	p, err := NewProbe(device, 50*time.Millisecond, 5*time.Millisecond, 2, testProducer())
 	if err != nil {
 		t.Fatal(err)
