@@ -22,9 +22,6 @@ const (
 	ProbeReasonNotAttached      = "ProbeNotAttached"
 	ProbeReasonIOFailed         = "ProbeIOFailed"
 	ProbeReasonStorageUnhealthy = "StoragePathUnhealthy"
-	// ProbeReasonBackendUnqualified is reserved for an explicit backend
-	// qualification check. Generic I/O errors must not use it.
-	ProbeReasonBackendUnqualified = "BackendUnqualified"
 )
 
 // OpenProbe classifies probe attachment before the probe loop starts.
@@ -43,9 +40,15 @@ func OpenProbe(path string, writable bool) (ProbeIODevice, string, error) {
 // ProbeStatus is a point-in-time view for the agent's health publisher and
 // metrics. It is deliberately small: the full reboot decision is elsewhere.
 type ProbeStatus struct {
-	Healthy       bool
-	Failures      int
-	Reason        string
+	Healthy  bool
+	Failures int
+	// Reason is the aggregate state. Once Failures reaches the threshold it is
+	// ProbeReasonStorageUnhealthy.
+	Reason string
+	// Cause is the specific failure that produced the current streak. It stays
+	// set after Reason becomes the aggregate ProbeReasonStorageUnhealthy so the
+	// health publisher can report why storage failed.
+	Cause         string
 	LastError     string
 	Sequence      uint64
 	Submitted     uint64
@@ -79,6 +82,7 @@ type Probe struct {
 	failures    int
 	healthy     bool
 	reason      string
+	cause       string
 	lastError   string
 	lastAttempt time.Time
 	lastFailure time.Time
@@ -115,7 +119,7 @@ func (p *Probe) Status() ProbeStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return ProbeStatus{
-		Healthy: p.healthy, Failures: p.failures, Reason: p.reason,
+		Healthy: p.healthy, Failures: p.failures, Reason: p.reason, Cause: p.cause,
 		LastError: p.lastError, Sequence: p.sequence, Submitted: p.submitted,
 		Completed: p.completed, LastAttemptAt: p.lastAttempt,
 	}
@@ -260,6 +264,7 @@ func (p *Probe) recordSuccess(frame sbdprotocol.PerNodeHeartbeat) {
 	p.failures = 0
 	p.healthy = true
 	p.reason = ""
+	p.cause = ""
 	p.lastError = ""
 	p.lastFailure = time.Time{}
 }
@@ -282,6 +287,7 @@ func (p *Probe) recordFailure(reason string, err error) {
 		p.lastError = err.Error()
 	}
 	p.reason = reason
+	p.cause = reason
 	if p.failures >= p.MaxConsecutiveFailures {
 		p.reason = ProbeReasonStorageUnhealthy
 	}
@@ -291,5 +297,5 @@ func (p *Probe) recordFailure(reason string, err error) {
 // classified by the caller as ProbeNotAttached; an empty path is
 // ProbeNotProvisioned.
 func ResultReasons() []string {
-	return []string{ProbeReasonNotProvisioned, ProbeReasonNotAttached, ProbeReasonIOFailed, ProbeReasonStorageUnhealthy, ProbeReasonBackendUnqualified}
+	return []string{ProbeReasonNotProvisioned, ProbeReasonNotAttached, ProbeReasonIOFailed, ProbeReasonStorageUnhealthy}
 }

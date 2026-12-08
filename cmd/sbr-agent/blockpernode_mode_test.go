@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,8 +18,92 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
+	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/hostlock"
 )
+
+// testReporterNode and testProbeDevice identify the fake probe used by the
+// open-reporter tests.
+const (
+	testReporterNode   = "probe-node"
+	testProbeDeviceArg = "/dev/sbr-probe"
+)
+
+func TestProbeOpenReporterEmitsOneEventPerReason(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	publish := func(eventType, reason, message string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, eventType+" "+reason)
+	}
+	reporter := &probeOpenReporter{
+		publish: publish, nodeName: testReporterNode, devicePath: testProbeDeviceArg,
+	}
+	reporter.report(blockpernode.ProbeReasonNotAttached, fmt.Errorf("device is missing"))
+	reporter.report(blockpernode.ProbeReasonNotAttached, fmt.Errorf("device is still missing"))
+	reporter.report(blockpernode.ProbeReasonNotProvisioned, fmt.Errorf("path is empty"))
+	reporter.report(blockpernode.ProbeReasonNotProvisioned, fmt.Errorf("path is still empty"))
+
+	want := []string{
+		"Warning ProbeNotAttached",
+		"Warning ProbeNotProvisioned",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	}
+}
+
+func TestProbeOpenReporterWithoutPublisher(t *testing.T) {
+	reporter := &probeOpenReporter{nodeName: testReporterNode}
+	reporter.report(blockpernode.ProbeReasonNotAttached, fmt.Errorf("device is missing"))
+	if reporter.lastReason != blockpernode.ProbeReasonNotAttached {
+		t.Fatalf("last reason = %q", reporter.lastReason)
+	}
+}
+
+// A reported open failure gets its matching recovery event when the probe
+// opens again; the observation writer cannot emit it (a fresh writer has no
+// failure state), and an unreported streak emits nothing.
+func TestProbeOpenReporterRecoversAfterReportedFailure(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	publish := func(eventType, reason, message string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, eventType+" "+reason)
+	}
+	reporter := &probeOpenReporter{
+		publish: publish, nodeName: testReporterNode, devicePath: testProbeDeviceArg,
+	}
+	reporter.recovered()
+	reporter.report(blockpernode.ProbeReasonNotAttached, fmt.Errorf("device is missing"))
+	reporter.report(blockpernode.ProbeReasonNotAttached, fmt.Errorf("device is still missing"))
+	reporter.recovered()
+	reporter.recovered()
+
+	want := []string{
+		"Warning ProbeNotAttached",
+		"Normal ProbeRecovered",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	}
+}
 
 func TestBlockPerNodePetInterval(t *testing.T) {
 	tests := []struct {
@@ -53,16 +139,16 @@ func TestAcquireBlockPerNodeHostLockConflictOrUnsupportedKeepsPeerAlive(t *testi
 			var reported []string
 			lock, err := acquireBlockPerNodeHostLock(ctx, func() (*hostlock.Lock, error) {
 				return nil, acquireErr
-			}, func(reason, message string) {
-				reported = append(reported, reason)
+			}, func(eventType, reason, message string) {
+				reported = append(reported, eventType+" "+reason)
 			}, logr.Discard())
 			if lock != nil || err != nil {
 				t.Fatalf("lock=%v err=%v, want nil,nil", lock, err)
 			}
 			// Design §5.11: the conflict must be reported through events,
 			// not only through logs.
-			if len(reported) != 1 || reported[0] != "LocalAgentConflict" {
-				t.Fatalf("reported = %v, want one LocalAgentConflict event", reported)
+			if len(reported) != 1 || reported[0] != "Warning LocalAgentConflict" {
+				t.Fatalf("reported = %v, want one LocalAgentConflict warning", reported)
 			}
 		})
 	}
@@ -131,16 +217,16 @@ func TestStartBlockPerNodeWatchdogInvalidDeviceContinues(t *testing.T) {
 	var reported []string
 	wd, wdCancel, done := startBlockPerNodeWatchdog(
 		context.Background(), "/definitely/not/a/watchdog", false, false,
-		func(reason, message string) {
-			reported = append(reported, reason)
+		func(eventType, reason, message string) {
+			reported = append(reported, eventType+" "+reason)
 		}, logr.Discard())
 	if wd != nil || wdCancel != nil || done != nil {
 		t.Fatalf("watchdog=%v cancel=%v done=%v, want no watchdog coverage", wd, wdCancel, done)
 	}
 	// Design §5.11: losing watchdog coverage must be reported through
 	// events, not only through logs.
-	if len(reported) != 1 || reported[0] != "WatchdogDeviceInvalid" {
-		t.Fatalf("reported = %v, want one WatchdogDeviceInvalid event", reported)
+	if len(reported) != 1 || reported[0] != "Warning WatchdogDeviceInvalid" {
+		t.Fatalf("reported = %v, want one WatchdogDeviceInvalid warning", reported)
 	}
 }
 
@@ -158,19 +244,44 @@ func TestAgentLifecycleEventReporter(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
 	report := agentLifecycleEventReporter(c, "agent-node", "sbr-test", logr.Discard())
-	report("LocalAgentConflict", "host lock is held by another process")
+	report.warning("LocalAgentConflict", "host lock is held by another process")
+	report.normal("ProbeRecovered", "probe recovered")
 
-	events := &corev1.EventList{}
-	if err := c.List(context.Background(), events, client.InNamespace("sbr-test")); err != nil {
-		t.Fatal(err)
+	// Delivery is asynchronous: poll until both events land.
+	var items []corev1.Event
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		events := &corev1.EventList{}
+		if err := c.List(context.Background(), events, client.InNamespace("sbr-test")); err != nil {
+			t.Fatal(err)
+		}
+		if len(events.Items) == 2 {
+			items = events.Items
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if len(events.Items) != 1 {
-		t.Fatalf("events = %d, want 1", len(events.Items))
+	if len(items) != 2 {
+		t.Fatalf("events = %d after 5s, want 2 (async delivery)", len(items))
 	}
-	event := events.Items[0]
-	if event.Reason != "LocalAgentConflict" ||
-		event.InvolvedObject.Kind != "Node" || event.InvolvedObject.Name != "agent-node" ||
-		event.Type != corev1.EventTypeWarning {
-		t.Fatalf("event = %+v, want a LocalAgentConflict warning on the agent Node", event)
+	for _, event := range items {
+		if event.InvolvedObject.Kind != "Node" || event.InvolvedObject.Name != "agent-node" {
+			t.Fatalf("event = %+v, want it on the agent Node", event)
+		}
+		// The API server rejects an Event whose involvedObject namespace
+		// does not match the Event namespace, even for a cluster-scoped Node
+		// reference (verified on a live cluster: an empty namespace is
+		// silently dropped).
+		if event.InvolvedObject.Namespace != "sbr-test" {
+			t.Fatalf("involvedObject namespace = %q, want %q to match the event namespace",
+				event.InvolvedObject.Namespace, "sbr-test")
+		}
+	}
+	warning, normal := items[0], items[1]
+	if warning.Reason != "LocalAgentConflict" || warning.Type != corev1.EventTypeWarning {
+		t.Fatalf("event = %+v, want a LocalAgentConflict warning", warning)
+	}
+	if normal.Reason != "ProbeRecovered" || normal.Type != corev1.EventTypeNormal {
+		t.Fatalf("event = %+v, want a ProbeRecovered normal event", normal)
 	}
 }

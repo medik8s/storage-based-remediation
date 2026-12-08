@@ -92,11 +92,12 @@ func startBlockPerNodePeerManager(
 	if err != nil {
 		return fmt.Errorf("create peer manager: %w", err)
 	}
-	recorder := mgr.GetEventRecorderFor("sbr-agent-blockpernode-peer")
 	reconciler := &controller.SBRRemediationReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: recorder,
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		// The deprecated recorder API matches the rest of the codebase; the
+		// replacement returns client-go's internal experimental interface.
+		Recorder: mgr.GetEventRecorderFor("sbr-agent-blockpernode-peer"), //nolint:staticcheck // SA1019
 	}
 	// The shared SBD devices do not exist in BlockPerNode. The reconciler
 	// guards fencing on nil devices; probe publication is handled separately.
@@ -176,7 +177,7 @@ func runBlockPerNodeMode(
 				if err := real.DisarmVerified(); err != nil {
 					log.Error(err, "Disarm BlockPerNode watchdog; the device may still be armed",
 						"reason", "WatchdogDisarmFailed")
-					reportLifecycleEvent("WatchdogDisarmFailed", err.Error())
+					reportLifecycleEvent.warning("WatchdogDisarmFailed", err.Error())
 				}
 			}
 			if err := wd.Close(); err != nil {
@@ -196,11 +197,15 @@ func runBlockPerNodeMode(
 		Incarnation: uuid.New(),
 	}
 
+	openReporter := &probeOpenReporter{
+		publish: reportLifecycleEvent, nodeName: nodeName, devicePath: devicePath,
+	}
 	retry := time.NewTicker(interval)
 	defer retry.Stop()
 	for {
 		device, reason, err := blockpernode.OpenProbe(devicePath, true)
 		if err != nil {
+			openReporter.report(reason, err)
 			log.Error(err, "BlockPerNode probe is unavailable; peer manager continues",
 				"devicePath", devicePath, "reason", reason)
 			select {
@@ -210,6 +215,9 @@ func runBlockPerNodeMode(
 				continue
 			}
 		}
+		// A successful open ends a reported open-failure streak: emit the
+		// matching recovery event so no Warning is left without closure.
+		openReporter.recovered()
 		probe, err := blockpernode.NewProbe(device, interval, timeout, maxFailures, producer)
 		if err != nil {
 			_ = device.Close()
@@ -242,7 +250,7 @@ func runBlockPerNodeMode(
 		}()
 		if observationClient != nil {
 			go runAgentObservationLoop(ctx, observationClient, nodeName,
-				producer, interval, timeout, maxFailures, probe.Status, log)
+				producer, interval, timeout, maxFailures, probe.Status, reportLifecycleEvent, log)
 		}
 		<-ctx.Done()
 		<-probeDone
@@ -257,32 +265,61 @@ func runBlockPerNodeMode(
 }
 
 // agentEventReporter reports local-agent degradation (for example
-// LocalAgentConflict or WatchdogDeviceInvalid) so it is visible through
-// events, not only through agent logs (design §5.11). A nil reporter is a
-// valid no-op.
-type agentEventReporter func(reason, message string)
+// LocalAgentConflict or WatchdogDeviceInvalid) and probe state transitions so
+// it is visible through events, not only through agent logs (design §5.11).
+// A nil reporter is a valid no-op.
+type agentEventReporter func(eventType, reason, message string)
 
-func (r agentEventReporter) report(reason, message string) {
+func (r agentEventReporter) warning(reason, message string) {
 	if r != nil {
-		r(reason, message)
+		r(corev1.EventTypeWarning, reason, message)
 	}
 }
 
+func (r agentEventReporter) normal(reason, message string) {
+	if r != nil {
+		r(corev1.EventTypeNormal, reason, message)
+	}
+}
+
+// lifecycleEventQueueSize bounds the pending agent lifecycle events. Events
+// are transition-only, so a small queue is generous; a full queue drops
+// events rather than blocking the caller.
+const lifecycleEventQueueSize = 16
+
 // agentLifecycleEventReporter returns a best-effort reporter that publishes a
-// Warning Event on the agent's own Node. Publishing is best effort: a lost
-// event never blocks the agent.
+// Warning or Normal Event on the agent's own Node. Publishing is best effort:
+// a lost event never blocks the agent.
+//
+// Events are delivered by a single background worker so a slow Event request
+// cannot consume the caller's deadline: the reporter is also used from inside
+// the observation writer's publication path, whose deadline bounds the Node
+// condition patch.
+//
+// The Event is created directly instead of through a record.EventRecorder:
+// the client-go recorder derives the Event namespace from the involved
+// object, and a Node reference produces an empty-namespace Event that the
+// API server silently drops. Both namespaces must be set explicitly.
 func agentLifecycleEventReporter(
 	c client.Client,
 	nodeName, namespace string,
 	log logr.Logger,
 ) agentEventReporter {
 	if c == nil || nodeName == "" || namespace == "" {
-		return func(reason, message string) {}
+		return func(eventType, reason, message string) {}
 	}
-	return func(reason, message string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		event := &corev1.Event{
+	queue := make(chan corev1.Event, lifecycleEventQueueSize)
+	go func() {
+		for event := range queue {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := c.Create(ctx, &event); err != nil {
+				log.Error(err, "Cannot publish agent lifecycle event", "reason", event.Reason)
+			}
+			cancel()
+		}
+	}()
+	return func(eventType, reason, message string) {
+		event := corev1.Event{
 			ObjectMeta: metav1.ObjectMeta{
 				GenerateName: strings.ToLower(reason) + "-",
 				Namespace:    namespace,
@@ -291,17 +328,23 @@ func agentLifecycleEventReporter(
 				Kind:       "Node",
 				Name:       nodeName,
 				APIVersion: "v1",
+				// The API server rejects an Event whose involvedObject
+				// namespace does not match the Event namespace, even for a
+				// cluster-scoped Node reference.
+				Namespace: namespace,
 			},
 			Reason:         reason,
 			Message:        message,
-			Type:           corev1.EventTypeWarning,
+			Type:           eventType,
 			Source:         corev1.EventSource{Component: "sbr-agent", Host: nodeName},
 			FirstTimestamp: metav1.Now(),
 			LastTimestamp:  metav1.Now(),
 			Count:          1,
 		}
-		if err := c.Create(ctx, event); err != nil {
-			log.Error(err, "Cannot publish agent lifecycle event", "reason", reason)
+		select {
+		case queue <- event:
+		default:
+			log.Info("Agent lifecycle event dropped: the queue is full", "reason", reason)
 		}
 	}
 }
@@ -320,7 +363,7 @@ func acquireBlockPerNodeHostLock(
 		if errors.Is(err, hostlock.ErrConflict) || errors.Is(err, hostlock.ErrUnsupported) {
 			log.Error(err, "BlockPerNode host lock is unavailable; peer controller continues without local watchdog or journal",
 				"reason", "LocalAgentConflict")
-			report.report("LocalAgentConflict", err.Error())
+			report.warning("LocalAgentConflict", err.Error())
 			<-ctx.Done()
 			return nil, nil
 		}
@@ -361,7 +404,7 @@ func startBlockPerNodeWatchdog(
 		if err != nil {
 			log.Error(err, "BlockPerNode watchdog is not qualified; continuing without watchdog coverage",
 				"reason", "WatchdogDeviceInvalid")
-			report.report("WatchdogDeviceInvalid", err.Error())
+			report.warning("WatchdogDeviceInvalid", err.Error())
 			return nil, nil, nil
 		}
 		petInterval, err = blockPerNodePetInterval(qualification.Timeout)
@@ -399,6 +442,37 @@ func startBlockPerNodeWatchdog(
 	return wd, cancel, done
 }
 
+// probeOpenReporter emits one event when the probe open failure reason changes.
+// It never sets the storage condition: a missing or unattached probe is a
+// configuration or CSI problem, and rebooting the node does not fix it.
+type probeOpenReporter struct {
+	publish    agentEventReporter
+	nodeName   string
+	devicePath string
+	lastReason string
+}
+
+func (r *probeOpenReporter) report(reason string, err error) {
+	if reason == r.lastReason {
+		return
+	}
+	r.lastReason = reason
+	r.publish.warning(reason,
+		fmt.Sprintf("BlockPerNode probe for %s at %s is unavailable: %v", r.nodeName, r.devicePath, err))
+}
+
+// recovered reports the end of an open-failure streak. The observation
+// writer cannot do it: it only emits recovery after observing a failure of
+// its own, and a fresh writer starts with empty event state.
+func (r *probeOpenReporter) recovered() {
+	if r.lastReason == "" {
+		return
+	}
+	r.lastReason = ""
+	r.publish.normal("ProbeRecovered",
+		fmt.Sprintf("BlockPerNode probe for %s at %s is available again", r.nodeName, r.devicePath))
+}
+
 // runAgentObservationLoop publishes the local storage condition independently
 // of probe I/O, journal writes and watchdog feeds. It watches its own Node so
 // stable probes in agreement with the Node cause no health GETs or PATCHes.
@@ -413,6 +487,7 @@ func runAgentObservationLoop(
 	interval, publishTimeout time.Duration,
 	maxFailures int,
 	status func() blockpernode.ProbeStatus,
+	events func(eventType, reason, message string),
 	log logr.Logger,
 ) {
 	if publishTimeout <= 0 {
@@ -427,6 +502,7 @@ func runAgentObservationLoop(
 		log.Error(err, "Cannot start BlockPerNode storage condition writer")
 		return
 	}
+	writer.Events = events
 	store := &blockpernode.OwnNodeStore{}
 	writer.NodeSource = store
 	trigger := make(chan struct{}, 1)
@@ -463,6 +539,11 @@ func runAgentObservationLoop(
 		if watchSupported && store.Current() == nil {
 			// The watch has not delivered the Node yet, or the Node is gone.
 			// Do not fall back to a GET on every tick while the API is down.
+			// This also holds back the probe reason events, which are emitted
+			// from inside Publish: they describe the probe, but they share the
+			// publication path so a not-yet-synced watch delays them too. The
+			// watch normally syncs in well under one interval, and while the
+			// API is unreachable no event could be delivered anyway.
 			return true
 		}
 		// Bound the Node read and patch so a stalled API request cannot block

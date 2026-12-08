@@ -50,6 +50,12 @@ type AgentObservationWriter struct {
 	MaxFailures int
 	Interval    time.Duration
 	Log         logr.Logger
+	// Events publishes probe reason transitions as Kubernetes events on the
+	// agent's own Node. The transport is injected because a plain
+	// record.EventRecorder cannot address a cluster-scoped Node: it derives
+	// an empty Event namespace from the Node reference, which the API server
+	// rejects. Nil disables event publication.
+	Events func(eventType, reason, message string)
 
 	// Now supplies the transition timestamp. Tests replace it.
 	Now func() time.Time
@@ -76,6 +82,9 @@ type AgentObservationWriter struct {
 	recoveryCompleted   uint64
 	recoverySubmitted   uint64
 	recoveryBaselineSet bool
+
+	lastEventCause     string
+	unhealthyEventSent bool
 }
 
 func NewAgentObservationWriter(
@@ -128,7 +137,11 @@ func (w *AgentObservationWriter) Publish(ctx context.Context, status func() Prob
 		order := readAgentStorageOrder(node)
 		// Sample the probe after reading the Node so the recovery baseline
 		// cannot miss a completion that happened before the revision read.
-		observation, jitter, err := w.observation(node, order, status())
+		probeStatus := status()
+		// Emit reason transitions even while the condition is not yet due for
+		// publication: the events describe the probe, not the Node write.
+		w.emitProbeEvents(probeStatus)
+		observation, jitter, err := w.observation(node, order, probeStatus)
 		if err != nil {
 			return err
 		}
@@ -140,7 +153,7 @@ func (w *AgentObservationWriter) Publish(ctx context.Context, status func() Prob
 				return err
 			}
 		}
-		if err := w.patch(ctx, node, order, *observation); err != nil {
+		if err := w.patch(ctx, node, order, *observation, probeStatus); err != nil {
 			if apierrors.IsConflict(err) {
 				lastConflict = err
 				continue
@@ -211,11 +224,16 @@ func (w *AgentObservationWriter) patch(
 	node *corev1.Node,
 	order agentStorageOrder,
 	observation AgentStorageObservation,
+	probeStatus ProbeStatus,
 ) error {
 	status, reason := corev1.ConditionFalse, "Recovered"
+	message := "Local storage probe for " + node.Name
 	next := order
 	if observation.Unhealthy {
-		status, reason = corev1.ConditionTrue, "StorageProbeFailed"
+		status, reason = corev1.ConditionTrue, probeCauseReason(probeStatus)
+		if probeStatus.LastError != "" {
+			message += ": " + probeStatus.LastError
+		}
 		if order.FailureProducer != w.Producer || observation.Sequence > order.FailureSequence {
 			next.FailureRevision = observation.Revision
 			next.FailureProducer = w.Producer
@@ -239,10 +257,57 @@ func (w *AgentObservationWriter) patch(
 		return nil
 	}
 	return patchStorageState(ctx, w.Client, node, status, reason,
-		"Local storage probe for "+node.Name, w.Now(), map[string]string{
+		message, w.Now(), map[string]string{
 			StorageOrderAnnotation:     string(orderValue),
 			AgentObservationAnnotation: string(observationValue),
 		})
+}
+
+// probeCauseReason returns the specific reason that produced the current
+// failure streak. The aggregate ProbeReasonStorageUnhealthy is used only when
+// the probe did not record a cause.
+func probeCauseReason(status ProbeStatus) string {
+	if status.Cause != "" {
+		return status.Cause
+	}
+	if status.Reason != "" && status.Reason != ProbeReasonStorageUnhealthy {
+		return status.Reason
+	}
+	return ProbeReasonStorageUnhealthy
+}
+
+// emitProbeEvents publishes reason transitions. It emits one event per failed
+// cause, one when the failure count reaches the threshold, and one on recovery.
+// Repeated publishes with the same cause produce no new events, so a long
+// outage does not fill the event stream.
+func (w *AgentObservationWriter) emitProbeEvents(status ProbeStatus) {
+	if w.Events == nil {
+		return
+	}
+	if status.Failures == 0 {
+		if w.lastEventCause != "" || w.unhealthyEventSent {
+			w.Events(corev1.EventTypeNormal, "ProbeRecovered",
+				"BlockPerNode probe recovered for "+w.NodeName)
+		}
+		w.lastEventCause = ""
+		w.unhealthyEventSent = false
+		return
+	}
+	cause := probeCauseReason(status)
+	if cause != w.lastEventCause {
+		w.lastEventCause = cause
+		message := "BlockPerNode probe failed for " + w.NodeName
+		if status.LastError != "" {
+			message += ": " + status.LastError
+		}
+		w.Events(corev1.EventTypeWarning, cause, message)
+	}
+	if status.Failures >= w.MaxFailures && !w.unhealthyEventSent {
+		w.unhealthyEventSent = true
+		w.Events(corev1.EventTypeWarning, ProbeReasonStorageUnhealthy,
+			fmt.Sprintf("BlockPerNode storage unhealthy for %s after %d consecutive failures (cause %s)",
+				w.NodeName, status.Failures, cause))
+	}
 }
 
 func readAgentStorageOrder(node *corev1.Node) agentStorageOrder {
