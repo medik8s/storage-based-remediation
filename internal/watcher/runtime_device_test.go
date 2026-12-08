@@ -140,7 +140,7 @@ func TestDeadlineAndPollCheckQueuedRead(t *testing.T) {
 			clock := make(chan time.Time, 1)
 			clock <- expired
 			results := make(chan readResult, 1)
-			results <- readResult{completed: started.Add(990 * time.Millisecond)}
+			results <- readResult{completed: expired}
 			var poll, deadline <-chan time.Time
 			if event == readPoll {
 				poll = clock
@@ -148,7 +148,7 @@ func TestDeadlineAndPollCheckQueuedRead(t *testing.T) {
 				deadline = clock
 			}
 			got, sample := waitReadEvent(ctx, poll, deadline, results)
-			if (got != event && got != readCompleted) || sample == nil || !sample.completed.Equal(started.Add(990*time.Millisecond)) {
+			if (got != event && got != readCompleted) || sample == nil || !sample.completed.Equal(expired) {
 				t.Fatalf("event=%d sample=%+v, want the queued read", got, sample)
 			}
 		}

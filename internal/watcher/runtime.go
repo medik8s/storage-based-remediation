@@ -118,6 +118,7 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	defer ticker.Stop()
 	var evidence Evidence
 	var lastHeartbeat sbdprotocol.PerNodeHeartbeat
+	var acceptedProducer sbdprotocol.Producer
 	var missedDeadlines int
 	var observed *corev1.Node
 	var observedSince time.Time
@@ -140,6 +141,7 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 	resetEvidence := func(reason string) {
 		evidence.Reset(reason)
 		lastHeartbeat = sbdprotocol.PerNodeHeartbeat{}
+		acceptedProducer = sbdprotocol.Producer{}
 		missedDeadlines = 0
 	}
 	refresh := func() *corev1.Node {
@@ -232,10 +234,9 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			resetEvidence("NodeStateChangedDuringRead")
 			return
 		}
-		order, ok := blockpernode.CurrentOrder(node)
-		if !ok || sample.frame.Producer != order.Writer.Producer {
-			resetEvidence("WriterChanged")
-			return
+		if sample.frame.Producer != acceptedProducer {
+			resetEvidence("ProducerChanged")
+			acceptedProducer = sample.frame.Producer
 		}
 		assignment := blockpernode.AssignedProbe(node)
 		if assignment != loggedAssignment || sample.frame.Producer != loggedProducer {
@@ -247,20 +248,24 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 			loggedAssignment, loggedProducer = assignment, sample.frame.Producer
 		}
 		status, reason := evidence.Observe(sample.completed, sample.frame.CompletedSequence, timing, blockpernode.Condition(observed))
+		if evidence.Classification == "Expired" {
+			status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
+		}
 		missedDeadlines = 0
 		if evidence.baseline {
 			lastHeartbeat = sample.frame
 		} else {
 			lastHeartbeat = sbdprotocol.PerNodeHeartbeat{}
 		}
-		if evidence.Classification == "Expired" && order.NewFailure(sample.frame.Sequence) {
-			status, reason = corev1.ConditionTrue, "HeartbeatTimeout"
-		}
 		r.Log.V(1).Info("Target state", "target", target.Name,
 			"classification", evidence.Classification, "reason", evidence.Reason,
 			"sequence", sample.frame.Sequence, "completedSequence", sample.frame.CompletedSequence)
 		if status != "" {
-			if r.transition(ctx, target, node, epoch, status, reason, sample.completed, sample.frame) {
+			sampled := sample.completed
+			if status == corev1.ConditionFalse {
+				sampled = evidence.progress
+			}
+			if r.transition(ctx, target, node, epoch, status, reason, sampled, sample.frame) {
 				evidence.RecoveryPersisted()
 			}
 		}
@@ -299,14 +304,14 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 
 func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTarget, observed *corev1.Node, epoch uint64, status corev1.ConditionStatus, reason string, sampled time.Time, frame sbdprotocol.PerNodeHeartbeat) bool {
 	order, ok := blockpernode.CurrentOrder(observed)
-	if !ok || order.Writer.Producer != frame.Producer {
+	if !ok {
 		return false
 	}
 	sequence := frame.CompletedSequence
 	if status == corev1.ConditionTrue {
 		sequence = frame.Sequence
 	}
-	if !order.Accepts(status, sequence) {
+	if !order.Accepts(status, frame.Producer, sequence) {
 		return false
 	}
 	candidate := observed
@@ -316,7 +321,7 @@ func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTar
 		if remaining <= 0 || !available || currentEpoch != epoch || !r.Assignment.Matches(current, target, r.PodUID) || !blockpernode.SameStorageState(observed, current) {
 			return false
 		}
-		if condition := blockpernode.Condition(current); condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(sequence)) {
+		if condition := blockpernode.Condition(current); condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(frame.Producer, sequence)) {
 			return true
 		}
 		attempt, cancel := context.WithTimeout(ctx, min(target.Timing.ProbeInterval.Duration, remaining))
@@ -326,7 +331,7 @@ func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTar
 		previous := blockpernode.Condition(candidate)
 		// The sample completion limits evidence age and is the transition time;
 		// a retry must not move LastTransitionTime to the retry clock.
-		err := blockpernode.PatchWatcherObservation(attempt, r.Client, candidate.DeepCopy(), status, reason, sampled, sequence)
+		err := blockpernode.PatchWatcherObservation(attempt, r.Client, candidate.DeepCopy(), status, reason, sampled, frame.Producer, sequence)
 		cancel()
 		if err == nil {
 			if previous == nil || previous.Status != status {
@@ -350,8 +355,15 @@ func (r *Runtime) transition(ctx context.Context, target blockpernode.WatcherTar
 		if !r.Assignment.Matches(live, target, r.PodUID) || blockpernode.AgentObservation(observed) != blockpernode.AgentObservation(live) {
 			return false
 		}
-		if condition != nil && condition.Status == status && (status != corev1.ConditionTrue || !order.NewFailure(sequence)) {
+		liveOrder, valid := blockpernode.CurrentOrder(live)
+		if !valid {
+			return false
+		}
+		if condition != nil && condition.Status == status && ((status == corev1.ConditionTrue && !liveOrder.NewFailure(frame.Producer, sequence)) || (status == corev1.ConditionFalse && liveOrder.CompletedProducer == frame.Producer && liveOrder.CompletedSequence >= sequence)) {
 			return true
+		}
+		if !liveOrder.Accepts(status, frame.Producer, sequence) {
+			return false
 		}
 		if !blockpernode.SameStorageState(observed, live) {
 			return false
