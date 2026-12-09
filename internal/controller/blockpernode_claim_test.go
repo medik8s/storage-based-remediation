@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -190,8 +191,10 @@ var _ = Describe("BlockPerNode claim: ordering", func() {
 	})
 
 	It("breaks an equal creation time by resource identity, smallest first", func() {
-		small := claimRequest("one", "ns-a", "aaaa", earlier)
-		large := claimRequest("two", "ns-b", "bbbb", earlier)
+		// The names and namespaces sort against the UIDs, so only the UID
+		// tie-break can produce the expected order.
+		small := claimRequest("zzz-last-name", "ns-z", "aaaa", earlier)
+		large := claimRequest("aaa-first-name", "ns-a", "bbbb", earlier)
 
 		Expect(isOlderRequest(small, large)).To(BeTrue())
 		Expect(isOlderRequest(large, small)).To(BeFalse())
@@ -267,7 +270,9 @@ var _ = Describe("BlockPerNode claim: the active assignment", func() {
 	It("returns the live Node and the configuration it is assigned to", func() {
 		reconciler, _ := newClaimReconciler(claimNode(), claimConfig(claimConfigUID, false))
 
-		node, config, err := reconciler.getActiveAssignedConfig(context.Background(), claimNodeName)
+		node, err := reconciler.liveNode(context.Background(), claimNodeName)
+		Expect(err).NotTo(HaveOccurred())
+		config, err := reconciler.assignedConfig(context.Background(), node)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(node.UID).To(Equal(claimNodeUID))
@@ -277,10 +282,11 @@ var _ = Describe("BlockPerNode claim: the active assignment", func() {
 	It("reports no active assignment when the Node carries no owner annotation", func() {
 		reconciler, _ := newClaimReconciler(claimNodeWithoutOwner(), claimConfig(claimConfigUID, false))
 
-		node, config, err := reconciler.getActiveAssignedConfig(context.Background(), claimNodeName)
+		node, err := reconciler.liveNode(context.Background(), claimNodeName)
+		Expect(err).NotTo(HaveOccurred())
+		config, err := reconciler.assignedConfig(context.Background(), node)
 
 		Expect(err).To(MatchError(errNoActiveAssignment))
-		Expect(node).To(BeNil())
 		Expect(config).To(BeNil())
 	})
 
@@ -295,11 +301,12 @@ var _ = Describe("BlockPerNode claim: the active assignment", func() {
 			})
 			reconciler, _ := newClaimReconciler(node, claimConfig(claimConfigUID, false))
 
-			gotNode, gotConfig, err := reconciler.getActiveAssignedConfig(context.Background(), claimNodeName)
+			live, err := reconciler.liveNode(context.Background(), claimNodeName)
+			Expect(err).NotTo(HaveOccurred())
+			config, err := reconciler.assignedConfig(context.Background(), live)
 
 			Expect(err).To(MatchError(errNoActiveAssignment))
-			Expect(gotNode).To(BeNil())
-			Expect(gotConfig).To(BeNil())
+			Expect(config).To(BeNil())
 		},
 		Entry("retiring", blockpernode.Retiring),
 		Entry("shutdown", blockpernode.Shutdown),
@@ -316,21 +323,35 @@ var _ = Describe("BlockPerNode claim: the active assignment", func() {
 		})
 		reconciler, _ := newClaimReconciler(node, claimConfig(claimConfigUID, false))
 
-		gotNode, gotConfig, err := reconciler.getActiveAssignedConfig(context.Background(), claimNodeName)
+		live, err := reconciler.liveNode(context.Background(), claimNodeName)
+		Expect(err).NotTo(HaveOccurred())
+		config, err := reconciler.assignedConfig(context.Background(), live)
 
 		Expect(err).To(MatchError(errNoActiveAssignment))
-		Expect(gotNode).To(BeNil())
-		Expect(gotConfig).To(BeNil())
+		Expect(config).To(BeNil())
 	})
 
-	It("fails when the Node does not exist", func() {
+	It("reports no active assignment when the configuration is being deleted", func() {
+		config := claimConfig(claimConfigUID, false)
+		deletionTime := metav1.Now()
+		config.DeletionTimestamp = &deletionTime
+		config.Finalizers = []string{"test.medik8s.io/hold"}
+		reconciler, _ := newClaimReconciler(claimNode(), config)
+
+		node, err := reconciler.liveNode(context.Background(), claimNodeName)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = reconciler.assignedConfig(context.Background(), node)
+
+		Expect(err).To(MatchError(errNoActiveAssignment))
+	})
+
+	It("reports that the request cannot act when the Node does not exist", func() {
 		reconciler, _ := newClaimReconciler(claimConfig(claimConfigUID, false))
 
-		node, config, err := reconciler.getActiveAssignedConfig(context.Background(), claimNodeName)
+		_, err := reconciler.liveNode(context.Background(), claimNodeName)
 
-		Expect(err).To(HaveOccurred())
-		Expect(node).To(BeNil())
-		Expect(config).To(BeNil())
+		Expect(err).To(MatchError(errCannotAct))
 	})
 })
 
@@ -355,12 +376,15 @@ var _ = Describe("BlockPerNode claim: binding", func() {
 
 		before := &medik8sv1alpha1.StorageBasedRemediation{}
 		Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(remediation), before)).To(Succeed())
+		// The version is saved before the call: the object passed to
+		// bindRequest is also the object its status patch can update.
+		beforeVersion := before.ResourceVersion
 
 		Expect(reconciler.bindRequest(context.Background(), before, claimNodeUID, claimConfigUID)).To(Succeed())
 
 		after := &medik8sv1alpha1.StorageBasedRemediation{}
 		Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(remediation), after)).To(Succeed())
-		Expect(after.ResourceVersion).To(Equal(before.ResourceVersion))
+		Expect(after.ResourceVersion).To(Equal(beforeVersion))
 	})
 
 	It("reports a mismatch and keeps the saved Node identity", func() {
@@ -431,7 +455,7 @@ var _ = Describe("BlockPerNode claim: the eligibility gate", func() {
 		remediation *medik8sv1alpha1.StorageBasedRemediation,
 		node *corev1.Node,
 	) error {
-		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID)
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, false)
 		return gate(context.Background(), node, emptyRecord)
 	}
 
@@ -453,7 +477,7 @@ var _ = Describe("BlockPerNode claim: the eligibility gate", func() {
 		remediation := claimBoundRequest("aaaa")
 		reconciler, _ := newClaimReconciler(remediation, claimNode(), claimConfig(claimConfigUID, false))
 
-		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), "a-different-uid")
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), "a-different-uid", false)
 
 		Expect(gate(context.Background(), claimNode(), emptyRecord)).To(MatchError(errCannotAct))
 	})
@@ -545,7 +569,7 @@ var _ = Describe("BlockPerNode claim: the eligibility gate", func() {
 		record := noderestrictions.Record{CordonOwnerUID: "someone-else"}
 		recordBefore := record
 
-		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID)
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, false)
 
 		first := gate(context.Background(), node, record)
 		second := gate(context.Background(), node, record)
@@ -556,3 +580,131 @@ var _ = Describe("BlockPerNode claim: the eligibility gate", func() {
 		Expect(record).To(Equal(recordBefore))
 	})
 })
+
+var _ = Describe("BlockPerNode claim: the node identity before the assignment", func() {
+	It("saves the live Node UID when the Node has no assignment yet", func() {
+		remediation := claimRequest(claimNodeName, claimConfigNS, "aaaa", time.Now())
+		reconciler, fakeClient := newClaimReconciler(remediation, claimNodeWithoutOwner())
+
+		Expect(reconciler.ensureNodeUIDBound(context.Background(), remediation, claimNodeUID)).To(Succeed())
+
+		stored := &medik8sv1alpha1.StorageBasedRemediation{}
+		Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(remediation), stored)).To(Succeed())
+		Expect(stored.Status.NodeUID).To(Equal(claimNodeUID))
+	})
+
+	It("writes nothing when the saved Node UID already matches", func() {
+		remediation := claimRequest(claimNodeName, claimConfigNS, "aaaa", time.Now())
+		remediation.Status.NodeUID = claimNodeUID
+		reconciler, fakeClient := newClaimReconciler(remediation)
+
+		before := &medik8sv1alpha1.StorageBasedRemediation{}
+		Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(remediation), before)).To(Succeed())
+		beforeVersion := before.ResourceVersion
+
+		Expect(reconciler.ensureNodeUIDBound(context.Background(), before, claimNodeUID)).To(Succeed())
+
+		after := &medik8sv1alpha1.StorageBasedRemediation{}
+		Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(remediation), after)).To(Succeed())
+		Expect(after.ResourceVersion).To(Equal(beforeVersion))
+	})
+
+	It("reports a permanent mismatch when the saved Node UID names another Node", func() {
+		remediation := claimRequest(claimNodeName, claimConfigNS, "aaaa", time.Now())
+		remediation.Status.NodeUID = claimNodeUID
+		reconciler, _ := newClaimReconciler(remediation)
+
+		stored := &medik8sv1alpha1.StorageBasedRemediation{}
+		Expect(fakeClientGet(reconciler, stored, remediation)).To(Succeed())
+
+		err := reconciler.ensureNodeUIDBound(context.Background(), stored, claimOtherNodeUID)
+		Expect(err).To(MatchError(errBindingMismatch))
+	})
+})
+
+var _ = Describe("BlockPerNode claim: holds and requeues", func() {
+	It("requeues a request whose Node has no assignment yet", func() {
+		remediation := claimRequest(claimNodeName, claimConfigNS, "aaaa", time.Now())
+		reconciler, _ := newClaimReconciler(remediation, claimNodeWithoutOwner(), claimConfig(claimConfigUID, false))
+
+		result, err := reconciler.reconcileBlockPerNode(context.Background(), remediation)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(pendingRequestRecheck))
+		// The Node UID is bound even while the request is held.
+		Expect(remediation.Status.NodeUID).To(Equal(claimNodeUID))
+	})
+
+	It("holds a request quietly that is bound to another Node", func() {
+		remediation := claimRequest(claimNodeName, claimConfigNS, "aaaa", time.Now())
+		remediation.Status.NodeUID = claimOtherNodeUID
+		reconciler, _ := newClaimReconciler(remediation, claimNode(), claimConfig(claimConfigUID, false))
+
+		result, err := reconciler.reconcileBlockPerNode(context.Background(), remediation)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(ctrl.Result{}))
+	})
+})
+
+var _ = Describe("BlockPerNode claim: the gate under a live configuration", func() {
+	It("refuses a peer whose cordon delay has not passed under the live configuration", func() {
+		remediation := claimBoundRequest("aaaa")
+		config := claimConfig(claimConfigUID, false)
+		delay := metav1.Duration{Duration: time.Hour}
+		config.Spec.PeerCordonDelay = &delay
+		reconciler, _ := newClaimReconciler(remediation, claimNode(), config)
+
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, true)
+
+		Expect(gate(context.Background(), claimNode(), noderestrictions.Record{})).To(MatchError(errPeerNotYetDue))
+	})
+
+	It("lets the target act without a peer cordon delay", func() {
+		remediation := claimBoundRequest("aaaa")
+		config := claimConfig(claimConfigUID, false)
+		delay := metav1.Duration{Duration: time.Hour}
+		config.Spec.PeerCordonDelay = &delay
+		reconciler, _ := newClaimReconciler(remediation, claimNode(), config)
+
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, false)
+
+		Expect(gate(context.Background(), claimNode(), noderestrictions.Record{})).To(Succeed())
+	})
+
+	It("refuses when the live configuration is being deleted", func() {
+		remediation := claimBoundRequest("aaaa")
+		config := claimConfig(claimConfigUID, false)
+		deletionTime := metav1.Now()
+		config.DeletionTimestamp = &deletionTime
+		config.Finalizers = []string{"test.medik8s.io/hold"}
+		reconciler, _ := newClaimReconciler(remediation, claimNode(), config)
+
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, false)
+
+		Expect(gate(context.Background(), claimNode(), noderestrictions.Record{})).To(MatchError(errCannotAct))
+	})
+
+	It("refuses when the live request now targets another Node", func() {
+		remediation := claimBoundRequest("aaaa")
+		reconciler, _ := newClaimReconciler(remediation, claimNode(), claimConfig(claimConfigUID, false))
+
+		// The gate reads the request live; change its target annotation
+		// behind the reconciler's back.
+		stored := &medik8sv1alpha1.StorageBasedRemediation{}
+		Expect(fakeClientGet(reconciler, stored, remediation)).To(Succeed())
+		stored.Annotations = map[string]string{commonannotations.NodeNameAnnotation: claimOtherNodeName}
+		Expect(reconciler.Client.Update(context.Background(), stored)).To(Succeed())
+
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, false)
+
+		Expect(gate(context.Background(), claimNode(), noderestrictions.Record{})).To(MatchError(errCannotAct))
+	})
+})
+
+// fakeClientGet reads an object through the reconciler's client.
+func fakeClientGet(
+	reconciler *SBRRemediationReconciler, into client.Object, of client.Object,
+) error {
+	return reconciler.Get(context.Background(), client.ObjectKeyFromObject(of), into)
+}

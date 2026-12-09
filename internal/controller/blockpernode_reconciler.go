@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/medik8s/common/pkg/annotations"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -24,15 +25,22 @@ import (
 
 // errNoActiveAssignment means the Node has no active configuration assignment:
 // the annotation is missing, unreadable, retiring, or recorded for another Node.
-// The request can take no new action.
+// The request can take no new action, but the state can change, so the request
+// is requeued.
 var errNoActiveAssignment = errors.New("the Node has no active configuration assignment")
 
 // errBindingMismatch means the request is bound to another Node or configuration.
-// The request can take no new action.
+// The request can take no new action, and the state cannot change back, so the
+// request is held quietly.
 var errBindingMismatch = errors.New("the request is bound to another Node or configuration")
 
 // errCannotAct means fresh reads show that the request can no longer change its Node.
 var errCannotAct = errors.New("the request cannot act")
+
+// errPeerNotYetDue means the write gate found a peer cordon delay that has not
+// passed under the configuration in effect at write time. The request is
+// requeued, not held: the delay can pass.
+var errPeerNotYetDue = errors.New("the peer cordon delay has not passed")
 
 // reasonPeerConfirmedCordon is the Accepted reason a peer writes after it
 // confirmed the cordon for an unaccepted request.
@@ -46,24 +54,17 @@ const reasonTargetConfirmedCordon = "TargetConfirmedCordon"
 // request for its Node is gone. Its deletion raises no event for the waiting request.
 const pendingRequestRecheck = 10 * time.Second
 
-// isActiveRequest reports whether the request is the one allowed to act for its
-// target Node. It considers every request for that Node in the cluster, in any
-// namespace, and reports false while an older one exists. A request that is
-// being deleted still counts as existing.
-func (r *SBRRemediationReconciler) isActiveRequest(ctx context.Context,
-	currentSbrCR *medik8sv1alpha1.StorageBasedRemediation) (bool, error) {
-	var all medik8sv1alpha1.StorageBasedRemediationList
-	if err := r.apiReader.List(ctx, &all); err != nil {
-		return false, fmt.Errorf("failed to list StorageBasedRemediation resources: %w", err)
-	}
-	nodeName := targetNodeName(currentSbrCR)
-	for i := range all.Items {
-		otherSbrCR := &all.Items[i]
-		if targetNodeName(otherSbrCR) == nodeName && isOlderRequest(otherSbrCR, currentSbrCR) {
-			return false, nil
-		}
-	}
-	return true, nil
+// cordonRepairRecheck is how often an accepted request re-verifies that its
+// cordon is still in place. The design restores a removed cordon while the
+// request is active and detect-only mode is disabled.
+const cordonRepairRecheck = 10 * time.Second
+
+// isNewerRequest reports whether other targets the same Node and is older than
+// current. A request that is being deleted still counts as existing: its
+// deletion completes through releaseBlockPerNode, and until then the design
+// keeps the ordering stable.
+func isNewerRequest(other, current *medik8sv1alpha1.StorageBasedRemediation) bool {
+	return targetNodeName(other) == targetNodeName(current) && isOlderRequest(other, current)
 }
 
 // isOlderRequest orders requests by creationTimestamp, then by UID.
@@ -72,6 +73,44 @@ func isOlderRequest(a, b *medik8sv1alpha1.StorageBasedRemediation) bool {
 		return a.CreationTimestamp.Before(&b.CreationTimestamp)
 	}
 	return a.UID < b.UID
+}
+
+// requestExistsBefore scans a request list for an older request of the same
+// Node. The list may come from the manager cache.
+func requestExistsBefore(
+	items []medik8sv1alpha1.StorageBasedRemediation, current *medik8sv1alpha1.StorageBasedRemediation,
+) bool {
+	for i := range items {
+		if isNewerRequest(&items[i], current) {
+			return true
+		}
+	}
+	return false
+}
+
+// isActiveRequest reports whether the request is the one allowed to act for its
+// target Node. It considers every request for that Node in the cluster, in any
+// namespace, against live data, so it is the check the write gate uses.
+func (r *SBRRemediationReconciler) isActiveRequest(ctx context.Context,
+	currentSbrCR *medik8sv1alpha1.StorageBasedRemediation) (bool, error) {
+	var all medik8sv1alpha1.StorageBasedRemediationList
+	if err := r.apiReader.List(ctx, &all); err != nil {
+		return false, fmt.Errorf("failed to list StorageBasedRemediation resources: %w", err)
+	}
+	return !requestExistsBefore(all.Items, currentSbrCR), nil
+}
+
+// isActiveRequestEarly is the scan before any write. It reads through the
+// reconciler's client, which the manager backs with its cache in production.
+// The cache can be one event behind, so a stale scan can only delay a claim:
+// the write gate repeats the check against live data before every Node write.
+func (r *SBRRemediationReconciler) isActiveRequestEarly(ctx context.Context,
+	currentSbrCR *medik8sv1alpha1.StorageBasedRemediation) (bool, error) {
+	var all medik8sv1alpha1.StorageBasedRemediationList
+	if err := r.List(ctx, &all); err != nil {
+		return false, fmt.Errorf("failed to list StorageBasedRemediation resources: %w", err)
+	}
+	return !requestExistsBefore(all.Items, currentSbrCR), nil
 }
 
 // SetBlockPerNode makes the reconciler handle requests in BlockPerNode mode.
@@ -83,41 +122,77 @@ func (r *SBRRemediationReconciler) SetBlockPerNode(apiReader client.Reader, node
 	r.nodeWriter = nodeWriter
 }
 
-// getActiveAssignedConfig returns the live Node and the configuration that is
-// actively assigned to it. The assignment comes from the Node's owner
-// annotation: a missing, unreadable, or retiring record, or one that names
-// another Node, gives errNoActiveAssignment.
-func (r *SBRRemediationReconciler) getActiveAssignedConfig(
-	ctx context.Context,
-	nodeName string) (*corev1.Node, *medik8sv1alpha1.StorageBasedRemediationConfig, error) {
+// liveNode returns the Node with the name, read live.
+func (r *SBRRemediationReconciler) liveNode(ctx context.Context, nodeName string) (*corev1.Node, error) {
 	node := &corev1.Node{}
 	if err := r.apiReader.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
-		return nil, nil, fmt.Errorf("failed to get node %s: %w", nodeName, err)
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: Node %q does not exist", errCannotAct, nodeName)
+		}
+		return nil, fmt.Errorf("failed to get node %s: %w", nodeName, err)
 	}
+	return node, nil
+}
+
+// assignedConfig returns the configuration that is actively assigned to the
+// Node. The assignment comes from the Node's owner annotation: a missing,
+// unreadable, or retiring record, or one that names another Node, gives
+// errNoActiveAssignment. A configuration whose deletion has started is not
+// actively assigned either.
+func (r *SBRRemediationReconciler) assignedConfig(
+	ctx context.Context, node *corev1.Node,
+) (*medik8sv1alpha1.StorageBasedRemediationConfig, error) {
 	value, found := node.Annotations[blockpernode.OwnerAnnotation]
 	if !found {
-		return nil, nil, fmt.Errorf("%w: Node %q has no assigned StorageBasedRemediationConfig annotation", errNoActiveAssignment, nodeName)
+		return nil, fmt.Errorf("%w: Node %q has no assignment annotation",
+			errNoActiveAssignment, node.Name)
 	}
 	owner, err := blockpernode.DecodeOwner(value)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: Node %q has invalid assigned StorageBasedRemediationConfig annotation: %v", errNoActiveAssignment, nodeName, err)
+		return nil, fmt.Errorf("%w: Node %q has an invalid assignment annotation: %v",
+			errNoActiveAssignment, node.Name, err)
 	}
 	if owner.NodeUID != node.UID {
-		return nil, nil, fmt.Errorf("%w: Node %q has UID %q, the assignment names %q",
-			errNoActiveAssignment, nodeName, node.UID, owner.NodeUID)
+		return nil, fmt.Errorf("%w: Node %q has UID %q, the assignment names %q",
+			errNoActiveAssignment, node.Name, node.UID, owner.NodeUID)
 	}
 	if owner.Phase != blockpernode.Active {
-		return nil, nil, fmt.Errorf("%w: Node %q assignment is %s", errNoActiveAssignment, nodeName, owner.Phase)
+		return nil, fmt.Errorf("%w: Node %q assignment is %s", errNoActiveAssignment, node.Name, owner.Phase)
 	}
 	config, err := r.configByUID(ctx, owner.ConfigUID)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return node, config, nil
+	if !config.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("%w: configuration %q is being deleted", errNoActiveAssignment, config.Name)
+	}
+	return config, nil
 }
 
-// bindRequest saves the Node UID and the configuration UID in the request status
-// on first observation. Afterwards it only confirms that they did not change.
+// ensureNodeUIDBound saves the live Node UID in the request status on first
+// observation. It runs before the assignment check, so a Node that is replaced
+// while it has no assignment cannot later be claimed by this request: the
+// design binds the Node UID on first observation. A saved UID that names
+// another Node is a permanent mismatch.
+func (r *SBRRemediationReconciler) ensureNodeUIDBound(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, nodeUID types.UID,
+) error {
+	return r.retryOnConflict(ctx, remediation, func() error {
+		status := &remediation.Status
+		if status.NodeUID != "" && status.NodeUID != nodeUID {
+			return fmt.Errorf("%w: saved Node UID %q, live Node UID %q", errBindingMismatch, status.NodeUID, nodeUID)
+		}
+		if status.NodeUID == nodeUID {
+			return nil
+		}
+		patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		status.NodeUID = nodeUID
+		return r.Status().Patch(ctx, remediation, patch)
+	})
+}
+
+// bindRequest saves the configuration UID in the request status when the
+// request is bound to that configuration. The Node UID must already be saved.
 // A conflict is retried against fresh data.
 func (r *SBRRemediationReconciler) bindRequest(
 	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, nodeUID, configUID types.UID,
@@ -171,8 +246,12 @@ func (r *SBRRemediationReconciler) configByUID(
 
 // canAct returns the check that runs before every write to the Node. It matches
 // noderestrictions.Eligible, so the Writer runs it again after every read of the
-// Node, including after a conflict.
-func (r *SBRRemediationReconciler) canAct(key types.NamespacedName, crUID types.UID) noderestrictions.Eligible {
+// Node, including after a conflict. A peer carries peerCordonDelay: its deadline
+// is re-checked with the configuration in effect at write time, so a delay that
+// increased after the reconcile started still holds the peer.
+func (r *SBRRemediationReconciler) canAct(
+	key types.NamespacedName, crUID types.UID, peer bool,
+) noderestrictions.Eligible {
 	return func(ctx context.Context, node *corev1.Node, _ noderestrictions.Record) error {
 		current := &medik8sv1alpha1.StorageBasedRemediation{}
 		if err := r.apiReader.Get(ctx, key, current); err != nil {
@@ -190,6 +269,10 @@ func (r *SBRRemediationReconciler) canAct(key types.NamespacedName, crUID types.
 		if !controllerutil.ContainsFinalizer(current, SBRRemediationFinalizer) {
 			return fmt.Errorf("%w: request %s has no finalizer", errCannotAct, key)
 		}
+		if targetNodeName(current) != node.Name {
+			return fmt.Errorf("%w: request %s now targets Node %q, not %q",
+				errCannotAct, key, targetNodeName(current), node.Name)
+		}
 		if current.Status.NodeUID != node.UID {
 			return fmt.Errorf("%w: request %s is bound to Node UID %q, not %q",
 				errCannotAct, key, current.Status.NodeUID, node.UID)
@@ -205,8 +288,16 @@ func (r *SBRRemediationReconciler) canAct(key types.NamespacedName, crUID types.
 		if err != nil {
 			return err
 		}
+		if !config.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("%w: configuration %q is being deleted", errCannotAct, config.Name)
+		}
 		if config.Spec.GetDetectOnlyMode() {
 			return fmt.Errorf("%w: configuration %q is in detect-only mode", errCannotAct, config.Name)
+		}
+		if peer {
+			if wait := time.Until(current.CreationTimestamp.Add(config.Spec.GetPeerCordonDelay())); wait > 0 {
+				return fmt.Errorf("%w: %s left under configuration %q", errPeerNotYetDue, wait, config.Name)
+			}
 		}
 
 		active, err := r.isActiveRequest(ctx, current)
@@ -220,24 +311,40 @@ func (r *SBRRemediationReconciler) canAct(key types.NamespacedName, crUID types.
 	}
 }
 
+// canRelease returns the check that runs before a release write. Unlike canAct
+// it allows a deleting request: release is the path that lets deletion finish.
+// The request must still exist and must not have been replaced.
+func (r *SBRRemediationReconciler) canRelease(key types.NamespacedName, crUID types.UID) noderestrictions.Eligible {
+	return func(ctx context.Context, _ *corev1.Node, _ noderestrictions.Record) error {
+		current := &medik8sv1alpha1.StorageBasedRemediation{}
+		if err := r.apiReader.Get(ctx, key, current); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("%w: request %s no longer exists", errCannotAct, key)
+			}
+			return fmt.Errorf("get request %s: %w", key, err)
+		}
+		if current.UID != crUID {
+			return fmt.Errorf("%w: request %s was replaced", errCannotAct, key)
+		}
+		return nil
+	}
+}
+
 // peerCordonAndAccept cordons the target Node and accepts the request, once peerCordonDelay
 // has passed since the request was created and no one accepted it yet. It returns
-// how long to wait when the delay has not passed.
+// how long to wait when the delay has not passed. The write gate re-checks the
+// deadline with the configuration in effect at write time.
 func (r *SBRRemediationReconciler) peerCordonAndAccept(
 	ctx context.Context,
 	remediation *medik8sv1alpha1.StorageBasedRemediation,
 	config *medik8sv1alpha1.StorageBasedRemediationConfig,
 ) (time.Duration, error) {
-	if meta.IsStatusConditionTrue(remediation.Status.Conditions,
-		string(medik8sv1alpha1.SBRRemediationConditionAccepted)) {
-		return 0, nil
-	}
 	due := remediation.CreationTimestamp.Add(config.Spec.GetPeerCordonDelay())
 	if wait := time.Until(due); wait > 0 {
 		return wait, nil
 	}
 	return 0, r.cordonAndAccept(ctx, remediation, reasonPeerConfirmedCordon,
-		"A peer confirmed the cordon of the target Node")
+		"A peer confirmed the cordon of the target Node", true)
 }
 
 // targetNodeName returns the name of the Node that the request targets: the NHC
@@ -258,29 +365,48 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 
 	nodeName := targetNodeName(remediation)
 
-	// A deleting request acquires nothing. Releasing its restrictions is SAF-07.
+	// A deleting request releases the restrictions it owns and lets its
+	// deletion finish. Restrictions owned by another request are not touched.
 	if !remediation.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return r.releaseBlockPerNode(ctx, remediation)
 	}
 
-	node, config, err := r.getActiveAssignedConfig(ctx, nodeName)
+	// Bind the request to the live Node UID on first observation, before any
+	// assignment check: a Node that is replaced while it has no assignment
+	// must not be claimed later by this request.
+	node, err := r.liveNode(ctx, nodeName)
+	if err != nil {
+		if errors.Is(err, errCannotAct) {
+			logger.Info("Holding the request", "reason", err.Error())
+			return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if err := r.ensureNodeUIDBound(ctx, remediation, node.UID); err != nil {
+		if errors.Is(err, errBindingMismatch) {
+			logger.Info("Holding the request", "reason", err.Error())
+			return ctrl.Result{}, nil
+		}
+		return requeueOnConflict(err)
+	}
+
+	config, err := r.assignedConfig(ctx, node)
 	if errors.Is(err, errNoActiveAssignment) {
 		logger.Info("Holding the request", "reason", err.Error())
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
 	if err := r.bindRequest(ctx, remediation, node.UID, config.UID); err != nil {
 		if errors.Is(err, errBindingMismatch) {
 			logger.Info("Holding the request", "reason", err.Error())
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		return requeueOnConflict(err)
 	}
 
-	active, err := r.isActiveRequest(ctx, remediation)
+	active, err := r.isActiveRequestEarly(ctx, remediation)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -307,16 +433,76 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 		wait, err = r.peerCordonAndAccept(ctx, remediation, config)
 	}
 	// errCannotAct comes from canAct, returned unchanged by the Writer: fresh reads
-	// show the request cannot act now. That is a normal outcome, not a failure, so
-	// hold the request quietly instead of returning an error with backoff.
+	// show the request cannot act now. That is a normal outcome, not a failure.
+	// The state that produced it can change, so the request is requeued instead
+	// of waiting for an event that may never come.
 	if errors.Is(err, errCannotAct) {
 		logger.Info("Holding the request", "reason", err.Error())
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	}
+	if errors.Is(err, errPeerNotYetDue) {
+		logger.Info("Holding the request", "reason", err.Error())
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 	}
 	if err != nil {
 		return requeueOnConflict(err)
 	}
-	return ctrl.Result{RequeueAfter: wait}, nil
+	if wait > 0 {
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+	// The request is accepted. Keep verifying that its cordon stays: the
+	// design restores a cordon that was removed while the request is active.
+	return ctrl.Result{RequeueAfter: cordonRepairRecheck}, nil
+}
+
+// releaseBlockPerNode releases the restrictions that the deleting request owns
+// and removes the finalizer, so the deletion can finish. The Writer releases
+// only restrictions whose owner is this request, so a release that arrives late
+// cannot remove what a newer request owns. The request keeps counting as the
+// older one until it is gone, which the completed deletion bounds.
+func (r *SBRRemediationReconciler) releaseBlockPerNode(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
+) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(remediation, SBRRemediationFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	nodeName := targetNodeName(remediation)
+	if nodeUID := remediation.Status.NodeUID; nodeUID != "" {
+		check := r.canRelease(client.ObjectKeyFromObject(remediation), remediation.UID)
+		if err := r.nodeWriter.Release(ctx, nodeName, nodeUID, remediation.UID, check); err != nil {
+			switch {
+			case apierrors.IsNotFound(err), errors.Is(err, noderestrictions.ErrNodeReplaced):
+				// The Node is gone or was replaced: nothing of this
+				// request's Node remains to release.
+			case apierrors.IsConflict(err):
+				// The Writer exhausted its own retries. Keep the conflict
+				// out of the request-write retry loop and let the
+				// reconcile queue back off.
+				return ctrl.Result{}, fmt.Errorf("release Node %q: %v", nodeName, err)
+			default:
+				return ctrl.Result{}, fmt.Errorf("release Node %q: %w", nodeName, err)
+			}
+		}
+	}
+	if err := r.removeRequestFinalizer(ctx, remediation); err != nil {
+		return requeueOnConflict(err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// removeRequestFinalizer removes the SBR finalizer, which lets the deletion
+// finish. A conflict is retried against fresh data.
+func (r *SBRRemediationReconciler) removeRequestFinalizer(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
+) error {
+	return r.retryOnConflict(ctx, remediation, func() error {
+		if !controllerutil.ContainsFinalizer(remediation, SBRRemediationFinalizer) {
+			return nil
+		}
+		patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		controllerutil.RemoveFinalizer(remediation, SBRRemediationFinalizer)
+		return r.Patch(ctx, remediation, patch)
+	})
 }
 
 // selfCordonAndAccept cordons the agent's own Node and accepts its active request
@@ -325,37 +511,44 @@ func (r *SBRRemediationReconciler) selfCordonAndAccept(
 	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
 ) error {
 	return r.cordonAndAccept(ctx, remediation, reasonTargetConfirmedCordon,
-		"The target confirmed the cordon of its own Node")
+		"The target confirmed the cordon of its own Node", false)
 }
 
 // cordonAndAccept cordons the target Node, confirms the cordon on the live Node,
 // and sets Accepted=True with the reason. An existing acceptance keeps its reason
-// and timestamp. A conflict is retried against fresh data.
+// and timestamp, but its cordon is still verified and repaired. A conflict is
+// retried against fresh data.
 func (r *SBRRemediationReconciler) cordonAndAccept(
-	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, reason, message string,
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, reason, message string, peer bool,
 ) error {
 	return r.retryOnConflict(ctx, remediation, func() error {
-		return r.cordonAndAcceptOnce(ctx, remediation, reason, message)
+		return r.cordonAndAcceptOnce(ctx, remediation, reason, message, peer)
 	})
 }
 
 // cordonAndAcceptOnce is one attempt of cordonAndAccept. The cordon goes through
 // the Writer, which runs canAct before it writes, so the owner is recorded in the
-// same Node update. Acceptance follows only after a live read confirms the Node
-// is unschedulable and canAct passes again.
+// same Node update. An already-cordoned Node keeps its cordon and its owner; a
+// cordon that was removed is applied again, which restores a restriction the
+// design requires while the request is active. Acceptance follows only after a
+// live read confirms the Node is unschedulable and canAct passes again, and an
+// existing acceptance is not patched again.
 func (r *SBRRemediationReconciler) cordonAndAcceptOnce(
-	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, reason, message string,
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, reason, message string, peer bool,
 ) error {
 	accepted := string(medik8sv1alpha1.SBRRemediationConditionAccepted)
-	if meta.IsStatusConditionTrue(remediation.Status.Conditions, accepted) {
-		return nil
-	}
 
 	key := client.ObjectKeyFromObject(remediation)
-	check := r.canAct(key, remediation.UID)
+	check := r.canAct(key, remediation.UID, peer)
 	nodeName := targetNodeName(remediation)
 
 	if err := r.nodeWriter.Cordon(ctx, nodeName, remediation.Status.NodeUID, remediation.UID, check); err != nil {
+		if apierrors.IsConflict(err) {
+			// The Writer exhausted its own retries. Keep the conflict out of
+			// the request-write retry loop: return it detached, so the
+			// reconcile queue backs off instead of multiplying Node attempts.
+			return fmt.Errorf("cordon Node %q: %v", nodeName, err)
+		}
 		return fmt.Errorf("cordon Node %q: %w", nodeName, err)
 	}
 
@@ -369,6 +562,11 @@ func (r *SBRRemediationReconciler) cordonAndAcceptOnce(
 	}
 	if err := check(ctx, node, noderestrictions.Record{}); err != nil {
 		return err
+	}
+	if meta.IsStatusConditionTrue(remediation.Status.Conditions, accepted) {
+		// The cordon above already verified or repaired the restriction; the
+		// existing acceptance keeps its reason and timestamp.
+		return nil
 	}
 
 	patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
@@ -397,7 +595,9 @@ const requestWriteAttempts = 3
 
 // retryOnConflict runs write. After a conflict it reads the request again from
 // the API server and runs write again, up to requestWriteAttempts times. Every
-// run starts from fresh data, so it repeats all of its checks.
+// run starts from fresh data, so it repeats all of its checks. A Node-write
+// conflict is returned detached by the callers, so it does not multiply Node
+// attempts in this loop.
 func (r *SBRRemediationReconciler) retryOnConflict(
 	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, write func() error,
 ) error {

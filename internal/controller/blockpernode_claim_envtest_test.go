@@ -698,10 +698,8 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			}
 			group.Wait()
 
-			for _, err := range errs {
-				if err != nil {
-					Expect(apierrors.IsConflict(err)).To(BeFalse(), "a conflict must be retried, not returned stale")
-				}
+			for index, err := range errs {
+				Expect(err).NotTo(HaveOccurred(), "actor %d failed", index)
 			}
 
 			condition := envClaimAccepted(remediation)
@@ -738,13 +736,13 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		})
 
 		It("records the reason and the message it was given", func() {
-			fixture := envClaimSetup(time.Hour, false)
+			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			envClaimPrepare(remediation, fixture.node.UID, fixture.config.UID)
 			target := envClaimReconciler(fixture, fixture.node.Name, true)
 
 			Expect(target.cordonAndAccept(
-				ctx, envClaimLiveRequest(remediation), envClaimPeerReason, "cordon confirmed by a peer",
+				ctx, envClaimLiveRequest(remediation), envClaimPeerReason, "cordon confirmed by a peer", true,
 			)).To(Succeed())
 
 			condition := envClaimAccepted(remediation)
@@ -794,11 +792,141 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			envClaimPrepare(remediation, types.UID("00000000-0000-4000-8000-000000000000"), fixture.config.UID)
 			target := envClaimReconciler(fixture, fixture.node.Name, true)
 
-			Expect(target.cordonAndAccept(ctx, envClaimLiveRequest(remediation), envClaimTargetReason, "")).
+			Expect(target.cordonAndAccept(ctx, envClaimLiveRequest(remediation), envClaimTargetReason, "", false)).
 				NotTo(Succeed())
 
 			Expect(envClaimLiveNode(fixture.node.Name).Spec.Unschedulable).To(BeFalse())
 			Expect(envClaimAccepted(remediation)).To(BeNil())
+		})
+	})
+
+	Describe("a request that owns its Node's cordon", func() {
+		// envClaimOwned drives one request to acceptance, so its cordon is
+		// owned and recorded, and holds the request with a test finalizer so
+		// deletion can be observed before the object goes.
+		envClaimOwned := func(delay time.Duration) (
+			*envClaimFixture, *medik8sv1alpha1.StorageBasedRemediation, *SBRRemediationReconciler,
+		) {
+			fixture := envClaimSetup(delay, false)
+			remediation := envClaimRequest(fixture, fixture.namespace)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			Expect(envClaimDrive(reconciler, remediation)).To(Succeed())
+			Expect(envClaimAccepted(remediation)).NotTo(BeNil())
+			Expect(envClaimLiveNode(fixture.node.Name).Spec.Unschedulable).To(BeTrue())
+
+			live := envClaimLiveRequest(remediation)
+			live.Finalizers = append(live.Finalizers, "test.medik8s.io/hold")
+			Expect(k8sClient.Update(ctx, live)).To(Succeed())
+			return fixture, remediation, reconciler
+		}
+
+		envClaimReleaseHold := func(remediation *medik8sv1alpha1.StorageBasedRemediation) {
+			live := envClaimLiveRequest(remediation)
+			live.Finalizers = nil
+			Expect(k8sClient.Update(ctx, live)).To(Succeed())
+		}
+
+		It("releases the cordon it owns and removes its finalizer when deleted", func() {
+			_, remediation, reconciler := envClaimOwned(time.Millisecond)
+
+			Expect(k8sClient.Delete(ctx, envClaimLiveRequest(remediation))).To(Succeed())
+
+			_, err := reconciler.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
+			Expect(err).NotTo(HaveOccurred())
+
+			// The SBR finalizer is gone, so the deletion can finish once the
+			// test hold is released; the cordon the request owned is gone.
+			Expect(envClaimLiveRequest(remediation).Finalizers).NotTo(ContainElement(SBRRemediationFinalizer))
+			node := envClaimLiveNode(remediation.Name)
+			Expect(node.Spec.Unschedulable).To(BeFalse())
+			Expect(envClaimOwnerRecord(node).CordonOwnerUID).To(BeEmpty())
+
+			envClaimReleaseHold(remediation)
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(remediation),
+					&medik8sv1alpha1.StorageBasedRemediation{})
+				return apierrors.IsNotFound(err)
+			}, time.Second*10, time.Millisecond*100).Should(BeTrue())
+		})
+
+		It("leaves a cordon owned by another request in place", func() {
+			fixture, remediation, reconciler := envClaimOwned(time.Millisecond)
+
+			// Another request owns the cordon now.
+			node := envClaimLiveNode(fixture.node.Name)
+			record := envClaimOwnerRecord(node)
+			record.CordonOwnerUID = types.UID("00000000-0000-4000-8000-000000000000")
+			encoded, err := record.Encode()
+			Expect(err).NotTo(HaveOccurred())
+			node.Annotations[noderestrictions.AnnotationKey] = encoded
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+			Expect(k8sClient.Delete(ctx, envClaimLiveRequest(remediation))).To(Succeed())
+			_, err = reconciler.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(envClaimLiveRequest(remediation).Finalizers).NotTo(ContainElement(SBRRemediationFinalizer))
+			node = envClaimLiveNode(fixture.node.Name)
+			Expect(node.Spec.Unschedulable).To(BeTrue(), "a cordon owned by another request must stay")
+			Expect(envClaimOwnerRecord(node).CordonOwnerUID).To(Equal(types.UID("00000000-0000-4000-8000-000000000000")))
+
+			envClaimReleaseHold(remediation)
+		})
+
+		It("unblocks a newer request that waited behind the deleting one", func() {
+			fixture, older, olderReconciler := envClaimOwned(time.Millisecond)
+
+			time.Sleep(1100 * time.Millisecond)
+			newer := envClaimRequest(fixture, envClaimNamespace())
+			newerReconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+
+			_, err := newerReconciler.reconcileBlockPerNode(ctx, envClaimLiveRequest(newer))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envClaimLiveRequest(newer).Finalizers).NotTo(ContainElement(SBRRemediationFinalizer))
+
+			// The older request is deleted and releases its cordon, so its
+			// deletion finishes and the newer request can claim.
+			Expect(k8sClient.Delete(ctx, envClaimLiveRequest(older))).To(Succeed())
+			_, err = olderReconciler.reconcileBlockPerNode(ctx, envClaimLiveRequest(older))
+			Expect(err).NotTo(HaveOccurred())
+			envClaimReleaseHold(older)
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(older),
+					&medik8sv1alpha1.StorageBasedRemediation{})
+				return apierrors.IsNotFound(err)
+			}, time.Second*10, time.Millisecond*100).Should(BeTrue())
+
+			Expect(envClaimDrive(newerReconciler, newer)).To(Succeed())
+			Expect(envClaimAccepted(newer)).NotTo(BeNil())
+			node := envClaimLiveNode(fixture.node.Name)
+			Expect(node.Spec.Unschedulable).To(BeTrue())
+			Expect(envClaimOwnerRecord(node).CordonOwnerUID).To(Equal(envClaimLiveRequest(newer).UID))
+		})
+	})
+
+	Describe("a cordon that was removed after acceptance", func() {
+		It("is restored without touching the existing acceptance", func() {
+			fixture := envClaimSetup(time.Millisecond, false)
+			remediation := envClaimRequest(fixture, fixture.namespace)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			Expect(envClaimDrive(reconciler, remediation)).To(Succeed())
+
+			accepted := envClaimAccepted(remediation)
+			Expect(accepted).NotTo(BeNil())
+
+			// Someone removes the cordon while the request is active.
+			live := envClaimLiveNode(fixture.node.Name)
+			live.Spec.Unschedulable = false
+			Expect(k8sClient.Update(ctx, live)).To(Succeed())
+
+			Expect(envClaimDrive(reconciler, remediation)).To(Succeed())
+
+			node := envClaimLiveNode(fixture.node.Name)
+			Expect(node.Spec.Unschedulable).To(BeTrue(), "an active request must restore its cordon")
+			Expect(envClaimOwnerRecord(node).CordonOwnerUID).To(Equal(envClaimLiveRequest(remediation).UID))
+			restored := envClaimAccepted(remediation)
+			Expect(restored.Reason).To(Equal(accepted.Reason))
+			Expect(restored.LastTransitionTime).To(Equal(accepted.LastTransitionTime))
 		})
 	})
 
