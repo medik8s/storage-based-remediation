@@ -166,6 +166,14 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
 
 #### Storage mode and duration API
 
+In BlockPerNode, the controller checks the selected StorageClass during initial setup.
+The class must exist and use a dynamic provisioner.
+The controller logs a warning for Immediate binding with nonempty `allowedTopologies` and accepts that combination.
+The controller reuses successful setup for the same class and checks again when the class identity changes.
+If the API cannot read the class, the controller logs the error and can continue with the saved setup result.
+If the API confirms that the class is absent, the controller waits before it creates or updates producers and assignments.
+These checks do not establish backend capabilities.
+
 `StorageBasedRemediationConfig.spec.sharedStorageVolumeMode` accepts `Filesystem`, `Block`, and `BlockPerNode`.
 Omission selects Filesystem. Block and BlockPerNode require a nonempty `spec.sharedStorageClass`.
 BlockPerNode is an SBR mode. Its Kubernetes claims use `spec.volumeMode: Block`.
@@ -340,6 +348,37 @@ The operator reports status via a standard Kubernetes `conditions` array. Inspec
 ```bash
 kubectl get storagebasedremediationconfig <name> -n <namespace> -o yaml
 ```
+
+
+For BlockPerNode, `status.storageValidation.concurrentReadable` records one successful remote raw read for the selected StorageClass in this cluster.
+One watcher on another Node can establish this result with one probe.
+The optional `storageClassName` and `storageClassUID` fields bind the result to that class object.
+An absent Boolean means that the controller has no accepted result for the bound class.
+A false Boolean records a verified failed attempt before success.
+A failed attempt does not establish that the backend cannot support BlockPerNode.
+
+The controller retains true across watcher replacement, assignment changes, later failures, outages, and controller restart.
+A configuration generation change or a larger Node selection does not require another read.
+A known class name change or class UID change clears the earlier result.
+A failed lookup for the same class name preserves the historical result.
+The controller logs current StorageClass lookup errors.
+An unbound legacy Boolean cannot certify a class.
+
+After success, `probedNodeCount` equals one.
+`lastProbeTime` records the accepted attempt completion time.
+Ordinary Pod Ready, PVC binding, and agent health cannot establish raw read success.
+A completed raw read can qualify even if heartbeat decoding then fails.
+The result does not report current heartbeat health, representative workload storage, or backend qualification.
+It grants no runtime permission and requires no storage qualification gate.
+
+The controller consumes the `SBRStorageReadValidated` custom condition on an owned watcher Pod.
+That condition does not change operational Pod Ready.
+RHWA-2171 and RHWA-2172 must supply the target metadata, scoped permissions, and raw-read condition producer.
+Until those changes arrive, the controller can report pending validation.
+
+Use the operator logs to diagnose StorageClass errors, probe claim failures, and device attachment.
+When the controller cannot confirm attachment, it logs matching volume failure Events for the current agent Pod.
+Use `SBRStorageUnhealthy` on the target Nodes to check current storage health.
 
 #### Condition Types
 

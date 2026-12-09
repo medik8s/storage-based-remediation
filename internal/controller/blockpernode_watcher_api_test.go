@@ -103,6 +103,9 @@ func TestWatcherReconcileWithAPIDefaultsKeepsStoredTemplate(t *testing.T) {
 	if err := c.Create(ctx, csi); err != nil {
 		t.Fatalf("create host CSINode: %v", err)
 	}
+	if err := c.Create(ctx, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: config.Spec.SharedStorageClass}, Provisioner: "driver.example.test"}); err != nil {
+		t.Fatal(err)
+	}
 	counted := &watcherWorkloadClient{Client: c}
 	r := &StorageBasedRemediationConfigReconciler{Client: counted, APIReader: c, Scheme: scheme}
 	reconcile := func() {
@@ -358,7 +361,7 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+		if _, err := r.cleanupWatcherConfiguration(ctx, config, true, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -386,7 +389,7 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 	if err := c.Status().Update(ctx, config); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+	if _, err := r.cleanupWatcherConfiguration(ctx, config, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, legacyKey, &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
@@ -428,7 +431,7 @@ func TestWatcherCleanupPreservesLegacyRecordsWithAPIServer(t *testing.T) {
 			if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+			if _, err := r.cleanupWatcherConfiguration(ctx, config, true, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(config), &api.StorageBasedRemediationConfig{}); !apierrors.IsNotFound(err) {

@@ -275,7 +275,7 @@ func TestWatcherSCCBindingIsOwnedAndRemovedSeparately(t *testing.T) {
 	if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+	if _, err := r.cleanupWatcherConfiguration(ctx, config, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Get(ctx, key, binding); !apierrors.IsNotFound(err) {

@@ -397,6 +397,10 @@ spec:
                   StorageValidation caches the result of the storage validation checks (StorageClass RWX
                   check and the concurrent write check).
                 properties:
+                  concurrentReadable:
+                    description: ConcurrentReadable records one remote raw read for
+                      the bound StorageClass. It does not report current storage health.
+                    type: boolean
                   concurrentWriteable:
                     description: |-
                       ConcurrentWriteable records whether every node was confirmed able to write to the real
@@ -412,10 +416,18 @@ spec:
                     type: string
                   probedNodeCount:
                     description: |-
-                      ProbedNodeCount is the node count when ConcurrentWriteable was last confirmed. If the node
-                      count grows past this, the check must run again.
+                      ProbedNodeCount is one after successful BlockPerNode read validation. In shared modes, it
+                      records the confirmed writer count. More shared writers require another write check.
                     format: int32
                     type: integer
+                  storageClassName:
+                    description: StorageClassName identifies the class used for remote
+                      read validation.
+                    type: string
+                  storageClassUID:
+                    description: StorageClassUID identifies the class object used
+                      for remote read validation.
+                    type: string
                 type: object
             type: object
         type: object

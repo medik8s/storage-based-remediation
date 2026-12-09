@@ -5,12 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/go-logr/logr"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -400,7 +404,16 @@ func (r *StorageBasedRemediationConfigReconciler) ensurePerNodePermissions(ctx c
 	return err
 }
 
-func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx context.Context, config *api.StorageBasedRemediationConfig, image string) (ctrl.Result, error) {
+func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx context.Context, config *api.StorageBasedRemediationConfig, image string) (out ctrl.Result, reconcileErr error) {
+	checkStorage := sync.OnceValues(func() (*storagev1.StorageClass, error) {
+		return r.checkBlockPerNodeStorage(ctx, config)
+	})
+	defer func() {
+		class, storageErr := checkStorage()
+		if err := r.writeConcurrentReadable(ctx, config, class, storageErr); err != nil {
+			reconcileErr = errors.Join(reconcileErr, err)
+		}
+	}()
 	result := newStructuralResult()
 	requeue := ctrl.Result{RequeueAfter: 30 * time.Second}
 	var nodes corev1.NodeList
@@ -437,8 +450,12 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 			}
 		}
 		if needsCleanup {
-			cleanup, err := r.cleanupWatcherConfiguration(ctx, config, false)
+			cleanup, err := r.cleanupWatcherConfiguration(ctx, config, false, func() bool {
+				_, err := checkStorage()
+				return err != nil
+			})
 			if err != nil {
+				result.unavailable = true
 				_ = r.writeWatcherStatus(ctx, config, result)
 				return cleanup, err
 			}
@@ -448,6 +465,15 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	if retirementInventoryPending(config.Status.Retirement) {
 		result.failures["RetirementPending"] = true
 		return requeue, r.writeWatcherStatus(ctx, config, result)
+	}
+	class, storageErr := checkStorage()
+	if storageErr != nil {
+		result.unavailable = true
+		var producerErr error
+		if len(retiring) != 0 {
+			producerErr = r.restrictRetiringAgentPlacements(ctx, config, targets)
+		}
+		return requeue, errors.Join(producerErr, r.writeWatcherStatus(ctx, config, result))
 	}
 	active, err := soleBlockPerNodeConfig(ctx, r.liveReader())
 	if err != nil {
@@ -461,6 +487,12 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	}
 	if controllerutil.AddFinalizer(config, StorageBasedRemediationConfigFinalizerName) {
 		return ctrl.Result{Requeue: true}, r.Update(ctx, config)
+	}
+	if image == "" {
+		image, err = r.getAgentImage(ctrl.LoggerFrom(ctx))
+		if err != nil {
+			return requeue, err
+		}
 	}
 	groups, _ := watcherGroups(config, targets)
 	result.groups = len(groups)
@@ -490,7 +522,11 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 	if err := r.ensureWatcherPermissions(ctx, config); err != nil {
 		return requeue, err
 	}
-	actual, producerErr := r.ensureAgentDaemonSet(ctx, config, image)
+	classUID := validatedStorageClassUID(config)
+	if class != nil {
+		classUID = class.UID
+	}
+	actual, producerErr := r.ensureAgentDaemonSetForClass(ctx, config, image, classUID)
 	discoveryErr := producerErr
 	if producerErr != nil {
 		result.unavailable = true
@@ -527,7 +563,12 @@ func (r *StorageBasedRemediationConfigReconciler) reconcileBlockPerNode(ctx cont
 
 // An externally managed producer with the configuration UID can supply probes during migration.
 func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSet(ctx context.Context, config *api.StorageBasedRemediationConfig, image string) (*appsv1.DaemonSet, error) {
+	return r.ensureAgentDaemonSetForClass(ctx, config, image, "")
+}
+
+func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSetForClass(ctx context.Context, config *api.StorageBasedRemediationConfig, image string, classUID types.UID) (*appsv1.DaemonSet, error) {
 	desired := r.buildDaemonSet(config, image)
+	setProbeClassMarker(desired, classUID)
 	actual := &appsv1.DaemonSet{}
 	err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(desired), actual)
 	missing := apierrors.IsNotFound(err)
@@ -557,7 +598,10 @@ func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSet(ctx conte
 			return actual, nil
 		}
 		// The API defaults the Pod template. Compare the fields the controller specifies before updating it.
-		if apiequality.Semantic.DeepDerivative(desired.Spec, actual.Spec) &&
+		comparisonDesired, comparisonActual := desired.DeepCopy(), actual.DeepCopy()
+		setProbeClassMarker(comparisonDesired, "")
+		setProbeClassMarker(comparisonActual, "")
+		if apiequality.Semantic.DeepDerivative(comparisonDesired.Spec, comparisonActual.Spec) &&
 			apiequality.Semantic.DeepEqual(desired.Spec.Template.Spec.NodeSelector, actual.Spec.Template.Spec.NodeSelector) &&
 			slices.Equal(desired.Spec.Template.Spec.Containers[0].Args, actual.Spec.Template.Spec.Containers[0].Args) {
 			return actual, nil
@@ -570,6 +614,100 @@ func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSet(ctx conte
 		return nil, err
 	}
 	return actual, nil
+}
+
+// Storage rejection permits only placement restrictions needed for existing retirement.
+// OnDelete preserves retained Pods while the DaemonSet removes excluded Pods.
+func (r *StorageBasedRemediationConfigReconciler) restrictRetiringAgentPlacements(ctx context.Context, config *api.StorageBasedRemediationConfig, targets []corev1.Node) error {
+	if retirement := config.Status.Retirement; retirement != nil && retirement.Phase != blockpernode.Released {
+		return nil
+	}
+	daemon := &appsv1.DaemonSet{}
+	if err := r.liveReader().Get(ctx, client.ObjectKey{Namespace: config.Namespace, Name: "sbr-agent-" + config.Name}, daemon); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if daemon.DeletionTimestamp != nil || !managedProbeDaemonSet(config, daemon) {
+		return nil
+	}
+	active := map[string]*corev1.Node{}
+	for i := range targets {
+		owner, err := blockpernode.DecodeOwner(targets[i].Annotations[blockpernode.OwnerAnnotation])
+		if err != nil || owner.ConfigUID != config.UID || owner.NodeUID != targets[i].UID || owner.Phase != blockpernode.Active {
+			continue
+		}
+		node, err := r.liveAssignmentNode(ctx, config, &targets[i])
+		if err != nil {
+			return err
+		}
+		active[node.Name] = node
+	}
+	var pods corev1.PodList
+	if err := r.liveReader().List(ctx, &pods, client.InNamespace(config.Namespace)); err != nil {
+		return err
+	}
+	var names []string
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		node := active[pod.Spec.NodeName]
+		if node != nil && pod.UID != "" && pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed &&
+			ownedBy(pod, daemon.UID) && !pod.CreationTimestamp.Before(&node.CreationTimestamp) {
+			names = append(names, node.Name)
+		}
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	before := daemon.DeepCopy()
+	spec := &daemon.Spec.Template.Spec
+	if spec.Affinity == nil {
+		spec.Affinity = &corev1.Affinity{}
+	}
+	if spec.Affinity.NodeAffinity == nil {
+		spec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	required := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	unrestricted := required == nil
+	if unrestricted {
+		required = &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{}}}
+		spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = required
+	}
+	if len(names) == 0 {
+		required.NodeSelectorTerms = []corev1.NodeSelectorTerm{{}}
+	} else {
+		var terms []corev1.NodeSelectorTerm
+		for _, original := range required.NodeSelectorTerms {
+			// An empty term matches no Nodes. Adding a requirement would broaden it.
+			if !unrestricted && len(original.MatchExpressions)+len(original.MatchFields) == 0 {
+				terms = append(terms, original)
+				continue
+			}
+			for _, name := range names {
+				compatible, restricted := true, false
+				for _, field := range original.MatchFields {
+					if field.Key == "metadata.name" && field.Operator == corev1.NodeSelectorOpIn {
+						compatible = compatible && len(field.Values) == 1 && field.Values[0] == name
+						restricted = true
+					}
+				}
+				if !compatible {
+					continue
+				}
+				term := original.DeepCopy()
+				if !restricted {
+					term.MatchFields = append(term.MatchFields, corev1.NodeSelectorRequirement{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{name}})
+				}
+				terms = append(terms, *term)
+			}
+		}
+		if len(terms) == 0 {
+			terms = []corev1.NodeSelectorTerm{{}}
+		}
+		required.NodeSelectorTerms = terms
+	}
+	if apiequality.Semantic.DeepEqual(before.Spec, daemon.Spec) {
+		return nil
+	}
+	daemon.Spec.UpdateStrategy = appsv1.DaemonSetUpdateStrategy{Type: appsv1.OnDeleteDaemonSetStrategyType}
+	return r.Update(ctx, daemon)
 }
 
 func managedProbeDaemonSet(config *api.StorageBasedRemediationConfig, daemon *appsv1.DaemonSet) bool {
@@ -590,6 +728,7 @@ func (r *StorageBasedRemediationConfigReconciler) discoverProbe(ctx context.Cont
 	if daemon == nil {
 		return nil, nil, nil, nil
 	}
+	logger := ctrl.LoggerFrom(ctx).WithValues("configuration", client.ObjectKeyFromObject(config), "node", node.Name)
 	var pods corev1.PodList
 	if err := r.liveReader().List(ctx, &pods, client.InNamespace(config.Namespace), client.MatchingFields{"spec.nodeName": node.Name}); err != nil {
 		return nil, nil, nil, err
@@ -602,9 +741,11 @@ func (r *StorageBasedRemediationConfigReconciler) discoverProbe(ctx context.Cont
 		}
 	}
 	if len(candidates) != 1 {
+		logger.V(1).Info("No unique agent Pod for the BlockPerNode probe", "agentPods", len(candidates))
 		return nil, nil, nil, nil
 	}
 	pod := candidates[0]
+	logger = logger.WithValues("agentPod", client.ObjectKeyFromObject(pod))
 	claimName := ""
 	for _, volume := range pod.Spec.Volumes {
 		if volume.Name == blockpernode.ProbeVolume && volume.Ephemeral != nil {
@@ -612,29 +753,39 @@ func (r *StorageBasedRemediationConfigReconciler) discoverProbe(ctx context.Cont
 		}
 	}
 	if claimName == "" {
+		logger.Info("Agent Pod has no ephemeral BlockPerNode probe volume")
 		return nil, nil, nil, nil
 	}
+	logger = logger.WithValues("claim", claimName)
+	r.logAgentProbeAttachment(ctx, logger, pod)
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: claimName}, pvc); err != nil {
 		if apierrors.IsNotFound(err) {
+			logger.Info("BlockPerNode probe claim does not exist yet")
 			return nil, nil, nil, nil
 		}
 		return nil, nil, nil, err
 	}
 	if pvc.UID == "" || !ownedBy(pvc, pod.UID) || pvc.DeletionTimestamp != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" || !validProbeSpec(pvc.Spec.StorageClassName, pvc.Spec.VolumeMode, pvc.Spec.AccessModes, config.Spec.SharedStorageClass) {
+		logger.Info("BlockPerNode probe claim is not usable", "phase", pvc.Status.Phase,
+			"volume", pvc.Spec.VolumeName, "storageClass", pvc.Spec.StorageClassName,
+			"volumeMode", pvc.Spec.VolumeMode, "accessModes", pvc.Spec.AccessModes)
 		return nil, nil, nil, nil
 	}
 	pv := &corev1.PersistentVolume{}
 	if err := r.liveReader().Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
 		if apierrors.IsNotFound(err) {
+			logger.Info("Volume for the BlockPerNode probe claim does not exist", "volume", pvc.Spec.VolumeName)
 			return nil, nil, nil, nil
 		}
 		return nil, nil, nil, err
 	}
 	ref := pv.Spec.ClaimRef
 	if pv.UID == "" || pv.DeletionTimestamp != nil || ref == nil || ref.UID != pvc.UID || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name || !validProbeSpec(&pv.Spec.StorageClassName, pv.Spec.VolumeMode, pv.Spec.AccessModes, config.Spec.SharedStorageClass) || pv.Spec.CSI == nil || pv.Spec.CSI.Driver == "" {
+		logger.Info("BlockPerNode probe volume is not usable", "volume", pv.Name)
 		return nil, nil, nil, nil
 	}
+	logger.V(1).Info("BlockPerNode probe claim is bound", "volume", pv.Name)
 	values := map[string]string{}
 	for _, container := range pod.Spec.Containers {
 		if container.Name == "sbr-agent" {
@@ -653,6 +804,32 @@ func (r *StorageBasedRemediationConfigReconciler) discoverProbe(ctx context.Cont
 	}
 	mapping := &blockpernode.ProbeMapping{AgentPodUID: pod.UID, ClaimName: pvc.Name, ClaimUID: pvc.UID, DevicePath: blockpernode.DevicePath(index)}
 	return mapping, timing, pv, nil
+}
+
+func (r *StorageBasedRemediationConfigReconciler) logAgentProbeAttachment(ctx context.Context, logger logr.Logger, pod *corev1.Pod) {
+	mapped := slices.ContainsFunc(pod.Spec.Containers, func(container corev1.Container) bool {
+		return container.Name == "sbr-agent" && slices.ContainsFunc(container.VolumeDevices, func(device corev1.VolumeDevice) bool {
+			return device.Name == blockpernode.ProbeVolume && device.DevicePath == blockpernode.ProbeDevice
+		})
+	})
+	running := slices.ContainsFunc(pod.Status.ContainerStatuses, func(container corev1.ContainerStatus) bool {
+		return container.Name == "sbr-agent" && container.State.Running != nil
+	})
+	if mapped && running {
+		logger.V(1).Info("Agent container is running with the BlockPerNode probe device")
+		return
+	}
+	logger.Info("Agent probe device attachment is not confirmed", "deviceMapped", mapped, "agentRunning", running)
+	var events corev1.EventList
+	if err := r.liveReader().List(ctx, &events, client.InNamespace(pod.Namespace), client.MatchingFields{"involvedObject.uid": string(pod.UID)}); err != nil {
+		logger.Error(err, "Cannot read agent probe attachment Events")
+		return
+	}
+	for _, event := range events.Items {
+		if event.InvolvedObject.UID == pod.UID && watcherVolumeEvent(event.Reason) {
+			logger.Info("Agent probe volume Event", "reason", event.Reason, "message", event.Message)
+		}
+	}
 }
 
 func validProbeSpec(class *string, mode *corev1.PersistentVolumeMode, access []corev1.PersistentVolumeAccessMode, expected string) bool {
