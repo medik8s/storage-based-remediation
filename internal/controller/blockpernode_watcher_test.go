@@ -45,7 +45,7 @@ func watcherReconciler(objects ...client.Object) *StorageBasedRemediationConfigR
 	_ = storagev1.AddToScheme(scheme)
 	_ = rbacv1.AddToScheme(scheme)
 	_ = api.AddToScheme(scheme)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} }).WithStatusSubresource(&api.StorageBasedRemediationConfig{}, &corev1.Node{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{}).WithObjects(objects...).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&corev1.Event{}, "involvedObject.uid", func(o client.Object) []string { return []string{string(o.(*corev1.Event).InvolvedObject.UID)} }).WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} }).WithStatusSubresource(&api.StorageBasedRemediationConfig{}, &corev1.Node{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{}).WithObjects(objects...).Build()
 	return &StorageBasedRemediationConfigReconciler{Client: c, Scheme: scheme, isOpenShift: ptr.To(false)}
 }
 
@@ -1305,7 +1305,7 @@ func TestBlockPerNodeEventHandlerFiltersBeforeLiveList(t *testing.T) {
 	}
 	ignored := &corev1.Pod{}
 	handler.Create(ctx, event.CreateEvent{Object: ignored}, queue)
-	handler.Create(ctx, event.CreateEvent{Object: &corev1.Event{Reason: "FailedMount", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "unrelated"}}}, queue)
+	handler.Create(ctx, event.CreateEvent{Object: &corev1.Event{Reason: "FailedMount", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: watcherAccountName + "-current"}}}, queue)
 	check(0, 0, 0)
 	watcher := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{watcherGroupLabel: "group"}}}
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "agent-a-storage-probe", OwnerReferences: []metav1.OwnerReference{{Kind: "Pod", Name: "agent-a", Controller: ptr.To(true)}}}}
@@ -1430,6 +1430,102 @@ func TestWatcherPlacementChecksTaintsAndCordon(t *testing.T) {
 	for _, node := range []corev1.Node{cordoned, blocked} {
 		if !placement.permits(&corev1.Pod{Spec: corev1.PodSpec{NodeName: node.Name}}) {
 			t.Fatalf("existing watcher cannot stay on %s", node.Name)
+		}
+	}
+}
+
+type watcherEventReader struct {
+	client.Reader
+	queries []client.ListOptions
+	failure error
+}
+
+func (r *watcherEventReader) List(ctx context.Context, list client.ObjectList, options ...client.ListOption) error {
+	if _, ok := list.(*corev1.EventList); ok {
+		var applied client.ListOptions
+		applied.ApplyOptions(options)
+		r.queries = append(r.queries, applied)
+		if r.failure != nil {
+			return r.failure
+		}
+	}
+	return r.Reader.List(ctx, list, options...)
+}
+
+func TestReadinessListsEventsForEachCurrentPodUID(t *testing.T) {
+	for _, reason := range []string{"FailedScheduling", "FailedMount", "FailedMountVolume", "FailedAttachVolume", "FailedAttachVolumeTimeout", "FailedMapVolume"} {
+		t.Run(reason, func(t *testing.T) {
+			d, rs, first := currentWatcherFixture()
+			first.Spec.NodeName = ""
+			second := first.DeepCopy()
+			second.Name, second.UID = "second", "second-uid"
+			objects := []client.Object{d, rs, first, second}
+			for i, pod := range []*corev1.Pod{first, second} {
+				objects = append(objects, &corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("event-%d", i), Namespace: pod.Namespace}, InvolvedObject: corev1.ObjectReference{UID: pod.UID}, Reason: reason})
+			}
+			objects = append(objects, &corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: first.Namespace}, InvolvedObject: corev1.ObjectReference{UID: "old-pod"}, Reason: reason})
+			r := watcherReconciler(objects...)
+			live := &watcherEventReader{Reader: r.Client}
+			r.APIReader = live
+			cached := &watcherEventReader{Reader: r.Client, failure: fmt.Errorf("cached Event read")}
+			r.Client = &watcherEventClient{Client: r.Client, reader: cached}
+			pods, err := r.readWatcherPods(context.Background(), d)
+			if err != nil || len(pods) != 2 || len(live.queries) != 2 || len(cached.queries) != 0 {
+				t.Fatalf("Pods=%d live queries=%d cached queries=%d error=%v", len(pods), len(live.queries), len(cached.queries), err)
+			}
+			queried := map[string]bool{}
+			for _, query := range live.queries {
+				uid, exact := query.FieldSelector.RequiresExactMatch("involvedObject.uid")
+				if !exact || query.Namespace != first.Namespace || query.FieldSelector.String() != "involvedObject.uid="+uid {
+					t.Fatalf("unexpected Event query: %+v", query)
+				}
+				queried[uid] = true
+			}
+			if !queried[string(first.UID)] || !queried[string(second.UID)] {
+				t.Fatalf("missing Pod query: %v", queried)
+			}
+			for _, pod := range pods {
+				if len(pod.events) != 1 || pod.events[0].InvolvedObject.UID != pod.pod.UID {
+					t.Fatalf("Pod %s has wrong Events: %+v", pod.pod.Name, pod.events)
+				}
+			}
+			result := newStructuralResult()
+			if uid := readyWatcherUID(d, pods, watcherPlacement{}, watcherGroup{}, result); uid != "" || !result.failures["PodNotReady"] {
+				t.Fatalf("unready Pods established readiness: UID=%s result=%+v", uid, result)
+			}
+			wanted := "VolumeSetupFailed"
+			if reason == "FailedScheduling" {
+				wanted = "SchedulingFailed"
+			}
+			if !result.failures[wanted] {
+				t.Fatalf("missing %s report: %+v", wanted, result)
+			}
+		})
+	}
+}
+
+type watcherEventClient struct {
+	client.Client
+	reader *watcherEventReader
+}
+
+func (c *watcherEventClient) List(ctx context.Context, list client.ObjectList, options ...client.ListOption) error {
+	return c.reader.List(ctx, list, options...)
+}
+
+func TestReadinessMissingOrFailedEventReadCannotEstablishReady(t *testing.T) {
+	for _, failure := range []error{nil, fmt.Errorf("Event API unavailable")} {
+		d, rs, pod := currentWatcherFixture()
+		r := watcherReconciler(d, rs, pod)
+		live := &watcherEventReader{Reader: r.Client, failure: failure}
+		r.APIReader = live
+		pods, err := r.readWatcherPods(context.Background(), d)
+		if (err != nil) != (failure != nil) {
+			t.Fatalf("Event error=%v, want %v", err, failure)
+		}
+		result := newStructuralResult()
+		if uid := readyWatcherUID(d, pods, watcherPlacement{}, watcherGroup{}, result); uid != "" || !result.failures["PodNotReady"] {
+			t.Fatalf("missing Event established readiness: UID=%s result=%+v", uid, result)
 		}
 	}
 }

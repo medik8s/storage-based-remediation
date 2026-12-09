@@ -85,15 +85,13 @@ func runtimeFixture(names ...string) (*testRuntime, client.Client) {
 		assignment := blockpernode.HeartbeatAssignment{NodeUID: node.UID, ConfigUID: w.ConfigUID, AgentPodUID: "pod", ClaimUID: "claim", WatcherPodUID: "watcher", Generation: "first"}
 		raw, _ := json.Marshal(assignment)
 		node.Annotations[blockpernode.AssignmentAnnotation] = string(raw)
-		raw, _ = json.Marshal(blockpernode.StorageOrder{Writer: blockpernode.ProbeWriter{NodeUID: node.UID, ConfigUID: w.ConfigUID, AgentPodUID: "pod", ClaimUID: "claim", Producer: testProducer}, FailureRevision: "startup"})
-		node.Annotations[blockpernode.StorageOrderAnnotation] = string(raw)
 		state.nodes[name] = node
 		objects = append(objects, node)
 		w.Targets = append(w.Targets, target)
 	}
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Node{}).WithObjects(objects...).Build()
+	c := &testNodeClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Node{}).WithObjects(objects...).Build()}
 	r := &testRuntime{
 		Runtime: &Runtime{PodUID: "watcher", Assignment: w, Nodes: state, Client: c, Log: logr.Discard()},
 		readers: map[types.UID]testProbeReader{},
@@ -588,7 +586,7 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, local); err != nil {
 		t.Fatal(err)
 	}
-	if err := blockpernode.PatchAgentObservation(ctx, c, local, blockpernode.AgentStorageObservation{Revision: "local-success", Sequence: 2}, 2, time.Now()); err != nil {
+	if err := publishTestAgentObservation(c, local, blockpernode.AgentStorageObservation{Revision: "local-success", Sequence: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, local); err != nil {
@@ -604,7 +602,7 @@ func TestLocalRecoveryBeforeThirdAdvanceResetsWatcherEvidence(t *testing.T) {
 	if counted.patches.Load() != 0 {
 		t.Fatal("watcher wrote after independent local recovery")
 	}
-	if err := blockpernode.PatchAgentObservation(ctx, c, local, blockpernode.AgentStorageObservation{Revision: "local-failure", Unhealthy: true, Sequence: 4}, 4, time.Now()); err != nil {
+	if err := publishTestAgentObservation(c, local, blockpernode.AgentStorageObservation{Revision: "local-failure", Unhealthy: true, Sequence: 4}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKey{Name: "a"}, local); err != nil {
@@ -846,31 +844,98 @@ func TestWatcherRetryChecksAgentRevisionAndPreservesSampleDeadline(t *testing.T)
 	}
 }
 
-// The fake Node status writer discards annotations. Envtest checks the atomic
-// server behavior. These runtime tests separately deliver the same metadata.
+// This fixture delivers an external agent event. It does not implement agent publication checks.
 func publishTestAgentObservation(c client.Client, node *corev1.Node, observation blockpernode.AgentStorageObservation) error {
 	order, _ := blockpernode.CurrentOrder(node)
-	if err := blockpernode.PatchAgentObservation(context.Background(), c, node, observation, observation.Sequence, time.Now()); err != nil {
-		return err
-	}
 	value, err := json.Marshal(observation)
 	if err != nil {
 		return err
 	}
 	node.Annotations[blockpernode.AgentObservationAnnotation] = string(value)
+	status, reason := corev1.ConditionFalse, "Recovered"
 	if observation.Unhealthy {
-		order.FailureProducer = order.Writer.Producer
+		order.FailureProducer = testProducer
 		order.FailureRevision, order.FailureSequence = observation.Revision, observation.Sequence
+		status, reason = corev1.ConditionTrue, "StorageProbeFailed"
 	} else {
-		order.CompletedSequence = observation.Sequence
+		order.CompletedProducer, order.CompletedSequence = testProducer, observation.Sequence
 	}
 	value, _ = json.Marshal(order)
 	node.Annotations[blockpernode.StorageOrderAnnotation] = string(value)
-	return c.Update(context.Background(), node)
+	index := -1
+	for i := range node.Status.Conditions {
+		if node.Status.Conditions[i].Type == corev1.NodeConditionType(blockpernode.StorageCondition) {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{Type: corev1.NodeConditionType(blockpernode.StorageCondition)})
+		index = len(node.Status.Conditions) - 1
+	}
+	condition := &node.Status.Conditions[index]
+	if condition.Status != status {
+		condition.Status, condition.Reason, condition.LastTransitionTime = status, reason, metav1.Now()
+	}
+	conditions := node.Status.DeepCopy()
+	if err := c.Update(context.Background(), node); err != nil {
+		return err
+	}
+	node.Status = *conditions
+	return c.Status().Update(context.Background(), node)
+}
+
+// The fake status client drops metadata. Apply only annotations from the actual patch payload.
+// Real API tests check that the server publishes the annotation and condition in one event.
+type testNodeClient struct{ client.Client }
+
+func (c *testNodeClient) Status() client.SubResourceWriter {
+	return &testNodeStatus{SubResourceWriter: c.Client.Status(), client: c.Client}
+}
+
+type testNodeStatus struct {
+	client.SubResourceWriter
+	client client.Client
+}
+
+func (s *testNodeStatus) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.SubResourcePatchOption) error {
+	data, err := patch.Data(object)
+	if err != nil {
+		return err
+	}
+	if err := s.SubResourceWriter.Patch(ctx, object, patch, options...); err != nil {
+		return err
+	}
+	var payload struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	if len(payload.Metadata.Annotations) == 0 {
+		return nil
+	}
+	current := &corev1.Node{}
+	if err := s.client.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+		return err
+	}
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	for key, value := range payload.Metadata.Annotations {
+		current.Annotations[key] = value
+	}
+	if err := s.client.Update(ctx, current); err != nil {
+		return err
+	}
+	current.DeepCopyInto(object.(*corev1.Node))
+	return nil
 }
 
 func TestRetiredWatcherCannotPublishAfterReplacement(t *testing.T) {
-	for _, change := range []string{"watcher Pod", "agent Pod and PVC", "assignment generation", "writer process"} {
+	for _, change := range []string{"watcher Pod", "agent Pod and PVC", "assignment generation", "ordering record"} {
 		t.Run(change, func(t *testing.T) {
 			r, c := runtimeFixture("a")
 			target := r.Assignment.Targets[0]
@@ -890,10 +955,11 @@ func TestRetiredWatcherCannotPublishAfterReplacement(t *testing.T) {
 				a.WatcherPodUID = "replacement"
 			case "agent Pod and PVC":
 				a.AgentPodUID, a.ClaimUID = "new-agent", "new-claim"
-			case "writer process":
-				order.Writer.Incarnation = uuid.New()
+			case "ordering record":
+				order.FailureProducer = testProducer
+				order.FailureRevision, order.FailureSequence = "replacement-report", 45
 			}
-			if change != "writer process" {
+			if change != "ordering record" {
 				a.Generation = "replacement-generation"
 			}
 			assignment, _ := json.Marshal(a)
@@ -912,7 +978,7 @@ func TestRetiredWatcherCannotPublishAfterReplacement(t *testing.T) {
 				t.Fatal("stale expiry changed storage health")
 			}
 			// Even with a fresh Node version, the retired actor or producer cannot publish.
-			if change != "assignment generation" {
+			if change != "assignment generation" && change != "ordering record" {
 				r.Nodes.nodes["a"] = current.DeepCopy()
 				r.transition(ctx, target, current, epoch, corev1.ConditionTrue, "HeartbeatTimeout", time.Now(), testFrame(41))
 				if err := c.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {

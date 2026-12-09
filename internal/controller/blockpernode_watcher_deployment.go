@@ -382,7 +382,6 @@ func (r *StorageBasedRemediationConfigReconciler) readWatcherPods(ctx context.Co
 	}
 	observed := make([]watcherPod, 0, len(pods.Items))
 	var readErr error
-	var events *corev1.EventList
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.UID == "" || !pod.DeletionTimestamp.IsZero() {
@@ -404,11 +403,9 @@ func (r *StorageBasedRemediationConfigReconciler) readWatcherPods(ctx context.Co
 				}
 			}
 		} else if state.matches(&deployment.Spec.Template) {
-			if events == nil {
-				events = &corev1.EventList{}
-				if err := r.liveReader().List(ctx, events, client.InNamespace(pod.Namespace)); err != nil {
-					readErr = err
-				}
+			events := &corev1.EventList{}
+			if err := r.liveReader().List(ctx, events, client.InNamespace(pod.Namespace), client.MatchingFields{"involvedObject.uid": string(pod.UID)}); err != nil {
+				readErr = err
 			}
 			for _, event := range events.Items {
 				if event.InvolvedObject.UID == pod.UID {

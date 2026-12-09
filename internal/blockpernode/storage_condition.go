@@ -11,6 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
 
 const AgentObservationAnnotation = "sbr.medik8s.io/agent-storage-observation"
@@ -38,41 +40,17 @@ func SameStorageState(a, b *corev1.Node) bool {
 		a.Annotations[AssignmentAnnotation] == b.Annotations[AssignmentAnnotation] && a.Annotations[StorageOrderAnnotation] == b.Annotations[StorageOrderAnnotation] && a.Annotations[GroupAnnotation] == b.Annotations[GroupAnnotation] && AgentObservation(a) == AgentObservation(b) && SameCondition(Condition(a), Condition(b))
 }
 
-// PatchAgentObservation lets the future agent use the same conditional nodes/status update as the watcher.
-func PatchAgentObservation(ctx context.Context, c client.Client, node *corev1.Node, observation AgentStorageObservation, sequence uint64, now time.Time) error {
-	if observation.Revision == "" {
-		return fmt.Errorf("agent storage observation revision is missing")
-	}
-	value, err := json.Marshal(observation)
-	if err != nil {
-		return err
-	}
-	status, reason := corev1.ConditionFalse, "Recovered"
-	if observation.Unhealthy {
-		status, reason = corev1.ConditionTrue, "StorageProbeFailed"
-	}
-	if old := Condition(node); old != nil && old.Status == status && AgentObservation(node) == string(value) {
-		return nil
-	}
-	return patchOrderedObservation(ctx, c, node, status, reason, "Local storage probe for "+node.Name, now, sequence, observation.Revision, map[string]string{AgentObservationAnnotation: string(value)})
-}
-
-func PatchWatcherObservation(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason string, now time.Time, sequence uint64) error {
-	return patchOrderedObservation(ctx, c, node, status, reason, "Storage probe for target "+node.Name+": "+reason, now, sequence, string(uuid.NewUUID()), map[string]string{})
-}
-
-func patchOrderedObservation(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason, message string, now time.Time, sequence uint64, revision string, annotations map[string]string) error {
+func PatchWatcherObservation(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason string, now time.Time, producer sbdprotocol.Producer, sequence uint64) error {
 	order, ok := CurrentOrder(node)
-	if !ok || !order.Accepts(status, sequence) {
+	if !ok || !order.Accepts(status, producer, sequence) {
 		return fmt.Errorf("invalid producer or out-of-order storage observation for %s", node.Name)
 	}
-	order.record(status, sequence, revision)
+	order.record(status, producer, sequence, string(uuid.NewUUID()))
 	value, err := json.Marshal(order)
 	if err != nil {
 		return err
 	}
-	annotations[StorageOrderAnnotation] = string(value)
-	return patchStorageState(ctx, c, node, status, reason, message, now, annotations)
+	return patchStorageState(ctx, c, node, status, reason, "Storage probe for target "+node.Name+": "+reason, now, map[string]string{StorageOrderAnnotation: string(value)})
 }
 
 func patchStorageState(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason, message string, now time.Time, annotations map[string]string) error {
@@ -92,7 +70,14 @@ func patchStorageState(ctx context.Context, c client.Client, node *corev1.Node, 
 	patch.Metadata.UID, patch.Metadata.ResourceVersion, patch.Metadata.Annotations = node.UID, node.ResourceVersion, annotations
 	condition := corev1.NodeCondition{Type: corev1.NodeConditionType(StorageCondition), Status: status, Reason: reason, Message: message, LastTransitionTime: metav1.NewTime(now)}
 	if old := Condition(node); old != nil && old.Status == status {
-		condition = *old
+		// A same-status update refreshes the reason and message but keeps
+		// the timestamps: LastTransitionTime marks the last STATUS change
+		// (preserving it keeps condition-duration consumers such as NHC
+		// from being reset by a reason refresh), and LastHeartbeatTime
+		// must be carried over explicitly because a zeroed metav1.Time is
+		// not omitted from the patch.
+		condition.LastTransitionTime = old.LastTransitionTime
+		condition.LastHeartbeatTime = old.LastHeartbeatTime
 	}
 	patch.Status.Conditions = []corev1.NodeCondition{condition}
 	data, err := json.Marshal(patch)

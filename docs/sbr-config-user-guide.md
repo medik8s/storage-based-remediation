@@ -4,8 +4,9 @@
 
 When you use `BlockPerNode`, use exactly one `StorageBasedRemediationConfig` in the cluster.
 The controller deploys read-only watchers using the `sbr-watcher` service account.
-Each target needs an external agent Pod with a bound probe claim and a registered writer.
-Until these inputs are available, the watcher preserves the Node storage condition.
+Each target needs an assigned agent Pod with a bound probe claim.
+The watcher needs no agent registration or saved storage report.
+Until the assignment and probe are available, the watcher preserves the Node storage condition.
 The shared-mode service account descriptions below apply to Filesystem and shared Block configurations.
 
 StorageBasedRemediationConfig is a **namespaced** Kubernetes custom resource that configures the Storage-Based Remediation (SBR) operator for high-availability clustering with automatic node remediation. The SBR operator provides watchdog-based fencing to ensure cluster integrity by automatically rebooting unresponsive nodes.
@@ -174,21 +175,48 @@ The record identifies the Node, configuration, agent Pod, and claim by their Kub
 It includes the current watcher Pod UID when one eligible watcher is ready.
 The controller changes the assignment generation when it replaces the writer, claim, or watcher.
 The group label is `sbr.medik8s.io/heartbeat-group`. If the configuration uses that label as input, the controller preserves its value.
-The watcher checks the writer's boot ID and process UUID against `Node.metadata.annotations["sbr.medik8s.io/storage-order"]`.
-Each probe frame contains both IDs and the submitted and completed sequences.
-The watcher discards frames from a previous process and starts a fresh baseline after an assignment or producer change.
-Watcher expiry records the producer and submitted sequence with the failure revision in the same Node status patch.
-Recovery from the same producer requires a completed sequence above that failure.
-A replacement producer starts a new sequence and must supply fresh storage evidence.
-
-The watcher reads `sbr.medik8s.io/agent-storage-observation` on the Node to detect a newer local decision.
-The watcher preserves the agent record when it changes the effective condition that Node Healthcheck reads.
-After each relevant Node change, the watcher waits one second before it starts a new baseline read from the assigned probe.
+The assignment gives the watcher permission to publish for that Node and probe.
+Each heartbeat contains a boot ID, a process incarnation, and submitted and completed sequence numbers.
+The process incarnation identifies one agent process.
+After each relevant Node change, the watcher waits more than one second before it starts a baseline read.
 Supported storage must make acknowledged durable writes visible within this interval.
-Valid reads with no completed progress for the full expiry interval can report failure.
-Recovery requires three separate valid reads that advance the completion sequence after the new baseline.
-Read errors, repeated frames, or one delayed completion cannot report recovery.
-The annotation records transitions. Its age does not establish whether the agent can reach the API.
+The first valid, on-time heartbeat starts the baseline and expiry interval, including when its completed number is zero.
+A saved agent or watcher report is optional.
+
+The first accepted heartbeat from another process discards the previous process's readings and pending reports.
+The new heartbeat starts a fresh baseline without an additional visibility wait.
+A change to either the boot ID or process incarnation identifies another process.
+A late heartbeat cannot change the accepted process or start its baseline.
+An assignment generation change also discards earlier readings.
+The same watcher can publish after fresh visibility, a baseline, and qualifying readings if it remains assigned.
+
+Valid reads without completed progress through the full expiry interval can report `HeartbeatTimeout`.
+Only an increase in completed sequence restarts that interval.
+New timestamps and submitted numbers do not restart it.
+Recovery requires three separate valid reads that increase the completed number after the baseline.
+Repeated values earn no increase, and one jump earns only one increase.
+Read errors, invalid data, late results, skipped polls, excessive gaps, and decreasing completed numbers discard the earlier readings.
+
+The watcher also retains the existing blocked-read failure path.
+After an accepted heartbeat, consecutive missed read deadlines can report `ProbeReadTimeout` at the configured failure threshold.
+The first deadline is the smaller of the probe interval and I/O timeout.
+A pending read counts one further miss per probe interval.
+The watcher requires current assignment, synchronized Node state, valid ordering, and current evidence before publication.
+Timeouts before the first accepted heartbeat cannot report failure.
+
+Watcher publication writes the storage condition and `sbr.medik8s.io/storage-order` together in one conditional Node status patch.
+The ordering record holds independent failure and completion producers and sequence numbers, plus the failure revision.
+Saved numbers limit publication and retries only, and only when the proposed producer matches the saved producer.
+They do not reject valid baseline or progress readings.
+Failure uses the submitted number. Recovery uses the completed number.
+Recovery must exceed a saved failure number from the same producer.
+A different producer can publish qualifying evidence with lower numbers.
+
+The watcher reads `sbr.medik8s.io/agent-storage-observation` to detect a newer local decision.
+It preserves that annotation exactly, including its absence.
+A new agent revision discards earlier watcher readings even when the storage condition remains `True`.
+A same-status watcher patch preserves the complete existing condition.
+The annotation's age does not establish whether the agent can reach the API.
 
 | JSON field under `spec` | Effective default | Valid values | Applicable modes |
 | --- | --- | --- | --- |

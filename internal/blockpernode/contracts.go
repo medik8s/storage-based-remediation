@@ -188,9 +188,14 @@ func Condition(node *corev1.Node) *corev1.NodeCondition {
 	return nil
 }
 
+// SameCondition compares the fields that decide whether a storage condition
+// must be written: the status and the reason. The message is deliberately
+// excluded - error text varies between failures and must not trigger
+// per-interval Node writes; it rides along when a status or reason change
+// triggers the write.
 func SameCondition(a, b *corev1.NodeCondition) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return a.Status == b.Status && a.LastTransitionTime.Equal(&b.LastTransitionTime)
+	return a.Status == b.Status && a.Reason == b.Reason
 }

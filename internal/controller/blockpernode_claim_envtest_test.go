@@ -141,7 +141,7 @@ func envClaimRequest(fixture *envClaimFixture, namespace string) *medik8sv1alpha
 // envClaimReconciler returns a reconciler that believes it runs on ownNodeName.
 // Passing the target Node's name makes it the target; any other name makes it
 // a peer.
-func envClaimReconciler(fixture *envClaimFixture, ownNodeName string, blockPerNode bool) *SBRRemediationReconciler {
+func envClaimReconciler(fixture *envClaimFixture, ownNodeName string) *SBRRemediationReconciler {
 	reconciler := &SBRRemediationReconciler{
 		Client:   k8sClient,
 		Scheme:   k8sClient.Scheme(),
@@ -151,17 +151,14 @@ func envClaimReconciler(fixture *envClaimFixture, ownNodeName string, blockPerNo
 	reconciler.SetSBRConfigRef(fixture.config.Name, fixture.config.Namespace)
 	reconciler.SetSBRDevices(nil, nil)
 
-	if blockPerNode {
-		clientset, err := kubernetes.NewForConfig(cfg)
-		Expect(err).NotTo(HaveOccurred())
-		apiReader, err := client.New(cfg, client.Options{Scheme: k8sClient.Scheme()})
-		Expect(err).NotTo(HaveOccurred())
-
-		reconciler.SetBlockPerNode(apiReader, noderestrictions.Writer{
-			Nodes: clientset.CoreV1().Nodes(),
-			Retry: noderestrictions.Retry{Attempts: 5, Delay: 20 * time.Millisecond, CallTimeout: 5 * time.Second},
-		})
-	}
+	clientset, err := kubernetes.NewForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	apiReader, err := client.New(cfg, client.Options{Scheme: k8sClient.Scheme()})
+	Expect(err).NotTo(HaveOccurred())
+	reconciler.SetBlockPerNode(apiReader, noderestrictions.Writer{
+		Nodes: clientset.CoreV1().Nodes(),
+		Retry: noderestrictions.Retry{Attempts: 5, Delay: 20 * time.Millisecond, CallTimeout: 5 * time.Second * 5},
+	})
 	return reconciler
 }
 
@@ -226,9 +223,9 @@ func envClaimOwnerRecord(node *corev1.Node) noderestrictions.Record {
 	if !found {
 		return noderestrictions.Record{}
 	}
-	record, err := noderestrictions.Decode(value)
+	decoded, err := noderestrictions.Decode(value)
 	Expect(err).NotTo(HaveOccurred())
-	return *record
+	return *decoded
 }
 
 // envClaimWatchNode counts the updates the API server reports for the Node
@@ -269,7 +266,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("lets the target claim its own Node in one Node write", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name)
 
 			start := envClaimLiveNode(fixture.node.Name).ResourceVersion
 			updates := envClaimWatchNode(fixture.node.Name, start, func() {
@@ -289,7 +286,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("binds the request to the live Node and configuration", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name)
 
 			Expect(envClaimDrive(reconciler, remediation)).To(Succeed())
 
@@ -301,7 +298,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("carries the finalizer before it changes the Node", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name)
 
 			// Drive single passes and check the invariant after each one.
 			for pass := 0; pass < envClaimPasses; pass++ {
@@ -322,7 +319,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("writes nothing and asks to be woken while the delay has not elapsed", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			peer := envClaimReconciler(fixture, "some-other-node")
 
 			before := envClaimLiveNode(fixture.node.Name)
 
@@ -350,7 +347,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("lets the peer claim once the delay has elapsed", func() {
 			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			peer := envClaimReconciler(fixture, "some-other-node")
 
 			Eventually(func() *metav1.Condition {
 				_, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
@@ -365,7 +362,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("reports the time left and writes nothing from peerCordonAndAccept", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			peer := envClaimReconciler(fixture, "some-other-node")
 
 			before := envClaimLiveNode(fixture.node.Name)
 
@@ -382,7 +379,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("is left untouched when a peer runs after the target accepted", func() {
 			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(target, remediation)).To(Succeed())
 
 			first := envClaimAccepted(remediation)
@@ -390,7 +387,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			Expect(first.Reason).To(Equal(envClaimTargetReason))
 			nodeBefore := envClaimLiveNode(fixture.node.Name)
 
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			peer := envClaimReconciler(fixture, "some-other-node")
 			Expect(envClaimDrive(peer, remediation)).To(Succeed())
 
 			second := envClaimAccepted(remediation)
@@ -402,7 +399,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("is left untouched when the target runs after a peer accepted", func() {
 			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			peer := envClaimReconciler(fixture, "some-other-node")
 
 			Eventually(func() *metav1.Condition {
 				_, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
@@ -413,7 +410,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			first := envClaimAccepted(remediation)
 			Expect(first.Reason).To(Equal(envClaimPeerReason))
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(target, remediation)).To(Succeed())
 
 			second := envClaimAccepted(remediation)
@@ -432,7 +429,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			newerNamespace := envClaimNamespace()
 			newer := envClaimRequest(fixture, newerNamespace)
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			nodeBefore := envClaimLiveNode(fixture.node.Name)
 
 			result, err := target.reconcileBlockPerNode(ctx, envClaimLiveRequest(newer))
@@ -458,7 +455,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 				Skip("the two requests did not land in the same second")
 			}
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			expected := isOlderRequest(firstLive, secondLive)
 
 			for pass := 0; pass < 3; pass++ {
@@ -480,7 +477,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			time.Sleep(1100 * time.Millisecond)
 			newer := envClaimRequest(fixture, envClaimNamespace())
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(target, older)).To(Succeed())
 			Expect(envClaimLiveRequest(older).Finalizers).To(ContainElement(SBRRemediationFinalizer))
 
@@ -501,7 +498,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			time.Sleep(1100 * time.Millisecond)
 			newer := envClaimRequest(fixture, envClaimNamespace())
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(target, older)).To(Succeed())
 
 			live := envClaimLiveRequest(older)
@@ -517,7 +514,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 
 			// The peer delay runs from the newer request's own creation time,
 			// which is already well past with a one-millisecond delay.
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			peer := envClaimReconciler(fixture, "some-other-node")
 			Eventually(func() *metav1.Condition {
 				_, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(newer))
 				Expect(err).NotTo(HaveOccurred())
@@ -537,7 +534,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			Expect(k8sClient.Update(ctx, live)).To(Succeed())
 
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			Expect(envClaimDrive(target, remediation)).To(Succeed())
 
@@ -559,7 +556,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			Expect(k8sClient.Delete(ctx, envClaimLiveRequest(remediation))).To(Succeed())
 
 			nodeBefore := envClaimLiveNode(fixture.node.Name)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			_, err := target.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
 
@@ -581,7 +578,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			nodeBefore := envClaimLiveNode(fixture.node.Name)
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(target, remediation)).To(Succeed())
 
 			node := envClaimLiveNode(fixture.node.Name)
@@ -597,7 +594,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			nodeBefore := envClaimLiveNode(fixture.node.Name)
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 			for pass := 0; pass < envClaimPasses; pass++ {
 				_, err := target.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
 				Expect(err).NotTo(HaveOccurred(), "a held request must not escape as a retry")
@@ -611,7 +608,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("does nothing after the Node is replaced by one of the same name", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			// One pass binds the request to the Node that exists now.
 			_, err := target.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
@@ -644,7 +641,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("does nothing after the configuration is replaced, and stays bound to the old one", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			_, err := target.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
 			Expect(err).NotTo(HaveOccurred())
@@ -683,8 +680,8 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
-			peer := envClaimReconciler(fixture, "some-other-node", true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
+			peer := envClaimReconciler(fixture, "some-other-node")
 
 			var group sync.WaitGroup
 			errs := make([]error, 2)
@@ -722,7 +719,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			envClaimPrepare(remediation, fixture.node.UID, fixture.config.UID)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			Expect(target.selfCordonAndAccept(ctx, envClaimLiveRequest(remediation))).To(Succeed())
 
@@ -739,7 +736,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			envClaimPrepare(remediation, fixture.node.UID, fixture.config.UID)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			Expect(target.cordonAndAccept(
 				ctx, envClaimLiveRequest(remediation), envClaimPeerReason, "cordon confirmed by a peer", true,
@@ -761,7 +758,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			envClaimPrepare(remediation, fixture.node.UID, fixture.config.UID)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			Expect(target.selfCordonAndAccept(ctx, envClaimLiveRequest(remediation))).To(Succeed())
 
@@ -774,7 +771,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			// Bound to a Node identity that no live Node has.
 			envClaimPrepare(remediation, types.UID("00000000-0000-4000-8000-000000000000"), fixture.config.UID)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			nodeBefore := envClaimLiveNode(fixture.node.Name)
 
@@ -790,7 +787,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			envClaimPrepare(remediation, types.UID("00000000-0000-4000-8000-000000000000"), fixture.config.UID)
-			target := envClaimReconciler(fixture, fixture.node.Name, true)
+			target := envClaimReconciler(fixture, fixture.node.Name)
 
 			Expect(target.cordonAndAccept(ctx, envClaimLiveRequest(remediation), envClaimTargetReason, "", false)).
 				NotTo(Succeed())
@@ -809,7 +806,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		) {
 			fixture := envClaimSetup(delay, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(reconciler, remediation)).To(Succeed())
 			Expect(envClaimAccepted(remediation)).NotTo(BeNil())
 			Expect(envClaimLiveNode(fixture.node.Name).Spec.Unschedulable).To(BeTrue())
@@ -878,7 +875,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 
 			time.Sleep(1100 * time.Millisecond)
 			newer := envClaimRequest(fixture, envClaimNamespace())
-			newerReconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			newerReconciler := envClaimReconciler(fixture, fixture.node.Name)
 
 			_, err := newerReconciler.reconcileBlockPerNode(ctx, envClaimLiveRequest(newer))
 			Expect(err).NotTo(HaveOccurred())
@@ -908,7 +905,7 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 		It("is restored without touching the existing acceptance", func() {
 			fixture := envClaimSetup(time.Millisecond, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			reconciler := envClaimReconciler(fixture, fixture.node.Name, true)
+			reconciler := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(reconciler, remediation)).To(Succeed())
 
 			accepted := envClaimAccepted(remediation)

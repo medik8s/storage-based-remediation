@@ -421,7 +421,7 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 		if err := r.Patch(ctx, remediation, patch); err != nil {
 			return requeueOnConflict(err)
 		}
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	// Both paths reach the Node through the Writer, which runs canAct before
 	// every write. Only the peer path waits for peerCordonDelay, so only it sets wait.
@@ -558,7 +558,7 @@ func (r *SBRRemediationReconciler) cordonAndAcceptOnce(
 		return fmt.Errorf("get Node %q: %w", nodeName, err)
 	}
 	if !node.Spec.Unschedulable {
-		return fmt.Errorf("Node %q is not cordoned", nodeName)
+		return fmt.Errorf("node %q is not cordoned", nodeName)
 	}
 	if err := check(ctx, node, noderestrictions.Record{}); err != nil {
 		return err
@@ -580,12 +580,12 @@ func (r *SBRRemediationReconciler) cordonAndAcceptOnce(
 	return r.Status().Patch(ctx, remediation, patch)
 }
 
-// requeueOnConflict turns a conflict on a write into an immediate, quiet rerun:
+// requeueOnConflict turns a conflict on a write into a prompt, quiet rerun:
 // another reconciler wrote first, and the rerun reads fresh data and repeats
 // every check. Any other error is returned as it is.
 func requeueOnConflict(err error) (ctrl.Result, error) {
 	if apierrors.IsConflict(err) {
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return ctrl.Result{}, err
 }

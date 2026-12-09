@@ -275,7 +275,7 @@ func main() {
 	mgrCtx, mgrCtxCancel := context.WithCancel(ctrl.SetupSignalHandler())
 	defer mgrCtxCancel()
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+	managerOptions := ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
@@ -291,7 +291,9 @@ func main() {
 		// For SBR operator, we enable this to ensure fast failover between operator instances
 		// when performing critical fencing operations.
 		LeaderElectionReleaseOnCancel: true,
-	})
+	}
+	controller.ConfigureOperatorCache(&managerOptions)
+	mgr, err := ctrl.NewManager(cfg, managerOptions)
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
