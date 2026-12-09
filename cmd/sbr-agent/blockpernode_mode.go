@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -25,6 +27,8 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
+	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
 	"github.com/medik8s/storage-based-remediation/v5/internal/hostlock"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
@@ -155,6 +159,7 @@ func runBlockPerNodeMode(
 	interval, timeout time.Duration,
 	maxFailures int,
 	detectOnly bool,
+	rebootMethod string,
 	log logr.Logger,
 ) error {
 	if configName == "" {
@@ -221,6 +226,23 @@ func runBlockPerNodeMode(
 		}()
 	}
 
+	configEvent := bpnConfigEventReporter(observationClient, configName, namespace, log)
+	rebootManager, committed := startBlockPerNodeRebootManager(
+		ctx, journal, observationClient, nodeName, configName, namespace,
+		detectOnly, rebootMethod, wdCancel, configEvent, log)
+	// The reset decision table needs API-loss inputs that the API
+	// reachability classification (RHWA-2069, in development separately)
+	// supplies. Until that lands there is no provider: the table evaluates
+	// with no API loss and never selects a reset, and everything else
+	// (journal, budget, commitment, rejoin) works without it.
+	var apiOutage blockPerNodeAPIOutage
+
+	// The boot unit gate for the NEXT boot opens after a durable journal
+	// write (RecordRunning), under the same host lock and journal this path
+	// already owns.
+	bootUnitNodeUID := setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
+	var healthySince atomic.Int64
+
 	producer := sbdprotocol.Producer{
 		BootID:      readBootID(),
 		Incarnation: uuid.New(),
@@ -279,8 +301,17 @@ func runBlockPerNodeMode(
 		}()
 		if observationClient != nil {
 			go runAgentObservationLoop(ctx, observationClient, nodeName,
-				producer, interval, timeout, maxFailures, probe.Status, reportLifecycleEvent, log)
+				producer, interval, timeout, maxFailures, probe.Status, committed, reportLifecycleEvent, log)
 		}
+		// The health clock, the rejoin release and the reset decision start
+		// with the probe: without one there is no storage evidence and no
+		// reset and no rejoin to evaluate.
+		go trackBlockPerNodeHealth(ctx, probe, rebootManager,
+			*autonomousRebootRecoveryPeriodFlag, interval, &healthySince)
+		go runBlockPerNodeRebootLoop(ctx, rebootManager, apiOutage,
+			probe.Status, maxFailures, interval, detectOnly, configEvent, log)
+		startBlockPerNodeRejoin(ctx, observationClient, nodeName, configName, namespace,
+			journal, bootUnitNodeUID, &healthySince, log)
 		<-ctx.Done()
 		<-probeDone
 		// Do not close the device here. A kernel read/write may still be
@@ -471,6 +502,350 @@ func startBlockPerNodeWatchdog(
 	return wd, cancel, done
 }
 
+// blockPerNodeAPIOutage reports the API-loss inputs of the reset decision
+// table: whether the API is unreachable and whether the combined
+// storage-plus-API outage window has passed its grace period. It is the seam
+// the API reachability classification (RHWA-2069) fills in. A nil provider
+// means no classification is available, and the decision table never selects
+// a reset without API-loss inputs: API loss alone never resets, and storage
+// loss alone never resets.
+type blockPerNodeAPIOutage func() (apiUnavailable, combinedOutage bool)
+
+// startBlockPerNodeRebootManager loads the journal budget and any reboot
+// decision recorded for this boot. A decision recorded in the boot that is
+// still running is resumed: feeding stays withheld so the armed watchdog
+// completes the reboot, and the incident is reported (event on the SBR
+// configuration object plus the resumed-decisions counter, AGT-06).
+func startBlockPerNodeRebootManager(
+	ctx context.Context,
+	journal *bootunit.Journal,
+	c client.Client,
+	nodeName, configName, namespace string,
+	detectOnly bool,
+	rebootMethod string,
+	wdCancel context.CancelFunc,
+	configEvent func(eventType, reason, message string),
+	log logr.Logger,
+) (*blockpernode.RebootManager, func() bool) {
+	var committed atomic.Bool
+	if journal == nil {
+		return nil, committed.Load
+	}
+	nodeUID, configUID := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: nodeUID, ConfigUID: configUID,
+		BootID:      func() string { return readBootID().String() },
+		Log:         log,
+		DetectOnly:  detectOnly || rebootMethod == RebootMethodNone,
+		NewIncident: bootunit.NewIncidentID,
+		NewEpoch:    budget.NewLocalEpochID,
+		CreateFlag:  bootunit.CreateArmingFlag,
+		StopFeeding: func() {
+			if wdCancel != nil {
+				wdCancel()
+			}
+		},
+		OnCommitted: func() { committed.Store(true) },
+		OnResumed: func(arming *bootunit.ArmingState) {
+			rebootDecisionsResumedCounter.Inc()
+			if configEvent != nil {
+				configEvent(corev1.EventTypeWarning, EventReasonRebootDecisionResumed,
+					fmt.Sprintf("Resumed a reboot decision recorded in this boot"+
+						" (incident %s, source %s); watchdog petting is withheld",
+						arming.IncidentID, arming.Source))
+			}
+		},
+		Reboot: func(reason string) { rebootBlockPerNode(rebootMethod, reason, log) },
+	}
+	if err := manager.Load(ctx); err != nil {
+		log.Error(err, "Cannot load the BlockPerNode reboot journal")
+	}
+	if manager.Committed() {
+		committed.Store(true)
+	}
+	return manager, committed.Load
+}
+
+// blockPerNodeIdentity binds the journal budget and the reboot decision to
+// the Node and configuration that own this agent. Empty values stay unbound
+// in the budget, never bound to another identity.
+func blockPerNodeIdentity(
+	ctx context.Context,
+	c client.Client,
+	nodeName, configName, namespace string,
+	log logr.Logger,
+) (nodeUID, configUID string) {
+	if c == nil {
+		return "", ""
+	}
+	node := &corev1.Node{}
+	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
+		log.V(1).Info("Cannot read own Node UID; the reset budget will be unbound", "error", err.Error())
+	} else {
+		nodeUID = string(node.UID)
+	}
+	if configName == "" || namespace == "" {
+		return nodeUID, ""
+	}
+	config := &v1alpha1.StorageBasedRemediationConfig{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: configName}, config); err != nil {
+		log.V(1).Info("Cannot read the SBR configuration UID; the reset budget will be unbound", "error", err.Error())
+		return nodeUID, ""
+	}
+	return nodeUID, string(config.UID)
+}
+
+// runBlockPerNodeRebootLoop evaluates the reset decision table on every probe
+// interval. It never starts feeding again after a commitment: a committed
+// manager reports Noop and the loop stays quiet for the rest of the boot.
+func runBlockPerNodeRebootLoop(
+	ctx context.Context,
+	manager *blockpernode.RebootManager,
+	apiOutage blockPerNodeAPIOutage,
+	status func() blockpernode.ProbeStatus,
+	maxFailures int,
+	interval time.Duration,
+	detectOnly bool,
+	configEvent func(eventType, reason, message string),
+	log logr.Logger,
+) {
+	if manager == nil {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	reportedRefusal := false
+	for {
+		var apiUnavailable, combinedOutage bool
+		if apiOutage != nil {
+			apiUnavailable, combinedOutage = apiOutage()
+		}
+		storageUnhealthy := status().Failures >= maxFailures
+		switch manager.Decide(storageUnhealthy, apiUnavailable, combinedOutage) {
+		case blockpernode.DecisionReset:
+			if err := manager.Commit(ctx, "combined storage and API outage"); err != nil {
+				log.Error(err, "Cannot commit the BlockPerNode autonomous reset")
+			}
+		case blockpernode.DecisionReport:
+			// A budget refusal is reported once per outage (design 5.6):
+			// the watchdog keeps feeding while the report is visible.
+			if reason := manager.ExhaustedReason(); reason != "" && !detectOnly && !reportedRefusal {
+				reportedRefusal = true
+				message := reason
+				if manager.HistoryUnknown() {
+					message = reason + " (history unknown: the journal could not be read)"
+				}
+				log.Info("BlockPerNode autonomous reset is not permitted; feeding continues", "refusal", message)
+				if configEvent != nil {
+					configEvent(corev1.EventTypeWarning, EventReasonBudgetExhausted,
+						"BlockPerNode keeps feeding: "+message)
+				}
+			}
+			log.V(1).Info("BlockPerNode autonomous reset is not permitted",
+				"reason", manager.ExhaustedReason(),
+				"storageUnhealthy", storageUnhealthy, "apiUnavailable", apiUnavailable)
+		case blockpernode.DecisionFeed:
+			reportedRefusal = false
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// rebootBlockPerNode executes the configured reset after the decision is
+// durable. The command list mirrors the shared-mode executeSelfFencing
+// fallbacks; nothing here may run before Commit persisted the decision.
+func rebootBlockPerNode(method, reason string, log logr.Logger) {
+	switch method {
+	case RebootMethodNone:
+		log.Error(nil, "BlockPerNode reset disabled by reboot method none", "reason", reason)
+		return
+	case RebootMethodSystemctlReboot:
+		commands := []string{
+			"systemctl reboot --force --force",
+			"nsenter -m/proc/1/ns/mnt -- systemctl reboot --force --force",
+			"reboot -f",
+			"nsenter -m/proc/1/ns/mnt -- reboot -f",
+			"sh -c 'echo b > /proc/sysrq-trigger'",
+		}
+		for i, command := range commands {
+			log.Error(nil, "Attempting BlockPerNode reboot", "method", i+1, "command", command)
+			parts := strings.Fields(command)
+			if strings.HasPrefix(command, "sh -c ") {
+				parts = []string{"sh", "-c", "echo b > /proc/sysrq-trigger"}
+			}
+			if err := exec.Command(parts[0], parts[1:]...).Run(); err == nil {
+				return
+			}
+		}
+		panic(fmt.Sprintf("BlockPerNode self-fencing reboot failed: %s", reason))
+	default:
+		panic(fmt.Sprintf("BlockPerNode self-fencing: %s", reason))
+	}
+}
+
+// setupBlockPerNodeBootUnit installs and gates the pre-kubelet unit in
+// BlockPerNode mode. It runs after the host lock and journal are
+// established; the returned Node UID (empty when disabled or failed) gates
+// the rejoin release.
+func setupBlockPerNodeBootUnit(
+	ctx context.Context,
+	c client.Client,
+	nodeName string,
+	journal *bootunit.Journal,
+	detectOnly bool,
+	log logr.Logger,
+) string {
+	if c == nil || !*bootUnitEnabled {
+		return ""
+	}
+	setupCtx, cancel := context.WithTimeout(ctx, bootUnitSetupTimeout)
+	defer cancel()
+	nodeUID, err := maybeSetupBootUnit(setupCtx, c, nodeName, journal,
+		detectOnly, *bootUnitEnabled, *bootUnitTimeoutFlag)
+	if err != nil {
+		log.Error(err, "BlockPerNode boot unit setup failed; continuing with degraded rejoin protection")
+		return ""
+	}
+	return nodeUID
+}
+
+// startBlockPerNodeRejoin starts the release loop that uncordons a keyed
+// boot-unit cordon after sustained healthy storage with no remediation CR.
+func startBlockPerNodeRejoin(
+	ctx context.Context,
+	c client.Client,
+	nodeName, configName, namespace string,
+	journal *bootunit.Journal,
+	fallbackNodeUID string,
+	healthySince *atomic.Int64,
+	log logr.Logger,
+) {
+	if c == nil || !*bootUnitEnabled {
+		return
+	}
+	nodeUID, _ := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
+	if nodeUID == "" {
+		nodeUID = fallbackNodeUID
+	}
+	var armingClearer blockpernode.ArmingClearer
+	if journal != nil {
+		armingClearer = journal
+	}
+	releaser := &blockpernode.RejoinReleaser{
+		Client: c, NodeName: nodeName, NodeUID: nodeUID,
+		Journal: armingClearer, RecoveryPeriod: *autonomousRebootRecoveryPeriodFlag,
+		HealthyFor: func() (time.Duration, bool) {
+			since := healthySince.Load()
+			if since == 0 {
+				return 0, false
+			}
+			return time.Since(time.Unix(0, since)), true
+		},
+		Log: log,
+	}
+	go runBlockPerNodeRejoinLoop(ctx, releaser, log)
+}
+
+// trackBlockPerNodeHealth maintains the sustained-health clock and clears
+// the reset-budget outage epoch after the configured recovery period.
+func trackBlockPerNodeHealth(
+	ctx context.Context,
+	probe *blockpernode.Probe,
+	manager *blockpernode.RebootManager,
+	recoveryPeriod time.Duration,
+	interval time.Duration,
+	healthySince *atomic.Int64,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !probe.Status().Healthy {
+				healthySince.Store(0)
+				continue
+			}
+			if healthySince.Load() == 0 {
+				healthySince.Store(time.Now().UnixNano())
+			}
+			if manager != nil {
+				manager.ObserveHealthySince(time.Unix(0, healthySince.Load()), time.Now(), recoveryPeriod)
+			}
+		}
+	}
+}
+
+// runBlockPerNodeRejoinLoop releases the boot unit's keyed cordon after
+// sustained healthy storage when no remediation CR claimed the Node.
+func runBlockPerNodeRejoinLoop(ctx context.Context, releaser *blockpernode.RejoinReleaser, log logr.Logger) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			released, err := releaser.Release(ctx)
+			if err != nil {
+				log.Error(err, "Cannot evaluate the BlockPerNode rejoin-cordon release; retrying")
+				continue
+			}
+			if released {
+				log.Info("Released the boot unit's cordon after a healthy rejoin with no remediation CR")
+				return
+			}
+		}
+	}
+}
+
+// bpnConfigEventReporter returns a best-effort reporter that publishes an
+// Event on the agent's SBR configuration object (AGT-06: a resumed decision
+// and a budget refusal must be visible without host access). The Event is
+// constructed explicitly with both namespaces set - a plain recorder derives
+// an unusable namespace from some objects (see the Node-event transport fix
+// in #205).
+func bpnConfigEventReporter(
+	c client.Client, configName, namespace string, log logr.Logger,
+) func(eventType, reason, message string) {
+	if c == nil || configName == "" || namespace == "" {
+		return func(eventType, reason, message string) {}
+	}
+	return func(eventType, reason, message string) {
+		event := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: strings.ToLower(reason) + "-",
+				Namespace:    namespace,
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:       "StorageBasedRemediationConfig",
+				Name:       configName,
+				Namespace:  namespace,
+				APIVersion: v1alpha1.GroupVersion.String(),
+			},
+			Reason:         reason,
+			Message:        message,
+			Type:           eventType,
+			Source:         corev1.EventSource{Component: "sbr-agent"},
+			FirstTimestamp: metav1.Now(),
+			LastTimestamp:  metav1.Now(),
+			Count:          1,
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := c.Create(ctx, event); err != nil {
+				log.Error(err, "Cannot publish the agent configuration event", "reason", reason)
+			}
+		}()
+	}
+}
+
 // probeOpenReporter emits one event when the probe open failure reason changes.
 // It never sets the storage condition: a missing or unattached probe is a
 // configuration or CSI problem, and rebooting the node does not fix it.
@@ -516,6 +891,10 @@ func runAgentObservationLoop(
 	interval, publishTimeout time.Duration,
 	maxFailures int,
 	status func() blockpernode.ProbeStatus,
+	// committed reports whether the reset was committed for this boot. Once
+	// it returns true the writer never clears the storage condition: the
+	// cluster already holds the evidence that led to the reset.
+	committed func() bool,
 	events func(eventType, reason, message string),
 	log logr.Logger,
 ) {
@@ -565,6 +944,11 @@ func runAgentObservationLoop(
 		log.Info("Client does not support watch; publishing on every interval")
 	}
 	publish := func() bool {
+		if committed != nil && committed() {
+			// The reset is committed: the condition stays for the rest of
+			// this boot and no observation may clear it.
+			return true
+		}
 		if watchSupported && store.Current() == nil {
 			// The watch has not delivered the Node yet, or the Node is gone.
 			// Do not fall back to a GET on every tick while the API is down.

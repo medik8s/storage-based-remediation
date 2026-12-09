@@ -31,7 +31,7 @@ var _ = Describe("BlockPerNode observation loop", func() {
 			return blockpernode.ProbeStatus{Healthy: true, Completed: 1}
 		}
 		go runAgentObservationLoop(loopCtx, counted, node.Name, observationProducer(),
-			50*time.Millisecond, 5*time.Second, 3, status, nil, logr.Discard())
+			50*time.Millisecond, 5*time.Second, 3, status, nil, nil, logr.Discard())
 
 		Consistently(func() int32 { return counted.gets.Load() }, 500*time.Millisecond, 25*time.Millisecond).
 			Should(BeZero(), "stable probes must not issue Node GETs")
@@ -52,7 +52,7 @@ var _ = Describe("BlockPerNode observation loop", func() {
 			return blockpernode.ProbeStatus{Healthy: true, Completed: 1}
 		}
 		go runAgentObservationLoop(loopCtx, counted, node.Name, observationProducer(),
-			50*time.Millisecond, 5*time.Second, 3, status, nil, logr.Discard())
+			50*time.Millisecond, 5*time.Second, 3, status, nil, nil, logr.Discard())
 
 		failure.Store(true)
 		Eventually(func() int32 { return counted.patches.Load() }, 5*time.Second, 50*time.Millisecond).
@@ -77,7 +77,7 @@ var _ = Describe("BlockPerNode observation loop", func() {
 			}
 		}
 		go runAgentObservationLoop(loopCtx, counted, node.Name, observationProducer(),
-			50*time.Millisecond, 5*time.Second, 3, status, nil, logr.Discard())
+			50*time.Millisecond, 5*time.Second, 3, status, nil, nil, logr.Discard())
 
 		Eventually(func() int32 { return counted.patches.Load() }, 3*time.Second, 25*time.Millisecond).
 			Should(BeNumerically(">=", 2), "a failed patch must be retried without a probe transition")
@@ -91,7 +91,7 @@ var _ = Describe("BlockPerNode observation loop", func() {
 			return blockpernode.ProbeStatus{Failures: 3, Submitted: 1}
 		}
 		go runAgentObservationLoop(loopCtx, blocked, "unused", observationProducer(),
-			50*time.Millisecond, 80*time.Millisecond, 3, status, nil, logr.Discard())
+			50*time.Millisecond, 80*time.Millisecond, 3, status, nil, nil, logr.Discard())
 
 		Eventually(func() int32 { return blocked.gets.Load() }, 3*time.Second, 25*time.Millisecond).
 			Should(BeNumerically(">=", 2), "a stalled API call must time out and the loop must retry")
