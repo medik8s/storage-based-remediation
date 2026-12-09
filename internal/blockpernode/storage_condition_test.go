@@ -21,6 +21,33 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
 
+// A storage-state write is required when the status or the reason changes,
+// but not when only the message (the error text) differs: error strings vary
+// between failures and must not trigger per-interval Node writes.
+func TestSameStorageStateRequiresWriteOnReasonButNotMessage(t *testing.T) {
+	storageNode := func(status corev1.ConditionStatus, reason, message string) *corev1.Node {
+		return &corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
+			Type: corev1.NodeConditionType(StorageCondition), Status: status, Reason: reason, Message: message,
+		}}}}
+	}
+	if !SameStorageState(storageNode(corev1.ConditionTrue, "ProbeIOFailed", "error one"),
+		storageNode(corev1.ConditionTrue, "ProbeIOFailed", "error two")) {
+		t.Fatal("message-only change must not require a write")
+	}
+	if SameStorageState(storageNode(corev1.ConditionTrue, "ProbeIOFailed", "error one"),
+		storageNode(corev1.ConditionTrue, "ProbeNotAttached", "error one")) {
+		t.Fatal("reason change must require a write")
+	}
+	if SameStorageState(storageNode(corev1.ConditionTrue, "ProbeIOFailed", "error one"),
+		storageNode(corev1.ConditionFalse, "ProbeIOFailed", "error one")) {
+		t.Fatal("status change must require a write")
+	}
+	if !SameStorageState(storageNode(corev1.ConditionTrue, "ProbeIOFailed", "error one"),
+		storageNode(corev1.ConditionTrue, "ProbeIOFailed", "error one")) {
+		t.Fatal("identical storage states must not require a write")
+	}
+}
+
 func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS is required for real API checks")
@@ -66,14 +93,47 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	}
 	version := current.ResourceVersion
 	transition := Condition(current).LastTransitionTime
-	if err := PatchCondition(ctx, c, current, corev1.ConditionTrue, "ignored", "same status", time.Now()); err != nil {
+	// Same status, reason and message: the request is a no-op. (A new
+	// message alone is filtered by the writer-level SameStorageState dedup;
+	// patchStorageState itself writes whatever it is told.)
+	if err := PatchCondition(ctx, c, current, corev1.ConditionTrue,
+		"HeartbeatTimeout", "target failed", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
 		t.Fatal(err)
 	}
 	if current.ResourceVersion != version || !Condition(current).LastTransitionTime.Equal(&transition) {
-		t.Fatal("same-status request changed the Node")
+		t.Fatal("same-status same-reason request changed the Node")
+	}
+	// Same status with a new reason - for example a watcher-preempted
+	// condition refreshed by the local agent: the reason and message land,
+	// the last transition time is preserved.
+	if err := PatchCondition(ctx, c, current, corev1.ConditionTrue,
+		"StorageHeartbeatExpired", "watcher evidence", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+		t.Fatal(err)
+	}
+	refreshed := Condition(current)
+	if refreshed.Reason != "StorageHeartbeatExpired" || refreshed.Message != "watcher evidence" {
+		t.Fatalf("same-status reason refresh did not land: %+v", refreshed)
+	}
+	if !refreshed.LastTransitionTime.Equal(&transition) {
+		t.Fatal("same-status reason refresh moved LastTransitionTime")
+	}
+	// Republishing the identical condition does not write again.
+	version = current.ResourceVersion
+	if err := PatchCondition(ctx, c, current, corev1.ConditionTrue,
+		"StorageHeartbeatExpired", "watcher evidence", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), current); err != nil {
+		t.Fatal(err)
+	}
+	if current.ResourceVersion != version {
+		t.Fatal("identical republish wrote the Node again")
 	}
 	if err := PatchCondition(ctx, c, current, corev1.ConditionFalse, "Recovered", "fresh recovery", time.Now()); err != nil {
 		t.Fatal(err)
@@ -209,10 +269,15 @@ func TestConditionalStoragePatchWithAPIServer(t *testing.T) {
 	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionTrue, "ProbeReadTimeout", time.Now(), replacement, 1); err != nil {
 		t.Fatal(err)
 	}
-	current = assertAtomic(corev1.ConditionTrue, "HeartbeatTimeout", replacement, 1)
+	current = assertAtomic(corev1.ConditionTrue, "ProbeReadTimeout", replacement, 1)
 	order, _ := CurrentOrder(current)
-	if order.FailureRevision == originalOrder.FailureRevision || !reflect.DeepEqual(*Condition(current), originalCondition) || order.CompletedProducer != producer || order.CompletedSequence != 100 {
-		t.Fatalf("same-status failure changed condition or completion: order=%+v condition=%+v", order, Condition(current))
+	// The same-status report from the replacement producer refreshes the
+	// condition reason and message, preserves the transition time, replaces
+	// the failure entry, and leaves the completion untouched.
+	if order.FailureRevision == originalOrder.FailureRevision ||
+		!Condition(current).LastTransitionTime.Equal(&originalCondition.LastTransitionTime) ||
+		order.CompletedProducer != producer || order.CompletedSequence != 100 {
+		t.Fatalf("same-status replacement report misapplied: order=%+v condition=%+v", order, Condition(current))
 	}
 	if err := PatchWatcherObservation(ctx, c, current.DeepCopy(), corev1.ConditionFalse, "Recovered", time.Now(), replacement, 2); err != nil {
 		t.Fatal(err)
@@ -264,9 +329,6 @@ func (s *countedStorageStatus) Patch(ctx context.Context, node client.Object, pa
 
 // PatchCondition preserves other Node fields and rejects a changed resource version.
 func PatchCondition(ctx context.Context, c client.Client, node *corev1.Node, status corev1.ConditionStatus, reason, message string, now time.Time) error {
-	if old := Condition(node); old != nil && old.Status == status {
-		return nil
-	}
 	return patchStorageState(ctx, c, node, status, reason, message, now, nil)
 }
 

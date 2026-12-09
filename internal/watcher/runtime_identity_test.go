@@ -217,8 +217,23 @@ func TestRunningWatcherRecordsNewProducerFailureWhileUnhealthy(t *testing.T) {
 		if c.patches.Load() != 1 || !ok || order.FailureProducer != producerB || order.FailureSequence != 1 || order.FailureRevision == "" || order.FailureRevision == "revision-A" {
 			t.Fatalf("B1 did not replace A45: patches=%d order=%+v", c.patches.Load(), order)
 		}
-		if order.CompletedProducer != testProducer || order.CompletedSequence != 40 || !reflect.DeepEqual(current.Status, initial.Status) || !reflect.DeepEqual(current.Spec, initial.Spec) || !reflect.DeepEqual(current.Labels, initial.Labels) || blockpernode.AgentObservation(current) != annotation || current.Annotations["example.test/unrelated"] != "keep" {
-			t.Fatal("same-status failure changed the condition, agent annotation, or unrelated Node data")
+		if order.CompletedProducer != testProducer || order.CompletedSequence != 40 ||
+			!reflect.DeepEqual(current.Spec, initial.Spec) || !reflect.DeepEqual(current.Labels, initial.Labels) ||
+			blockpernode.AgentObservation(current) != annotation || current.Annotations["example.test/unrelated"] != "keep" {
+			t.Fatal("same-status failure changed the agent annotation or unrelated Node data")
+		}
+		// The same-status report from the new producer refreshes the
+		// condition reason and message, and preserves the transition and
+		// heartbeat times: LastTransitionTime marks the last status change.
+		condition := blockpernode.Condition(current)
+		wantTransition := metav1.NewTime(time.Unix(1200, 0))
+		wantHeartbeat := metav1.NewTime(time.Unix(1234, 0))
+		if condition == nil || condition.Status != corev1.ConditionTrue ||
+			condition.Reason != "HeartbeatTimeout" ||
+			condition.Message == "Preserve this complete condition" ||
+			!condition.LastTransitionTime.Equal(&wantTransition) ||
+			!condition.LastHeartbeatTime.Equal(&wantHeartbeat) {
+			t.Fatalf("same-status report did not refresh the reason with times preserved: %+v", condition)
 		}
 		deliverIdentityNode(r, current)
 		before := len(reader.times)

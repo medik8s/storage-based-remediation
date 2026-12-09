@@ -70,7 +70,14 @@ func patchStorageState(ctx context.Context, c client.Client, node *corev1.Node, 
 	patch.Metadata.UID, patch.Metadata.ResourceVersion, patch.Metadata.Annotations = node.UID, node.ResourceVersion, annotations
 	condition := corev1.NodeCondition{Type: corev1.NodeConditionType(StorageCondition), Status: status, Reason: reason, Message: message, LastTransitionTime: metav1.NewTime(now)}
 	if old := Condition(node); old != nil && old.Status == status {
-		condition = *old
+		// A same-status update refreshes the reason and message but keeps
+		// the timestamps: LastTransitionTime marks the last STATUS change
+		// (preserving it keeps condition-duration consumers such as NHC
+		// from being reset by a reason refresh), and LastHeartbeatTime
+		// must be carried over explicitly because a zeroed metav1.Time is
+		// not omitted from the patch.
+		condition.LastTransitionTime = old.LastTransitionTime
+		condition.LastHeartbeatTime = old.LastHeartbeatTime
 	}
 	patch.Status.Conditions = []corev1.NodeCondition{condition}
 	data, err := json.Marshal(patch)
