@@ -298,3 +298,49 @@ func TestOpenProbeClassifiesMissingAndUnattached(t *testing.T) {
 		t.Fatalf("missing device = %v, %s, %v", device, reason, err)
 	}
 }
+
+func TestProbeResultReasonsAreOnlyObservableReasons(t *testing.T) {
+	want := []string{
+		ProbeReasonNotProvisioned,
+		ProbeReasonNotAttached,
+		ProbeReasonIOFailed,
+		ProbeReasonStorageUnhealthy,
+	}
+	got := ResultReasons()
+	if len(got) != len(want) {
+		t.Fatalf("ResultReasons() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ResultReasons() = %v, want %v", got, want)
+		}
+	}
+	for _, reason := range got {
+		if reason == "BackendUnqualified" {
+			t.Fatal("BackendUnqualified is a configuration validation outcome, not a probe reason")
+		}
+	}
+}
+
+func TestProbeKeepsFailureCauseAtThreshold(t *testing.T) {
+	p, err := NewProbe(&fakeProbeDevice{}, time.Second, time.Second, 2, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeErr := fmt.Errorf("write failed")
+	p.recordFailure(ProbeReasonIOFailed, probeErr)
+	// The failure counter accepts at most one increment per interval.
+	p.lastFailure = time.Time{}
+	p.recordFailure(ProbeReasonIOFailed, probeErr)
+	status := p.Status()
+	if status.Healthy || status.Reason != ProbeReasonStorageUnhealthy || status.Cause != ProbeReasonIOFailed {
+		t.Fatalf("threshold status = %+v, want aggregate reason and IO cause", status)
+	}
+	if status.LastError != probeErr.Error() {
+		t.Fatalf("last error = %q, want %q", status.LastError, probeErr.Error())
+	}
+	p.recordSuccess(sbdprotocol.PerNodeHeartbeat{Sequence: 1})
+	if status := p.Status(); status.Cause != "" || status.Reason != "" || status.Failures != 0 {
+		t.Fatalf("recovery kept failure detail: %+v", status)
+	}
+}

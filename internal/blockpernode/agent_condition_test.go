@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -341,6 +342,115 @@ func TestAgentObservationWriterWithNodeSourceSkipsNodeReads(t *testing.T) {
 	}
 }
 
+func TestAgentObservationWriterEmitsEventsBeforeCondition(t *testing.T) {
+	ctx, c, stop := startWriterTestEnv(t)
+	defer stop()
+	node := createReadyNode(t, ctx, c, "event-node")
+	producer := sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+	log := newEventLog()
+	writer, _ := newTestObservationWriter(t, c, node.Name, producer, 3)
+	writer.Events = log.publisher()
+
+	// Below the threshold nothing is published, but the probe reason is still
+	// visible as an event.
+	if err := writer.Publish(ctx, statusOf(ProbeStatus{
+		Failures: 1, Cause: ProbeReasonIOFailed, LastError: "write failed",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if condition := Condition(getNode(t, ctx, c, node.Name)); condition != nil {
+		t.Fatalf("pre-threshold failure wrote a condition: %+v", condition)
+	}
+	if got := log.next(t); got != wantIOFailedEvent {
+		t.Fatalf("event = %q, want the probe cause", got)
+	}
+}
+
+func TestAgentObservationWriterEmitsOneEventPerReasonTransition(t *testing.T) {
+	log := newEventLog()
+	w := &AgentObservationWriter{
+		NodeName: "events-node", MaxFailures: 3, Events: log.publisher(),
+	}
+	failed := ProbeStatus{Failures: 1, Cause: ProbeReasonIOFailed, LastError: "write failed"}
+	w.emitProbeEvents(failed)
+	w.emitProbeEvents(ProbeStatus{Failures: 2, Cause: ProbeReasonIOFailed})
+	w.emitProbeEvents(ProbeStatus{Failures: 3, Cause: ProbeReasonIOFailed})
+	w.emitProbeEvents(ProbeStatus{Failures: 3, Cause: ProbeReasonIOFailed})
+	w.emitProbeEvents(ProbeStatus{})
+
+	want := []string{
+		"Warning ProbeIOFailed",
+		"Warning StoragePathUnhealthy",
+		"Normal ProbeRecovered",
+	}
+	for _, wantEvent := range want {
+		if got := log.next(t); got != wantEvent {
+			t.Fatalf("event = %q, want %q", got, wantEvent)
+		}
+	}
+	if extra := log.remaining(); extra != 0 {
+		t.Fatalf("unexpected %d extra events", extra)
+	}
+}
+
+func TestAgentObservationWriterEmitsEventWhenCauseChanges(t *testing.T) {
+	log := newEventLog()
+	w := &AgentObservationWriter{NodeName: "cause-node", MaxFailures: 3, Events: log.publisher()}
+	w.emitProbeEvents(ProbeStatus{Failures: 1, Cause: ProbeReasonIOFailed})
+	w.emitProbeEvents(ProbeStatus{Failures: 2, Cause: ProbeReasonNotAttached})
+	if got := log.next(t); got != wantIOFailedEvent {
+		t.Fatalf("first event = %q", got)
+	}
+	if got := log.next(t); got != "Warning ProbeNotAttached" {
+		t.Fatalf("second event = %q", got)
+	}
+}
+
+func TestAgentObservationWriterEventsAreOptional(t *testing.T) {
+	w := &AgentObservationWriter{NodeName: "no-events", MaxFailures: 3}
+	w.emitProbeEvents(ProbeStatus{Failures: 3, Cause: ProbeReasonIOFailed})
+	w.emitProbeEvents(ProbeStatus{})
+}
+
+// wantIOFailedEvent is the expected publisher capture for the probe I/O
+// failure cause event.
+const wantIOFailedEvent = "Warning " + ProbeReasonIOFailed
+
+// eventLog captures the events handed to the injected publisher as
+// "type reason" strings.
+type eventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func newEventLog() *eventLog { return &eventLog{} }
+
+func (l *eventLog) publisher() func(eventType, reason, message string) {
+	return func(eventType, reason, message string) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.events = append(l.events, eventType+" "+reason)
+	}
+}
+
+func (l *eventLog) next(t *testing.T) string {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.events) == 0 {
+		t.Fatal("timed out waiting for an event")
+	}
+	got := l.events[0]
+	l.events = l.events[1:]
+	return got
+}
+
+func (l *eventLog) remaining() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
+}
+
 func startWriterTestEnv(t *testing.T) (context.Context, client.Client, func()) {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -421,11 +531,19 @@ func verifyFailureTransitions(
 	jitter *jitterCounter,
 ) {
 	t.Helper()
-	if err := writer.Publish(ctx, statusOf(ProbeStatus{Failures: 3, Submitted: 1})); err != nil {
+	if err := writer.Publish(ctx, statusOf(ProbeStatus{
+		Failures: 3, Submitted: 1, Cause: ProbeReasonIOFailed, LastError: "probe failed",
+	})); err != nil {
 		t.Fatal(err)
 	}
 	live := getNode(t, ctx, c, writer.NodeName)
 	condition := requireCondition(t, live, corev1.ConditionTrue)
+	if condition.Reason != ProbeReasonIOFailed {
+		t.Fatalf("condition reason = %q, want the probe cause %q", condition.Reason, ProbeReasonIOFailed)
+	}
+	if !strings.Contains(condition.Message, "probe failed") {
+		t.Fatalf("condition message = %q, want the probe error", condition.Message)
+	}
 	order := readAgentStorageOrder(live)
 	if order.FailureSequence != 1 || order.FailureProducer != writer.Producer || order.FailureRevision == "" {
 		t.Fatalf("failure boundary not recorded: %+v", order)
@@ -445,14 +563,18 @@ func verifyFailureTransitions(
 
 	counted := &statusPatchCounter{Client: c}
 	writer.Client = counted
-	if err := writer.Publish(ctx, statusOf(ProbeStatus{Failures: 3, Submitted: 1})); err != nil {
+	if err := writer.Publish(ctx, statusOf(ProbeStatus{
+		Failures: 3, Submitted: 1, Cause: ProbeReasonIOFailed,
+	})); err != nil {
 		t.Fatal(err)
 	}
 	if counted.patches != 0 || jitter.calls != 1 {
 		t.Fatalf("coalesced failure wrote %d patches and %d jitters", counted.patches, jitter.calls)
 	}
 
-	if err := writer.Publish(ctx, statusOf(ProbeStatus{Failures: 3, Submitted: 2})); err != nil {
+	if err := writer.Publish(ctx, statusOf(ProbeStatus{
+		Failures: 3, Submitted: 2, Cause: ProbeReasonIOFailed,
+	})); err != nil {
 		t.Fatal(err)
 	}
 	if counted.patches != 1 {
