@@ -660,6 +660,24 @@ var _ = Describe("BlockPerNode claim: the gate under a live configuration", func
 		Expect(gate(context.Background(), claimNode(), noderestrictions.Record{})).To(MatchError(errPeerNotYetDue))
 	})
 
+	It("lets a peer through a pending delay when the request is already accepted", func() {
+		remediation := claimBoundRequest("aaaa")
+		remediation.Status.Conditions = append(remediation.Status.Conditions, metav1.Condition{
+			Type:               string(medik8sv1alpha1.SBRRemediationConditionAccepted),
+			Status:             metav1.ConditionTrue,
+			Reason:             reasonTargetConfirmedCordon,
+			LastTransitionTime: metav1.Now(),
+		})
+		config := claimConfig(claimConfigUID, false)
+		delay := metav1.Duration{Duration: time.Hour}
+		config.Spec.PeerCordonDelay = &delay
+		reconciler, _ := newClaimReconciler(remediation, claimNode(), config)
+
+		gate := reconciler.canAct(client.ObjectKeyFromObject(remediation), remediation.UID, true)
+
+		Expect(gate(context.Background(), claimNode(), noderestrictions.Record{})).To(Succeed())
+	})
+
 	It("lets the target act without a peer cordon delay", func() {
 		remediation := claimBoundRequest("aaaa")
 		config := claimConfig(claimConfigUID, false)

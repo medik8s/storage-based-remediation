@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -136,6 +137,49 @@ func envClaimRequest(fixture *envClaimFixture, namespace string) *medik8sv1alpha
 	}
 	Expect(k8sClient.Create(ctx, remediation)).To(Succeed())
 	return remediation
+}
+
+// uncordonAfterWrite wraps the typed Node client for one spec: after a
+// successful conditional write it makes the Node schedulable again, so the
+// reconciler's confirmation read happens while the write is already undone.
+type uncordonAfterWrite struct {
+	noderestrictions.NodeClient
+}
+
+func (u uncordonAfterWrite) Patch(ctx context.Context, name string, pt types.PatchType, data []byte,
+	opts metav1.PatchOptions, subresources ...string,
+) (*corev1.Node, error) {
+	node, err := u.NodeClient.Patch(ctx, name, pt, data, opts, subresources...)
+	if err != nil {
+		return node, err
+	}
+	if _, err := u.NodeClient.Patch(ctx, name, types.StrategicMergePatchType,
+		[]byte(`{"spec":{"unschedulable":false}}`), opts); err != nil {
+		return node, err
+	}
+	return node, nil
+}
+
+// envClaimReconcilerWithNodes is envClaimReconciler with an injected Node
+// client, for wrappers that change how writes land.
+func envClaimReconcilerWithNodes(
+	fixture *envClaimFixture, ownNodeName string, nodes noderestrictions.NodeClient,
+) *SBRRemediationReconciler {
+	reconciler := &SBRRemediationReconciler{
+		Client:   k8sClient,
+		Scheme:   k8sClient.Scheme(),
+		Recorder: record.NewFakeRecorder(64),
+	}
+	reconciler.SetOwnNodeInfo(1, ownNodeName)
+	reconciler.SetSBRConfigRef(fixture.config.Name, fixture.config.Namespace)
+	reconciler.SetSBRDevices(nil, nil)
+	apiReader, err := client.New(cfg, client.Options{Scheme: k8sClient.Scheme()})
+	Expect(err).NotTo(HaveOccurred())
+	reconciler.SetBlockPerNode(apiReader, noderestrictions.Writer{
+		Nodes: nodes,
+		Retry: noderestrictions.Retry{Attempts: 5, Delay: 20 * time.Millisecond, CallTimeout: time.Second * 5},
+	})
+	return reconciler
 }
 
 // envClaimReconciler returns a reconciler that believes it runs on ownNodeName.
@@ -320,28 +364,55 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 			peer := envClaimReconciler(fixture, "some-other-node")
+			// Prepare the request so the first reconcile pass skips the
+			// identity and finalizer steps and reaches the peer-delay branch
+			// itself; otherwise the loop would stop on the one-second
+			// finalizer requeue and never test the delay.
+			envClaimPrepare(remediation, fixture.node.UID, fixture.config.UID)
 
 			before := envClaimLiveNode(fixture.node.Name)
 
-			var result = struct {
-				requeue time.Duration
-			}{}
-			for pass := 0; pass < envClaimPasses; pass++ {
-				passResult, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
-				Expect(err).NotTo(HaveOccurred())
-				if passResult.RequeueAfter > 0 {
-					result.requeue = passResult.RequeueAfter
-					break
-				}
-			}
+			result, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
 
-			Expect(result.requeue).To(BeNumerically(">", 0))
-			Expect(result.requeue).To(BeNumerically("<=", time.Hour))
+			Expect(err).NotTo(HaveOccurred())
+			// The requeue must carry the remaining delay, down to a
+			// tolerance for the time the setup spent.
+			Expect(result.RequeueAfter).To(BeNumerically(">", 30*time.Minute))
+			Expect(result.RequeueAfter).To(BeNumerically("<=", time.Hour))
 
 			after := envClaimLiveNode(fixture.node.Name)
 			Expect(after.ResourceVersion).To(Equal(before.ResourceVersion))
 			Expect(after.Spec.Unschedulable).To(BeFalse())
 			Expect(envClaimAccepted(remediation)).To(BeNil())
+		})
+
+		It("does not hold an accepted request behind the peer delay", func() {
+			fixture := envClaimSetup(time.Hour, false)
+			remediation := envClaimRequest(fixture, fixture.namespace)
+
+			// The target accepts at once; the delay never applies to it.
+			target := envClaimReconciler(fixture, fixture.node.Name)
+			Expect(envClaimDrive(target, remediation)).To(Succeed())
+			Expect(envClaimAccepted(remediation)).NotTo(BeNil())
+
+			// The target goes away: a peer repairing the established cordon
+			// must not be held by the one-hour delay again.
+			Expect(envClaimLiveNode(fixture.node.Name).Spec.Unschedulable).To(BeTrue())
+			live := envClaimLiveNode(fixture.node.Name)
+			live.Spec.Unschedulable = false
+			Expect(k8sClient.Update(ctx, live)).To(Succeed())
+
+			peer := envClaimReconciler(fixture, "some-other-node")
+			result, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(cordonRepairRecheck), "a repair pass must not wait out the peer delay")
+			accepted := envClaimAccepted(remediation)
+			Expect(accepted).NotTo(BeNil())
+			Expect(accepted.Reason).To(Equal(envClaimTargetReason), "the repair keeps the existing acceptance")
+			Eventually(func() bool {
+				return envClaimLiveNode(fixture.node.Name).Spec.Unschedulable
+			}, time.Second*10, time.Millisecond*100).Should(BeTrue(), "the peer restores the cordon")
 		})
 
 		It("lets the peer claim once the delay has elapsed", func() {
@@ -783,12 +854,20 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			Expect(node.Spec.Unschedulable).To(BeFalse())
 		})
 
-		It("never accepts while the live Node is schedulable", func() {
+		It("never accepts when the cordon is undone before the confirmation read", func() {
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
-			envClaimPrepare(remediation, types.UID("00000000-0000-4000-8000-000000000000"), fixture.config.UID)
-			target := envClaimReconciler(fixture, fixture.node.Name)
+			// The real Node identity, so the Writer's cordon write succeeds
+			// and the flow reaches the confirmation read.
+			envClaimPrepare(remediation, fixture.node.UID, fixture.config.UID)
 
+			clientset, err := kubernetes.NewForConfig(cfg)
+			Expect(err).NotTo(HaveOccurred())
+			target := envClaimReconcilerWithNodes(fixture, fixture.node.Name,
+				uncordonAfterWrite{NodeClient: clientset.CoreV1().Nodes()})
+
+			// The wrapper commits the cordon write and immediately undoes
+			// it; without the confirmation check the acceptance would land.
 			Expect(target.cordonAndAccept(ctx, envClaimLiveRequest(remediation), envClaimTargetReason, "", false)).
 				NotTo(Succeed())
 
