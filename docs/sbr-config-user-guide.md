@@ -371,10 +371,11 @@ A completed raw read can qualify even if heartbeat decoding then fails.
 The result does not report current heartbeat health, representative workload storage, or backend qualification.
 It grants no runtime permission and requires no storage qualification gate.
 
-The controller consumes the `SBRStorageReadValidated` custom condition on an owned watcher Pod.
-That condition does not change operational Pod Ready.
-RHWA-2171 and RHWA-2172 must supply the target metadata, scoped permissions, and raw-read condition producer.
-Until those changes arrive, the controller can report pending validation.
+The watcher publishes a complete raw read through `SBRStorageReadValidated` on its own Pod.
+The watcher checks the Pod UID before it writes the condition.
+The configuration controller grants the watcher permission to get Pods and patch Pod status in the configuration namespace.
+The condition does not change operational Pod Ready.
+Use matching operator and watcher images to publish and consume the result.
 
 Use the operator logs to diagnose StorageClass errors, probe claim failures, and device attachment.
 When the controller cannot confirm attachment, it logs matching volume failure Events for the current agent Pod.

@@ -39,11 +39,13 @@ import (
 )
 
 const (
-	watcherGroupLabel  = "sbr.medik8s.io/watcher-group"
-	placementRepair    = "sbr.medik8s.io/placement-repair-for"
-	watcherAccountName = "sbr-watcher"
-	watcherRoleName    = "sbr-operator-sbr-watcher-role"
-	privilegedSCCRole  = "sbr-operator-sbr-agent-privileged-scc"
+	watcherGroupLabel     = "sbr.medik8s.io/watcher-group"
+	placementRepair       = "sbr.medik8s.io/placement-repair-for"
+	watcherAccountName    = "sbr-watcher"
+	watcherRoleName       = "sbr-operator-sbr-watcher-role"
+	watcherReceiptRole    = "sbr-operator-sbr-watcher-read-receipt-role"
+	watcherReceiptBinding = "sbr-watcher-read-receipt"
+	privilegedSCCRole     = "sbr-operator-sbr-agent-privileged-scc"
 )
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
@@ -52,6 +54,8 @@ const (
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses;csinodes;csidrivers,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=sbr-operator-sbr-watcher-read-receipt-role,verbs=bind
 
 type watcherGroup struct {
 	ID    string
@@ -356,6 +360,9 @@ func (r *StorageBasedRemediationConfigReconciler) ensureWatcherPermissions(ctx c
 		fmt.Errorf("watcher service account belongs to another owner"), fmt.Errorf("watcher binding belongs to another owner")); err != nil {
 		return err
 	}
+	if err := r.ensureWatcherReceiptBinding(ctx, config); err != nil {
+		return err
+	}
 	if !openShift {
 		return nil
 	}
@@ -367,6 +374,23 @@ func (r *StorageBasedRemediationConfigReconciler) ensureWatcherPermissions(ctx c
 		}
 		binding.Labels = map[string]string{blockpernode.ConfigurationUIDLabel: string(config.UID), "app.kubernetes.io/managed-by": SBROperatorName}
 		binding.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: privilegedSCCRole}
+		binding.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: watcherAccountName, Namespace: config.Namespace}}
+		return nil
+	})
+	return err
+}
+
+func (r *StorageBasedRemediationConfigReconciler) ensureWatcherReceiptBinding(ctx context.Context, config *api.StorageBasedRemediationConfig) error {
+	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: watcherReceiptBinding, Namespace: config.Namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: watcherReceiptRole}
+		if binding.ResourceVersion != "" && (!ownedBy(binding, config.UID) || binding.RoleRef != roleRef) {
+			return fmt.Errorf("watcher receipt binding has a different owner or role")
+		}
+		if err := controllerutil.SetControllerReference(config, binding, r.Scheme); err != nil {
+			return err
+		}
+		binding.RoleRef = roleRef
 		binding.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: watcherAccountName, Namespace: config.Namespace}}
 		return nil
 	})
@@ -803,6 +827,10 @@ func (r *StorageBasedRemediationConfigReconciler) discoverProbe(ctx context.Cont
 		timing = nil
 	}
 	mapping := &blockpernode.ProbeMapping{AgentPodUID: pod.UID, ClaimName: pvc.Name, ClaimUID: pvc.UID, DevicePath: blockpernode.DevicePath(index)}
+	if classUID := pvc.Annotations[probeClassUIDMarker]; classUID != "" {
+		mapping.StorageClassName = *pvc.Spec.StorageClassName
+		mapping.StorageClassUID = types.UID(classUID)
+	}
 	return mapping, timing, pv, nil
 }
 
@@ -995,7 +1023,10 @@ func buildWatcherDeployment(config *api.StorageBasedRemediationConfig, assignmen
 	data, _ := json.Marshal(assignment)
 	managed := map[string]string{blockpernode.ConfigurationUIDLabel: string(config.UID), watcherGroupLabel: assignment.Group}
 	container := corev1.Container{Name: "sbr-watcher", Image: image, Command: []string{"/usr/local/bin/sbr-watcher"}, Env: []corev1.EnvVar{{Name: blockpernode.TargetsEnv, Value: string(data)}, {Name: blockpernode.NodeNameEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"}}}}, SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("64Mi")}}}
-	container.Env = append(container.Env, podUIDEnv())
+	container.Env = append(container.Env, podUIDEnv(),
+		corev1.EnvVar{Name: blockpernode.PodNameEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		corev1.EnvVar{Name: blockpernode.PodNamespaceEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
+	)
 	var volumes []corev1.Volume
 	for index, target := range assignment.Targets {
 		if target.Probe != nil {

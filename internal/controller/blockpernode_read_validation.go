@@ -21,45 +21,10 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 )
 
-const (
-	rawReadReceiptLimit                          = 4096
-	storageReadValidated corev1.PodConditionType = "SBRStorageReadValidated"
-)
-
-// The watcher records raw I/O completion separately from heartbeat decoding and operational Ready.
-type rawReadReceipt struct {
-	ConfigurationUID types.UID `json:"configurationUID"`
-	StorageClassName string    `json:"storageClassName"`
-	StorageClassUID  types.UID `json:"storageClassUID"`
-	TargetNodeName   string    `json:"targetNodeName"`
-	TargetNodeUID    types.UID `json:"targetNodeUID"`
-	ClaimName        string    `json:"claimName"`
-	ClaimUID         types.UID `json:"claimUID"`
-}
-
 type acceptedRead struct {
 	success   bool
 	completed metav1.Time
 	entry     string
-}
-
-// These additional probe fields are the RHWA-2171 receipt contract. Its producer is separate work.
-type validationTargets struct {
-	Version   int       `json:"version"`
-	ConfigUID types.UID `json:"configUID"`
-	Group     string    `json:"group"`
-	Targets   []struct {
-		Name  string    `json:"name"`
-		UID   types.UID `json:"uid"`
-		Probe *struct {
-			AgentPodUID      types.UID `json:"agentPodUID"`
-			ClaimName        string    `json:"claimName"`
-			ClaimUID         types.UID `json:"claimUID"`
-			DevicePath       string    `json:"devicePath"`
-			StorageClassName string    `json:"storageClassName"`
-			StorageClassUID  types.UID `json:"storageClassUID"`
-		} `json:"probe"`
-	} `json:"targets"`
 }
 
 func (r *StorageBasedRemediationConfigReconciler) writeConcurrentReadable(ctx context.Context, expected *api.StorageBasedRemediationConfig, class *storagev1.StorageClass, storageErr error) error {
@@ -163,21 +128,21 @@ func (r *StorageBasedRemediationConfigReconciler) validateRawReadReceipt(ctx con
 	}
 	var condition *corev1.PodCondition
 	for i := range watcher.Status.Conditions {
-		if watcher.Status.Conditions[i].Type == storageReadValidated {
+		if watcher.Status.Conditions[i].Type == blockpernode.StorageReadValidated {
 			if condition != nil {
 				return nil
 			}
 			condition = &watcher.Status.Conditions[i]
 		}
 	}
-	if condition == nil || len(condition.Message) > rawReadReceiptLimit || condition.LastProbeTime.IsZero() {
+	if condition == nil || len(condition.Message) > blockpernode.RawReadReceiptLimit || condition.LastProbeTime.IsZero() {
 		return nil
 	}
-	success := condition.Status == corev1.ConditionTrue && condition.Reason == "RawReadSucceeded"
-	if !success && !(condition.Status == corev1.ConditionFalse && condition.Reason == "RawReadFailed") {
+	success := condition.Status == corev1.ConditionTrue && condition.Reason == blockpernode.RawReadSucceeded
+	if !success && !(condition.Status == corev1.ConditionFalse && condition.Reason == blockpernode.RawReadFailed) {
 		return nil
 	}
-	var receipt rawReadReceipt
+	var receipt blockpernode.RawReadReceipt
 	if json.Unmarshal([]byte(condition.Message), &receipt) != nil || receipt.ConfigurationUID != config.UID || receipt.StorageClassName != class.Name || receipt.StorageClassUID != class.UID || receipt.TargetNodeName == "" || receipt.TargetNodeUID == "" || receipt.ClaimName == "" || receipt.ClaimUID == "" {
 		return nil
 	}
@@ -200,7 +165,7 @@ func (r *StorageBasedRemediationConfigReconciler) validateRawReadReceipt(ctx con
 	if container == nil {
 		return nil
 	}
-	var targets validationTargets
+	var targets blockpernode.WatcherTargets
 	count := 0
 	for _, env := range container.Env {
 		if env.Name == blockpernode.TargetsEnv {

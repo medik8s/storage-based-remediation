@@ -31,7 +31,8 @@ A known class identity change requires new validation.
 A failed lookup alone does not prove a class identity change.
 
 Pod Ready, PVC binding, and agent health do not establish this raw read.
-The custom watcher receipt requires separate producer and permission work under RHWA-2171 and RHWA-2172.
+The watcher publishes its result through `SBRStorageReadValidated` on its own Pod.
+A namespaced binding grants the watcher permission to get Pods and patch Pod status in the configuration namespace.
 No backend qualification prerequisite applies.
 The report does not authorize runtime actions or establish representative workload storage.
 

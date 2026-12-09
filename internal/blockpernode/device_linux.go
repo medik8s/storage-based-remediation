@@ -48,7 +48,11 @@ func (d *Device) Read() (sbdprotocol.PerNodeHeartbeat, error) {
 	if n != len(b) {
 		return sbdprotocol.PerNodeHeartbeat{}, fmt.Errorf("short probe read: %d", n)
 	}
-	return sbdprotocol.UnmarshalPerNodeHeartbeat(b)
+	frame, err := sbdprotocol.UnmarshalPerNodeHeartbeat(b)
+	if err != nil {
+		return frame, fmt.Errorf("%w: %w", ErrHeartbeatDecode, err)
+	}
+	return frame, nil
 }
 
 // WriteFrame writes one complete per-node heartbeat slot. The caller must

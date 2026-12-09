@@ -196,9 +196,9 @@ func (f *storageAPIFixture) receipt(node, host *corev1.Node, agent *corev1.Pod, 
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "watcher-receipt", Namespace: f.config.Namespace, Labels: deployment.Spec.Template.Labels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}, Spec: *rs.Spec.Template.Spec.DeepCopy()}
 	pod.Spec.NodeName = host.Name
 	f.create(pod)
-	receipt := rawReadReceipt{ConfigurationUID: f.config.UID, StorageClassName: f.class.Name, StorageClassUID: f.class.UID, TargetNodeName: node.Name, TargetNodeUID: node.UID, ClaimName: claim.Name, ClaimUID: claim.UID}
+	receipt := blockpernode.RawReadReceipt{ConfigurationUID: f.config.UID, StorageClassName: f.class.Name, StorageClassUID: f.class.UID, TargetNodeName: node.Name, TargetNodeUID: node.UID, ClaimName: claim.Name, ClaimUID: claim.UID}
 	encoded, _ = json.Marshal(receipt)
-	condition := corev1.PodCondition{Type: storageReadValidated, Status: corev1.ConditionFalse, Reason: "RawReadFailed", Message: string(encoded), LastProbeTime: metav1.Now(), LastTransitionTime: metav1.Now()}
+	condition := corev1.PodCondition{Type: blockpernode.StorageReadValidated, Status: corev1.ConditionFalse, Reason: blockpernode.RawReadFailed, Message: string(encoded), LastProbeTime: metav1.Now(), LastTransitionTime: metav1.Now()}
 	if success {
 		condition.Status = corev1.ConditionTrue
 		condition.Reason = "RawReadSucceeded"
@@ -519,7 +519,7 @@ func TestBlockPerNodeConfigurationControllerAPI(t *testing.T) {
 				if scenario == "ordinary Ready" {
 					watcher.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 				} else if scenario != "legacy marker" && scenario != "same Node" {
-					var receipt rawReadReceipt
+					var receipt blockpernode.RawReadReceipt
 					if err := json.Unmarshal([]byte(watcher.Status.Conditions[0].Message), &receipt); err != nil {
 						t.Fatal(err)
 					}

@@ -103,6 +103,8 @@ func (c *permissionCreateClient) Create(ctx context.Context, object client.Objec
 		kind = "ServiceAccount"
 	case *rbacv1.ClusterRoleBinding:
 		kind = "ClusterRoleBinding"
+	case *rbacv1.RoleBinding:
+		kind = "RoleBinding"
 	}
 	c.creates = append(c.creates, kind)
 	if kind == c.failKind {
@@ -150,6 +152,14 @@ func TestPerNodePermissionsCreation(t *testing.T) {
 					subjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: config.Namespace}}
 					if !reflect.DeepEqual(binding.Labels, managed) || binding.RoleRef != role || !reflect.DeepEqual(binding.Subjects, subjects) {
 						t.Fatalf("binding labels, role, or subjects changed: %+v", binding)
+					}
+					receiptBinding := &rbacv1.RoleBinding{}
+					if err := r.Get(ctx, client.ObjectKey{Namespace: config.Namespace, Name: watcherReceiptBinding}, receiptBinding); err != nil {
+						t.Fatal(err)
+					}
+					role.Name = watcherReceiptRole
+					if !ownedBy(receiptBinding, config.UID) || receiptBinding.RoleRef != role || !reflect.DeepEqual(receiptBinding.Subjects, subjects) {
+						t.Fatalf("invalid namespaced watcher receipt binding: %+v", receiptBinding)
 					}
 				}
 			})
@@ -204,7 +214,7 @@ func TestPerNodePermissionsCreation(t *testing.T) {
 				}
 			}
 
-			for _, failedKind := range []string{"ServiceAccount", "ClusterRoleBinding"} {
+			for _, failedKind := range []string{"ServiceAccount", "ClusterRoleBinding", "RoleBinding"} {
 				t.Run("create-error-"+failedKind, func(t *testing.T) {
 					r := watcherReconciler()
 					failure := errors.New("permission creation failed")
@@ -214,8 +224,11 @@ func TestPerNodePermissionsCreation(t *testing.T) {
 						t.Fatalf("create error = %v, want %v", err, failure)
 					}
 					wantCreates := []string{"ServiceAccount"}
-					if failedKind == "ClusterRoleBinding" {
+					if failedKind != "ServiceAccount" {
 						wantCreates = append(wantCreates, "ClusterRoleBinding")
+						if failedKind == "RoleBinding" {
+							wantCreates = append(wantCreates, "RoleBinding")
+						}
 						sa := &corev1.ServiceAccount{}
 						if err := r.Get(ctx, client.ObjectKey{Namespace: config.Namespace, Name: name}, sa); err != nil {
 							t.Fatal(err)
