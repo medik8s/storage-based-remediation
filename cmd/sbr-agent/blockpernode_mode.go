@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -24,8 +25,18 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
+	"github.com/medik8s/storage-based-remediation/v5/internal/noderestrictions"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
+)
+
+// Bounds for one Node restriction write. The Writer reads the Node, checks
+// eligibility, and writes conditionally; a conflict costs another read, so the
+// attempts stay few and each API call keeps its own deadline.
+const (
+	nodeWriteAttempts    = 3
+	nodeWriteRetryDelay  = time.Second
+	nodeWriteCallTimeout = 2 * time.Second
 )
 
 // startBlockPerNodePeerManager starts the API-side peer controller before the
@@ -73,11 +84,29 @@ func startBlockPerNodePeerManager(
 		Scheme:   mgr.GetScheme(),
 		Recorder: recorder,
 	}
+
 	// The shared SBD devices do not exist in BlockPerNode. The reconciler
 	// guards fencing on nil devices; probe publication is handled separately.
 	reconciler.SetSBRDevices(nil, nil)
 	reconciler.SetOwnNodeInfo(nodeID, nodeName)
 	reconciler.SetSBRConfigRef(configName, namespace)
+
+	// BlockPerNode reads live objects before every write, so it gets the uncached
+	// API reader. Node restrictions change only through the Writer, which needs the
+	// typed client-go Node client.
+	clientset, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("create Kubernetes clientset: %w", err)
+	}
+	reconciler.SetBlockPerNode(mgr.GetAPIReader(), noderestrictions.Writer{
+		Nodes: clientset.CoreV1().Nodes(),
+		Retry: noderestrictions.Retry{
+			Attempts:    nodeWriteAttempts,
+			Delay:       nodeWriteRetryDelay,
+			CallTimeout: nodeWriteCallTimeout,
+		},
+	})
+
 	if err := reconciler.SetupWithManager(mgr, namespace); err != nil {
 		return fmt.Errorf("setup peer controller: %w", err)
 	}

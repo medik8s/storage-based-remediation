@@ -36,6 +36,7 @@ import (
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
+	"github.com/medik8s/storage-based-remediation/v5/internal/noderestrictions"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 )
@@ -100,6 +101,13 @@ type SBRRemediationReconciler struct {
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
+	// apiReader reads live objects, bypassing the manager's cache, so that every
+	// BlockPerNode check runs against the state the API server holds now.
+	apiReader client.Reader
+	// nodeWriter is the only way BlockPerNode changes a Node's restrictions. It
+	// reads the Node, runs the eligibility check, and writes conditionally.
+	nodeWriter noderestrictions.Writer
+
 	// Retry configurations for API operations
 	statusRetryConfig retry.Config
 	apiRetryConfig    retry.Config
@@ -131,6 +139,8 @@ type SBRRemediationReconciler struct {
 	// StorageValidation status gates fencing. Set via SetSBRConfigRef.
 	sbrConfigName      string
 	sbrConfigNamespace string
+
+	blockPerNode bool // true if the SBR device is in block-per-node mode, false if shared-slot mode
 }
 
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations,verbs=get;list;watch;create;update;patch;delete
@@ -301,7 +311,9 @@ func (r *SBRRemediationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Get node name from remediation name (the name is the node name)
 	nodeName := sbrRemediation.Name
-
+	if r.blockPerNode {
+		return r.reconcileBlockPerNode(ctx, &sbrRemediation)
+	}
 	// Don't fence ourselves
 	if nodeName == r.ownNodeName {
 		logger.Info("Found own node in remediation request, skipping")
