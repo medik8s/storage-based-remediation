@@ -118,6 +118,8 @@ func testStorageGateSharedWatcher(t *testing.T, fixture func(*testing.T) *storag
 					agent := []*corev1.Pod{aPod, bPod}[i]
 					assignment.Targets = append(assignment.Targets, blockpernode.WatcherTarget{Name: node.Name, UID: node.UID, OwnershipGeneration: "generation", Timing: &blockpernode.ProbeTiming{ProbeInterval: metav1.Duration{Duration: time.Second}, IOTimeout: metav1.Duration{Duration: 2 * time.Second}, MaxConsecutiveFailures: 3}, Probe: &blockpernode.ProbeMapping{AgentPodUID: agent.UID, ClaimName: agent.Name + "-probe", ClaimUID: agent.UID, DevicePath: blockpernode.DevicePath(i)}})
 				}
+				assignment.Targets[1].Probe.StorageClassName = f.class.Name
+				assignment.Targets[1].Probe.StorageClassUID = f.class.UID
 				deployment, err := buildWatcherDeployment(f.config, assignment, []string{"existing-host"}, "watcher:pinned")
 				if err != nil {
 					t.Fatal(err)
@@ -136,13 +138,6 @@ func testStorageGateSharedWatcher(t *testing.T, fixture func(*testing.T) *storag
 					t.Fatal(err)
 				}
 				targets[1]["extension"] = json.RawMessage(`{"preserve":true}`)
-				var probe map[string]json.RawMessage
-				if err := json.Unmarshal(targets[1]["probe"], &probe); err != nil {
-					t.Fatal(err)
-				}
-				probe["storageClassName"], _ = json.Marshal(f.class.Name)
-				probe["storageClassUID"], _ = json.Marshal(f.class.UID)
-				targets[1]["probe"], _ = json.Marshal(probe)
 				metadata["targets"], _ = json.Marshal(targets)
 				encoded, _ := json.Marshal(metadata)
 				deployment.Spec.Template.Spec.Containers[0].Env[0].Value = string(encoded)
