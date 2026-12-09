@@ -90,3 +90,42 @@ func TestCurrentOrderAllowsAbsentReportsAndRejectsMalformedData(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentOrderRecordMatchesWatcherContract passes the record produced by the
+// production agent writer through the watcher's parsing and ordering checks.
+func TestAgentOrderRecordMatchesWatcherContract(t *testing.T) {
+	producer := sbdprotocol.Producer{BootID: uuid.New(), Incarnation: uuid.New()}
+	written := agentStorageOrder{
+		FailureRevision:   "agent-failure",
+		FailureProducer:   producer,
+		FailureSequence:   5,
+		CompletedProducer: producer,
+		CompletedSequence: 4,
+	}
+	raw, err := json.Marshal(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "agent-node",
+		Annotations: map[string]string{StorageOrderAnnotation: string(raw)},
+	}}
+	order, ok := CurrentOrder(node)
+	if !ok {
+		t.Fatalf("watcher rejected the agent record: %s", raw)
+	}
+	if order.FailureRevision != written.FailureRevision ||
+		order.FailureProducer != producer || order.FailureSequence != 5 ||
+		order.CompletedProducer != producer || order.CompletedSequence != 4 {
+		t.Fatalf("decoded order = %+v, want %+v", order, written)
+	}
+	if !order.Accepts(corev1.ConditionTrue, producer, 5) {
+		t.Fatal("watcher rejected the same failure sequence")
+	}
+	if order.Accepts(corev1.ConditionFalse, producer, 5) {
+		t.Fatal("watcher accepted recovery at the failure sequence")
+	}
+	if !order.Accepts(corev1.ConditionFalse, producer, 6) {
+		t.Fatal("watcher rejected a later recovery")
+	}
+}

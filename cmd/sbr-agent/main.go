@@ -134,6 +134,9 @@ var (
 	blockPerNode = flag.Bool(agent.FlagBlockPerNode, false,
 		"Use the private per-node probe runtime (BlockPerNode mode)")
 
+	watchdogTestOnly = flag.Bool(agent.FlagWatchdogTestOnly, false,
+		"Allow a non-watchdog test device; the production DaemonSet never sets this")
+
 	// Init mode: initialize block device superblock and exit
 	initMode = flag.Bool(agent.FlagInit, false,
 		"Initialize block device with V1 superblock and exit (used by init job)")
@@ -3233,7 +3236,6 @@ func main() {
 	if *blockPerNode {
 		// The BlockPerNode path starts the API/peer manager before it opens
 		// the private probe. A probe failure must not cancel peer work.
-		journal := openNodeJournal(logger)
 		blockCtx, blockCancel := context.WithCancel(context.Background())
 		blockSignals := make(chan os.Signal, 1)
 		signal.Notify(blockSignals, syscall.SIGINT, syscall.SIGTERM)
@@ -3254,7 +3256,6 @@ func main() {
 			*ioTimeout,
 			*maxConsecutiveFailuresFlag,
 			*detectOnlyMode,
-			journal,
 			logger,
 		)
 		blockCancel()

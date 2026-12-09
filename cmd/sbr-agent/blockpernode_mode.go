@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -22,8 +24,8 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
-	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
+	"github.com/medik8s/storage-based-remediation/v5/internal/hostlock"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
@@ -123,7 +125,6 @@ func runBlockPerNodeMode(
 	interval, timeout time.Duration,
 	maxFailures int,
 	detectOnly bool,
-	journal *bootunit.Journal,
 	log logr.Logger,
 ) error {
 	if configName == "" {
@@ -143,53 +144,52 @@ func runBlockPerNodeMode(
 	if err != nil {
 		log.Error(err, "Cannot create BlockPerNode observation client; the storage condition will not be published")
 	}
+	reportLifecycleEvent := agentLifecycleEventReporter(observationClient, nodeName, namespace, log)
+	// One process owns the host watchdog and journal. The peer controller
+	// above keeps running when this process loses the host lock.
+	lock, err := acquireBlockPerNodeHostLock(ctx, hostlock.Acquire, reportLifecycleEvent, log)
+	if err != nil {
+		return err
+	}
+	if lock == nil {
+		return nil
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			log.Error(err, "Release BlockPerNode host lock")
+		}
+	}()
+	// The journal is opened only after the host lock is held: the lock must
+	// precede the first mutable journal load.
+	journal := openNodeJournal(log)
 	if journal == nil {
 		log.Info("BlockPerNode journal is unavailable; reboot history is Unknown until a later AGT-06/09 slice wires it")
 	}
-	var wd mocks.WatchdogInterface
-	if detectOnly {
-		wd = mocks.NewMockWatchdog(watchdogPath)
-	} else {
-		real, err := watchdog.NewWithSoftdogFallback(watchdogPath, log)
-		if err != nil {
-			return fmt.Errorf("open BlockPerNode watchdog: %w", err)
-		}
-		wd = real
-	}
-	defer func() {
-		if err := wd.Close(); err != nil {
-			log.Error(err, "Close BlockPerNode watchdog")
-		}
-	}()
-	wdTimeout, err := wd.Timeout()
-	if err != nil {
-		return fmt.Errorf("read BlockPerNode watchdog timeout: %w", err)
-	}
-	petInterval, err := blockPerNodePetInterval(wdTimeout)
-	if err != nil {
-		return fmt.Errorf("BlockPerNode watchdog: %w", err)
-	}
-	wdCtx, wdCancel := context.WithCancel(ctx)
-	wdDone := make(chan struct{})
-	go func() {
-		defer close(wdDone)
-		ticker := time.NewTicker(petInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-wdCtx.Done():
-				return
-			case <-ticker.C:
-				if err := wd.Pet(); err != nil {
-					log.Error(err, "Pet BlockPerNode watchdog")
+	wd, wdCancel, wdDone := startBlockPerNodeWatchdog(
+		ctx, watchdogPath, detectOnly, *watchdogTestOnly, reportLifecycleEvent, log)
+	if wd != nil {
+		defer func() {
+			// A planned stop must disarm the watchdog through the verified
+			// path (AGT-02): a bare close never counts as disarm. The feeder
+			// has already stopped; the cancel defer below runs first.
+			if real, ok := wd.(*watchdog.Watchdog); ok {
+				if err := real.DisarmVerified(); err != nil {
+					log.Error(err, "Disarm BlockPerNode watchdog; the device may still be armed",
+						"reason", "WatchdogDisarmFailed")
+					reportLifecycleEvent("WatchdogDisarmFailed", err.Error())
 				}
 			}
-		}
-	}()
-	defer func() {
-		wdCancel()
-		<-wdDone
-	}()
+			if err := wd.Close(); err != nil {
+				log.Error(err, "Close BlockPerNode watchdog")
+			}
+		}()
+	}
+	if wdCancel != nil {
+		defer func() {
+			wdCancel()
+			<-wdDone
+		}()
+	}
 
 	producer := sbdprotocol.Producer{
 		BootID:      readBootID(),
@@ -254,6 +254,149 @@ func runBlockPerNodeMode(
 			"failures", status.Failures, "reason", status.Reason)
 		return nil
 	}
+}
+
+// agentEventReporter reports local-agent degradation (for example
+// LocalAgentConflict or WatchdogDeviceInvalid) so it is visible through
+// events, not only through agent logs (design §5.11). A nil reporter is a
+// valid no-op.
+type agentEventReporter func(reason, message string)
+
+func (r agentEventReporter) report(reason, message string) {
+	if r != nil {
+		r(reason, message)
+	}
+}
+
+// agentLifecycleEventReporter returns a best-effort reporter that publishes a
+// Warning Event on the agent's own Node. Publishing is best effort: a lost
+// event never blocks the agent.
+func agentLifecycleEventReporter(
+	c client.Client,
+	nodeName, namespace string,
+	log logr.Logger,
+) agentEventReporter {
+	if c == nil || nodeName == "" || namespace == "" {
+		return func(reason, message string) {}
+	}
+	return func(reason, message string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		event := &corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: strings.ToLower(reason) + "-",
+				Namespace:    namespace,
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:       "Node",
+				Name:       nodeName,
+				APIVersion: "v1",
+			},
+			Reason:         reason,
+			Message:        message,
+			Type:           corev1.EventTypeWarning,
+			Source:         corev1.EventSource{Component: "sbr-agent", Host: nodeName},
+			FirstTimestamp: metav1.Now(),
+			LastTimestamp:  metav1.Now(),
+			Count:          1,
+		}
+		if err := c.Create(ctx, event); err != nil {
+			log.Error(err, "Cannot publish agent lifecycle event", "reason", reason)
+		}
+	}
+}
+
+// acquireBlockPerNodeHostLock returns nil, nil when another process owns the
+// lock or the filesystem cannot lock it. The caller then keeps the peer
+// controller alive until shutdown without local watchdog or journal writes.
+func acquireBlockPerNodeHostLock(
+	ctx context.Context,
+	acquire func() (*hostlock.Lock, error),
+	report agentEventReporter,
+	log logr.Logger,
+) (*hostlock.Lock, error) {
+	lock, err := acquire()
+	if err != nil {
+		if errors.Is(err, hostlock.ErrConflict) || errors.Is(err, hostlock.ErrUnsupported) {
+			log.Error(err, "BlockPerNode host lock is unavailable; peer controller continues without local watchdog or journal",
+				"reason", "LocalAgentConflict")
+			report.report("LocalAgentConflict", err.Error())
+			<-ctx.Done()
+			return nil, nil
+		}
+		return nil, fmt.Errorf("acquire BlockPerNode host lock: %w", err)
+	}
+	return lock, nil
+}
+
+// startBlockPerNodeWatchdog qualifies and starts the watchdog feeder. An
+// invalid or unusable device returns no watchdog: the agent continues local
+// probing and condition publication without watchdog coverage.
+func startBlockPerNodeWatchdog(
+	ctx context.Context,
+	path string,
+	detectOnly, testOnly bool,
+	report agentEventReporter,
+	log logr.Logger,
+) (mocks.WatchdogInterface, context.CancelFunc, chan struct{}) {
+	var wd mocks.WatchdogInterface
+	var petInterval time.Duration
+	switch {
+	case detectOnly || testOnly:
+		wd = mocks.NewMockWatchdog(path)
+		wdTimeout, err := wd.Timeout()
+		if err != nil {
+			log.Error(err, "Read BlockPerNode watchdog timeout; continuing without watchdog coverage")
+			_ = wd.Close()
+			return nil, nil, nil
+		}
+		petInterval, err = blockPerNodePetInterval(wdTimeout)
+		if err != nil {
+			log.Error(err, "BlockPerNode watchdog timeout is not usable; continuing without watchdog coverage")
+			_ = wd.Close()
+			return nil, nil, nil
+		}
+	default:
+		qualification, err := watchdog.QualifyWithLogger(path, log)
+		if err != nil {
+			log.Error(err, "BlockPerNode watchdog is not qualified; continuing without watchdog coverage",
+				"reason", "WatchdogDeviceInvalid")
+			report.report("WatchdogDeviceInvalid", err.Error())
+			return nil, nil, nil
+		}
+		petInterval, err = blockPerNodePetInterval(qualification.Timeout)
+		if err != nil {
+			qualification.DiscardWithLogger(log)
+			log.Error(err, "BlockPerNode watchdog timeout is not usable; continuing without watchdog coverage")
+			return nil, nil, nil
+		}
+		real, err := watchdog.NewFromQualification(qualification, log)
+		if err != nil {
+			qualification.DiscardWithLogger(log)
+			log.Error(err, "Take ownership of the qualified BlockPerNode watchdog; continuing without watchdog coverage",
+				"reason", "WatchdogDeviceInvalid", "identity", qualification.Identity)
+			return nil, nil, nil
+		}
+		wd = real
+	}
+	wdCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(petInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-wdCtx.Done():
+				return
+			case <-ticker.C:
+				if err := wd.Pet(); err != nil {
+					log.Error(err, "Pet BlockPerNode watchdog")
+				}
+			}
+		}
+	}()
+	return wd, cancel, done
 }
 
 // runAgentObservationLoop publishes the local storage condition independently

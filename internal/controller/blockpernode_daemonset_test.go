@@ -238,6 +238,9 @@ func TestBlockPerNodeAgentArgsAndEnv(t *testing.T) {
 		"--io-timeout=20s": false,
 	}
 	for _, arg := range container.Args {
+		if strings.Contains(arg, agent.FlagWatchdogTestOnly) {
+			t.Fatalf("production DaemonSet must not set %s: %q", agent.FlagWatchdogTestOnly, arg)
+		}
 		if _, ok := want[arg]; ok {
 			want[arg] = true
 		}
