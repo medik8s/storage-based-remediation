@@ -171,7 +171,8 @@ The class must exist and use a dynamic provisioner.
 The controller logs a warning for Immediate binding with nonempty `allowedTopologies` and accepts that combination.
 The controller reuses successful setup for the same class and checks again when the class identity changes.
 If the API cannot read the class, the controller logs the error and can continue with the saved setup result.
-If the API confirms that the class is absent, the controller waits before it creates or updates producers and assignments.
+If the API confirms that the class is absent, the controller waits before it creates agents or assigns probes to new nodes.
+It can still restrict the existing agent DaemonSet to the retained nodes during retirement.
 These checks do not establish backend capabilities.
 
 `StorageBasedRemediationConfig.spec.sharedStorageVolumeMode` accepts `Filesystem`, `Block`, and `BlockPerNode`.

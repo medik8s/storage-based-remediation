@@ -16,6 +16,7 @@ It saves the class identity after the setup checks pass and reuses that result f
 The controller still reads the class to detect changes to its identity.
 It logs lookup errors and can continue with a saved result if the API cannot read the class.
 A confirmed missing class prevents new producers and assignments.
+The controller can still restrict agent placement during retirement, even if it cannot remove the retired probe from the watcher Deployment.
 The controller does not apply the shared-mode provisioner rejection list to BlockPerNode.
 
 The controller logs a warning for Immediate binding with nonempty `allowedTopologies`.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,7 +108,7 @@ func testStorageGateSharedWatcher(t *testing.T, fixture func(*testing.T) *storag
 		for _, resource := range []string{"valid", "malformed", "foreign"} {
 			t.Run(failure+"/"+resource, func(t *testing.T) {
 				f := fixture(t)
-				a, b, _, aPod, bPod := retirementProducerFixture(f)
+				a, b, daemon, aPod, bPod := retirementProducerFixture(f)
 				added := f.target("new")
 				added.Labels["retained"] = "true"
 				if err := f.c.Update(f.ctx, added); err != nil {
@@ -181,6 +182,9 @@ func testStorageGateSharedWatcher(t *testing.T, fixture func(*testing.T) *storag
 					if (reconcileErr != nil) != (resource == "malformed") {
 						t.Fatalf("unexpected cleanup result for %s: %v", resource, reconcileErr)
 					}
+					if resource == "malformed" && !strings.Contains(reconcileErr.Error(), "cannot prune malformed watcher assignment") {
+						t.Fatalf("cleanup lost the watcher prune error: %v", reconcileErr)
+					}
 					if err := f.c.Get(f.ctx, client.ObjectKeyFromObject(f.config), f.config); err != nil {
 						t.Fatal(err)
 					}
@@ -193,6 +197,16 @@ func testStorageGateSharedWatcher(t *testing.T, fixture func(*testing.T) *storag
 				}
 				if err := f.c.Get(f.ctx, client.ObjectKeyFromObject(deployment), deployment); err != nil {
 					t.Fatal(err)
+				}
+				if resource == "malformed" {
+					if err := f.c.Get(f.ctx, client.ObjectKeyFromObject(daemon), daemon); err != nil {
+						t.Fatal(err)
+					}
+					terms := daemon.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+					want := []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{b.Name}}}
+					if daemon.Spec.UpdateStrategy.Type != appsv1.OnDeleteDaemonSetStrategyType || len(terms) != 1 || !reflect.DeepEqual(terms[0].MatchFields, want) {
+						t.Fatalf("prune failure prevented limiting agents to retained Node %s: %+v", b.Name, terms)
+					}
 				}
 				if resource != "valid" {
 					if !reflect.DeepEqual(before.Spec, deployment.Spec) {

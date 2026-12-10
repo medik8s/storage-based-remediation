@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -47,6 +48,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 	pending := deleting && retirement != nil && retirement.Phase != blockpernode.Released
 	inventoryPending := retirementInventoryPending(retirement)
 	retiringGroups, activeGroups := map[string]bool{}, map[string]bool{}
+	var retained []corev1.Node
 	var retiring []*corev1.Node
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -57,6 +59,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		group := node.Annotations[blockpernode.GroupAnnotation]
 		if selected[node.UID] && owner.Phase == blockpernode.Active && !nodeRetirementPending(retirement, owner) {
 			activeGroups[group] = true
+			retained = append(retained, *node)
 			continue
 		}
 		phase := blockpernode.Retiring
@@ -92,8 +95,9 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 			continue
 		}
 		if !deleting && retiringGroups[group] && activeGroups[group] && d.DeletionTimestamp.IsZero() && storageBlocked != nil && storageBlocked() {
-			if err := r.pruneRetiredWatcherProbes(ctx, config, d, retiring); err != nil {
-				return retry, err
+			if pruneErr := r.pruneRetiredWatcherProbes(ctx, config, d, retiring); pruneErr != nil {
+				placementErr := r.restrictRetiringAgentPlacements(ctx, config, retained)
+				return retry, errors.Join(pruneErr, placementErr)
 			}
 		}
 		if !deleting {
