@@ -234,17 +234,19 @@ func runBlockPerNodeMode(
 	rebootManager, committed := startBlockPerNodeRebootManager(
 		ctx, journal, observationClient, nodeName, configName, namespace,
 		detectOnly, rebootMethod, wdCancel, configEvent, log)
-	// The reset decision table needs API-loss inputs that the API
-	// reachability classification (RHWA-2069, in development separately)
-	// supplies. Until that lands there is no provider: the table evaluates
-	// with no API loss and never selects a reset, and everything else
-	// (journal, budget, commitment, rejoin) works without it.
-	var apiOutage blockPerNodeAPIOutage
-
 	// The boot unit gate for the NEXT boot opens after a durable journal
 	// write (RecordRunning), under the same host lock and journal this path
 	// already owns.
 	bootUnitNodeUID := setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
+
+	// The combined-outage provider (AGT-05 / RHWA-2069): the live API
+	// reachability classifier. The baseline for the Node identity check is
+	// the boot unit's enrollment binding; without it (unit disabled or its
+	// setup failed) a bounded startup lookup supplies one, and when that
+	// also fails the identity check compares nothing rather than trust an
+	// identity it cannot show.
+	apiOutage := startBlockPerNodeAPIOutageTracker(ctx, observationClient, nodeName, namespace,
+		bootUnitNodeUID, *totalOutageGracePeriodFlag, interval, configEvent, log)
 
 	producer := sbdprotocol.Producer{
 		BootID:      readBootID(),
@@ -519,16 +521,17 @@ const bpnIdentityLookupTimeout = 10 * time.Second
 
 // blockPerNodeAPIOutage reports the API-loss inputs of the reset decision
 // table: whether the API is unreachable and whether the combined
-// storage-plus-API outage window has passed its grace period. It is the seam
-// the API reachability classification (RHWA-2069) fills in. A nil provider
-// means no classification is available, and the decision table never selects
-// a reset without API-loss inputs: API loss alone never resets, and storage
-// loss alone never resets.
+// storage-plus-API outage window has passed its grace period. The provider
+// is the API reachability classifier (AGT-05 / RHWA-2069): a bounded,
+// authenticated, live request evaluated against the classification table of
+// design §5.5. A nil provider means no classification is available, and the
+// decision table never selects a reset without API-loss inputs: API loss
+// alone never resets, and storage loss alone never resets.
 //
 // The loop invokes the provider only while the probe reports unhealthy
 // storage: the storage failure is what starts the API-loss evaluation, so a
-// healthy node makes no API checks at all. RHWA-2069 must implement the
-// classifier against this contract - no continuous API probing.
+// healthy node makes no API checks at all (RHWA-2069 contract: no
+// continuous API probing).
 type blockPerNodeAPIOutage func() (apiUnavailable, combinedOutage bool)
 
 // startBlockPerNodeRebootManager loads the journal budget and any reboot
@@ -592,6 +595,82 @@ func startBlockPerNodeRebootManager(
 // own deadline: this runs before the probe starts, and a stalled API GET
 // must not delay probe startup. An expired lookup leaves the identity
 // unbound, never partially verified.
+// startBlockPerNodeAPIOutageTracker builds the AGT-05 / RHWA-2069 provider:
+// the live API reachability classifier and combined-outage grace. The
+// provider is invoked only while the storage evaluation reports unhealthy
+// (see blockPerNodeAPIOutage), so a healthy probe performs zero API checks;
+// while storage IS unhealthy, one bounded, authenticated request pair runs
+// per evaluation - no informer path, no background ticker.
+func startBlockPerNodeAPIOutageTracker(
+	ctx context.Context,
+	c client.Client,
+	nodeName, namespace, enrolledNodeUID string,
+	gracePeriod, interval time.Duration,
+	configEvent func(eventType, reason, message string),
+	log logr.Logger,
+) blockPerNodeAPIOutage {
+	if c == nil {
+		return nil
+	}
+	baseline := enrolledNodeUID
+	if baseline == "" {
+		baseline, _ = blockPerNodeIdentity(ctx, c, nodeName, "", "", log)
+	}
+	tracker := &blockpernode.APIOutageTracker{
+		Check: func(ctx context.Context) blockpernode.APICheckResult {
+			return blockpernode.LiveAPICheck(ctx, c, nodeName, namespace, baseline, log)
+		},
+		GracePeriod: gracePeriod,
+		Interval:    interval,
+		Report:      apiOutageReporter(configEvent, log),
+		Log:         log,
+	}
+	return func() (bool, bool) {
+		return tracker.Outage(ctx)
+	}
+}
+
+// apiOutageReporter reports classification changes on the configuration
+// object (and the log): one event per state change, never one per
+// evaluation, so a sustained outage costs a single notification. The
+// reached-and-healthy state reports the recovery of a previously reported
+// classification.
+func apiOutageReporter(
+	configEvent func(eventType, reason, message string),
+	log logr.Logger,
+) func(blockpernode.APICheckResult) {
+	return func(res blockpernode.APICheckResult) {
+		switch {
+		case res.Reachability == blockpernode.APIUnreachable:
+			log.Error(nil, "Storage is unhealthy and the live API check cannot reach the API server",
+				"detail", res.Detail)
+			if configEvent != nil {
+				configEvent(corev1.EventTypeWarning, EventReasonAPIOutageUnreachable,
+					"The live API check cannot reach the API server while storage is unhealthy: "+res.Detail)
+			}
+		case res.Reachability == blockpernode.APIDegraded:
+			log.Error(nil, "The live API check degraded; a degradation is never combined-outage evidence",
+				"detail", res.Detail)
+			if configEvent != nil {
+				configEvent(corev1.EventTypeWarning, EventReasonAPIOutageDegraded,
+					"The live API check degraded (not an outage): "+res.Detail)
+			}
+		case res.IdentityMismatch:
+			log.Error(nil, "The own Node object is absent or was replaced", "detail", res.Detail)
+			if configEvent != nil {
+				configEvent(corev1.EventTypeWarning, EventReasonAPIIdentityMismatch,
+					"Node identity mismatch: "+res.Detail)
+			}
+		default:
+			log.Info("The live API check recovered; the combined-outage window is reset")
+			if configEvent != nil {
+				configEvent(corev1.EventTypeNormal, EventReasonAPIOutageRecovered,
+					"The live API check recovered; the combined-outage window is reset")
+			}
+		}
+	}
+}
+
 func blockPerNodeIdentity(
 	ctx context.Context,
 	c client.Client,

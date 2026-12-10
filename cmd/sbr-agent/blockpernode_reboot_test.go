@@ -272,3 +272,60 @@ func TestBlockPerNodeRejoinLoopRetriesEnrollment(t *testing.T) {
 		t.Fatal("the loop never retried the enrollment")
 	}
 }
+
+// The decision loop must commit the protected reset once the provider
+// reports both API-loss inputs: storage unhealthy, the API unavailable
+// through the grace window, and a budget that permits one attempt. The
+// commitment lands in the real journal (durable arming record) and latches.
+func TestBlockPerNodeRebootLoopCommitsOnCombinedOutage(t *testing.T) {
+	journal := bpnJournal(t)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	commitMu := sync.Mutex{}
+	commitCount := 0
+	manager.OnCommitted = func() { commitMu.Lock(); commitCount++; commitMu.Unlock() }
+	// Load supplies the ledger the decision table consults and defaults the
+	// incident and epoch providers, exactly as the wiring's startup does.
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The provider's contract is honored by the loop test above: it runs
+	// only while storage is unhealthy. Here it reports the matured inputs.
+	provider := blockPerNodeAPIOutage(func() (bool, bool) { return true, true })
+	status := func() blockpernode.ProbeStatus {
+		return blockpernode.ProbeStatus{Failures: 1 << 20}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		commitMu.Lock()
+		committed := manager.Committed() && commitCount == 1
+		commitMu.Unlock()
+		if committed {
+			// The decision must be durable in the journal, with the verified
+			// host boot ID the resume path compares.
+			arming, err := journal.ReadArmingState(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if arming == nil || arming.Phase != bootunit.PhaseArmed ||
+				arming.NodeUID != bpnTestNodeUID || arming.BeforeBootID == "" {
+				t.Fatalf("journal arming = %+v; the commitment is not durable", arming)
+			}
+			if decision := manager.Decide(true, true, true); decision != blockpernode.DecisionNoop {
+				t.Fatalf("decision after commitment = %s, want Noop", decision)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the loop never committed the combined-outage reset")
+}

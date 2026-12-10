@@ -137,7 +137,8 @@ func TestDaemonSetOmitsHostStateOutsideBlockPerNode(t *testing.T) {
 			for _, arg := range r.buildSBRAgentArgs(cfg) {
 				if strings.HasPrefix(arg, "--"+agent.FlagJournalEnabled) ||
 					strings.HasPrefix(arg, "--"+agent.FlagBootUnitEnabled) ||
-					strings.HasPrefix(arg, "--"+agent.FlagAutonomousRebootRecoveryPeriod) {
+					strings.HasPrefix(arg, "--"+agent.FlagAutonomousRebootRecoveryPeriod) ||
+					strings.HasPrefix(arg, "--"+agent.FlagTotalOutageGracePeriod) {
 					t.Errorf("agent arg %q must not be passed outside BlockPerNode", arg)
 				}
 			}
@@ -158,6 +159,9 @@ func TestDaemonSetPassesHostStateFlagsInBlockPerNode(t *testing.T) {
 		"--" + agent.FlagBootUnitEnabled + "=true",
 		"--" + agent.FlagBootUnitTimeout + "=2m0s",
 		"--" + agent.FlagAutonomousRebootRecoveryPeriod + "=5m0s",
+		// The combined-outage grace of the API reachability classifier
+		// (AGT-05): the effective value of totalOutageGracePeriod.
+		"--" + agent.FlagTotalOutageGracePeriod + "=1m0s",
 	} {
 		if !slices.Contains(args, want) {
 			t.Errorf("agent args %v are missing %q", args, want)
