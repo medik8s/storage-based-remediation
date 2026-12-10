@@ -390,13 +390,14 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			fixture := envClaimSetup(time.Hour, false)
 			remediation := envClaimRequest(fixture, fixture.namespace)
 
-			// The target accepts at once; the delay never applies to it.
+			// The target accepts at once; the cordon delay never applies to it.
 			target := envClaimReconciler(fixture, fixture.node.Name)
 			Expect(envClaimDrive(target, remediation)).To(Succeed())
 			Expect(envClaimAccepted(remediation)).NotTo(BeNil())
 
 			// The target goes away: a peer repairing the established cordon
-			// must not be held by the one-hour delay again.
+			// runs the accepted-peer cleanup path, so the one-hour peer
+			// cordon delay never holds it again.
 			Expect(envClaimLiveNode(fixture.node.Name).Spec.Unschedulable).To(BeTrue())
 			live := envClaimLiveNode(fixture.node.Name)
 			live.Spec.Unschedulable = false
@@ -406,7 +407,16 @@ var _ = Describe("BlockPerNode claim sequence against the API server", Ordered, 
 			result, err := peer.reconcileBlockPerNode(ctx, envClaimLiveRequest(remediation))
 
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(cordonRepairRecheck), "a repair pass must not wait out the peer delay")
+			// The acceptance happened moments ago and the fixture leaves
+			// peerOOSDelay at the 60-second default, so the cleanup pass
+			// schedules at the remaining OutOfService delay: almost the
+			// full minute, and never the one-hour peer cordon delay.
+			Expect(result.RequeueAfter).To(BeNumerically(">", 50*time.Second),
+				"an accepted-peer pass schedules at the remaining OOS delay")
+			Expect(result.RequeueAfter).To(BeNumerically("<=", time.Minute),
+				"the remaining OOS delay never exceeds the effective delay")
+			Expect(result.RequeueAfter).To(BeNumerically("<", time.Hour),
+				"a repair pass must not wait out the peer cordon delay")
 			accepted := envClaimAccepted(remediation)
 			Expect(accepted).NotTo(BeNil())
 			Expect(accepted.Reason).To(Equal(envClaimTargetReason), "the repair keeps the existing acceptance")

@@ -108,6 +108,14 @@ type SBRRemediationReconciler struct {
 	// reads the Node, runs the eligibility check, and writes conditionally.
 	nodeWriter noderestrictions.Writer
 
+	// cleanupScans cancels the in-flight BlockPerNode cleanup scans when a
+	// watched object invalidates them. cleanupReports carries the optional
+	// cleanup findings to a worker that runs for the manager's lifetime.
+	// Both stay nil outside BlockPerNode mode, and neither is used by the
+	// shared-storage modes.
+	cleanupScans   *cleanupScanRegistry
+	cleanupReports *cleanupReporter
+
 	// Retry configurations for API operations
 	statusRetryConfig retry.Config
 	apiRetryConfig    retry.Config
@@ -887,10 +895,27 @@ func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix str
 	if suffix != "" {
 		controllerName = fmt.Sprintf("%s-%s", controllerName, suffix)
 	}
-	err := ctrl.NewControllerManagedBy(mgr).
-		For(&medik8sv1alpha1.StorageBasedRemediation{}).
-		Named(controllerName).
-		Complete(r)
+	blder := ctrl.NewControllerManagedBy(mgr).Named(controllerName)
+
+	if r.blockPerNode {
+		// BlockPerNode only: the request watches also cancel affected
+		// cleanup scans, the bound configurations and the target Nodes are
+		// watched, and the optional reporting worker runs for the
+		// manager's lifetime.
+		if err := r.setupBlockPerNodeCleanupWatches(mgr, blder); err != nil {
+			logger.Error(err, "Failed to setup BlockPerNode cleanup watches")
+			return err
+		}
+		if err := mgr.Add(r.cleanupReports); err != nil {
+			logger.Error(err, "Failed to add the BlockPerNode cleanup reporting worker")
+			return err
+		}
+	} else {
+		// The shared-storage modes keep their existing single watch.
+		blder.For(&medik8sv1alpha1.StorageBasedRemediation{})
+	}
+
+	err := blder.Complete(r)
 
 	if err != nil {
 		logger.Error(err, "Failed to setup StorageBasedRemediation controller")

@@ -86,7 +86,7 @@ type StorageBasedRemediationStatus struct {
 	// +optional
 	BeforeBootID string `json:"beforeBootID,omitempty"`
 	// OOSConfirmedAt records the first peer confirmation of this request's exact OutOfService taint.
-	// Peers preserve this time throughout the five-minute wait. The value cannot change or be removed after assignment.
+	// Peers preserve this time throughout the three-minute cleanup observation window. The value cannot change or be removed after assignment.
 	// +optional
 	OOSConfirmedAt *metav1.Time `json:"oosConfirmedAt,omitempty"`
 
