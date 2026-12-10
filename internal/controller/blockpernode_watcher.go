@@ -621,11 +621,15 @@ func (r *StorageBasedRemediationConfigReconciler) ensureAgentDaemonSetForClass(c
 		if retirement := config.Status.Retirement; retirement != nil && retirement.Phase != blockpernode.Released {
 			return actual, nil
 		}
+		// Adding a missing marker alone must not replace agent Pods. A stale marker needs new probes.
+		comparisonDesired := desired
+		claim := probeClaimTemplate(actual)
+		if claim == nil || claim.Annotations[probeClassUIDMarker] == "" {
+			comparisonDesired = desired.DeepCopy()
+			setProbeClassMarker(comparisonDesired, "")
+		}
 		// The API defaults the Pod template. Compare the fields the controller specifies before updating it.
-		comparisonDesired, comparisonActual := desired.DeepCopy(), actual.DeepCopy()
-		setProbeClassMarker(comparisonDesired, "")
-		setProbeClassMarker(comparisonActual, "")
-		if apiequality.Semantic.DeepDerivative(comparisonDesired.Spec, comparisonActual.Spec) &&
+		if apiequality.Semantic.DeepDerivative(comparisonDesired.Spec, actual.Spec) &&
 			apiequality.Semantic.DeepEqual(desired.Spec.Template.Spec.NodeSelector, actual.Spec.Template.Spec.NodeSelector) &&
 			slices.Equal(desired.Spec.Template.Spec.Containers[0].Args, actual.Spec.Template.Spec.Containers[0].Args) {
 			return actual, nil

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -62,25 +63,31 @@ func (r *StorageBasedRemediationConfigReconciler) checkBlockPerNodeStorage(ctx c
 	return class, nil
 }
 
-func setProbeClassMarker(daemon *appsv1.DaemonSet, uid types.UID) {
-	for i := range daemon.Spec.Template.Spec.Volumes {
-		volume := &daemon.Spec.Template.Spec.Volumes[i]
-		if volume.Name != blockpernode.ProbeVolume || volume.Ephemeral == nil {
-			continue
-		}
-		claim := volume.Ephemeral.VolumeClaimTemplate
-		if uid == "" {
-			delete(claim.Annotations, probeClassUIDMarker)
-			if len(claim.Annotations) == 0 {
-				claim.Annotations = nil
-			}
-		} else {
-			if claim.Annotations == nil {
-				claim.Annotations = map[string]string{}
-			}
-			claim.Annotations[probeClassUIDMarker] = string(uid)
+func probeClaimTemplate(daemon *appsv1.DaemonSet) *corev1.PersistentVolumeClaimTemplate {
+	for _, volume := range daemon.Spec.Template.Spec.Volumes {
+		if volume.Name == blockpernode.ProbeVolume && volume.Ephemeral != nil {
+			return volume.Ephemeral.VolumeClaimTemplate
 		}
 	}
+	return nil
+}
+
+func setProbeClassMarker(daemon *appsv1.DaemonSet, uid types.UID) {
+	claim := probeClaimTemplate(daemon)
+	if claim == nil {
+		return
+	}
+	if uid == "" {
+		delete(claim.Annotations, probeClassUIDMarker)
+		if len(claim.Annotations) == 0 {
+			claim.Annotations = nil
+		}
+		return
+	}
+	if claim.Annotations == nil {
+		claim.Annotations = map[string]string{}
+	}
+	claim.Annotations[probeClassUIDMarker] = string(uid)
 }
 
 func clearReadValidation(status *api.StorageValidationStatus) {

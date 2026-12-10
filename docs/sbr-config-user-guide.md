@@ -361,6 +361,8 @@ A failed attempt does not establish that the backend cannot support BlockPerNode
 The controller retains true across watcher replacement, assignment changes, later failures, outages, and controller restart.
 A configuration generation change or a larger Node selection does not require another read.
 A known class name change or class UID change clears the earlier result.
+If you recreate the StorageClass with the same name, SBR updates any old UID in the agent DaemonSet's probe claim template.
+Kubernetes then replaces the agent Pods in a rolling update and creates new probe claims.
 A failed lookup for the same class name preserves the historical result.
 The controller logs current StorageClass lookup errors.
 An unbound legacy Boolean cannot certify a class.

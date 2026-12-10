@@ -404,7 +404,7 @@ func TestBlockPerNodeConfigurationControllerAPI(t *testing.T) {
 		if err := c.Update(f.ctx, host); err != nil {
 			t.Fatal(err)
 		}
-		_, agent, claim, _ := f.producer(node)
+		daemon, agent, claim, _ := f.producer(node)
 		watcher := f.receipt(node, host, agent, claim, true)
 		f.reconcile()
 		accepted := f.config.Status.StorageValidation.DeepCopy()
@@ -443,6 +443,12 @@ func TestBlockPerNodeConfigurationControllerAPI(t *testing.T) {
 		f.reconcile()
 		if f.config.Status.StorageValidation.ConcurrentReadable != nil || f.config.Status.StorageValidation.StorageClassUID != replacement.UID || f.config.Status.StorageValidation.LastProbeTime != nil {
 			t.Fatalf("class replacement reused success: %+v", f.config.Status.StorageValidation)
+		}
+		if err := c.Get(f.ctx, client.ObjectKeyFromObject(daemon), daemon); err != nil {
+			t.Fatal(err)
+		}
+		if template := probeClaimTemplate(daemon); template == nil || template.Annotations[probeClassUIDMarker] != string(replacement.UID) {
+			t.Fatalf("agent DaemonSet has no probe marker for replacement class %s", replacement.UID)
 		}
 	})
 	t.Run("ReadableFailedAttemptThenSuccessfulRead", func(t *testing.T) {
@@ -694,7 +700,7 @@ func TestBlockPerNodeConfigurationControllerAPI(t *testing.T) {
 			t.Fatal("retry did not bind the new class selection")
 		}
 	})
-	t.Run("ClassMarkerDoesNotReplaceExistingProducer", func(t *testing.T) {
+	t.Run("MissingClassMarkerDoesNotReplaceExistingProducer", func(t *testing.T) {
 		f := fixture(t)
 		f.reconcile()
 		daemon := &appsv1.DaemonSet{}

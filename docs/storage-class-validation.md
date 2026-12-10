@@ -29,6 +29,8 @@ The class name and UID identify the class object used for validation.
 One successful read suffices.
 Later watcher changes and storage failures do not remove that historical success.
 A known class identity change requires new validation.
+If the agent DaemonSet's probe claim template contains the old UID, the controller sets it to the new UID.
+Kubernetes then replaces the agent Pods in a rolling update and creates new probe claims.
 A failed lookup alone does not prove a class identity change.
 
 Pod Ready, PVC binding, and agent health do not establish this raw read.
