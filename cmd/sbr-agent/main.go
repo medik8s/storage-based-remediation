@@ -236,8 +236,8 @@ const (
 	EventReasonHeartbeatWriteFailed  = "HeartbeatWriteFailed"  // Emitted when heartbeat write failures exceed threshold
 	EventReasonFenceMessageDetected  = "FenceMessageDetected"  // Emitted when a fence message is read from the agent's own slot
 
-	// AGT-05 / RHWA-2069: the API reachability classification during a
-	// storage outage. One event per state change, never per evaluation.
+	// The API reachability classification during a storage outage. One
+	// event per state change, never per evaluation.
 	// Unreachable: transport-level failure while storage is unhealthy.
 	// Degraded: credential, certificate, configuration or authorization
 	// failure - never outage evidence. IdentityMismatch: the own Node is

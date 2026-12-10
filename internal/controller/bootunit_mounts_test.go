@@ -160,7 +160,7 @@ func TestDaemonSetPassesHostStateFlagsInBlockPerNode(t *testing.T) {
 		"--" + agent.FlagBootUnitTimeout + "=2m0s",
 		"--" + agent.FlagAutonomousRebootRecoveryPeriod + "=5m0s",
 		// The combined-outage grace of the API reachability classifier
-		// (AGT-05): the effective value of totalOutageGracePeriod.
+		// The effective value of totalOutageGracePeriod.
 		"--" + agent.FlagTotalOutageGracePeriod + "=1m0s",
 	} {
 		if !slices.Contains(args, want) {

@@ -31,11 +31,15 @@ func (f *fakeArmingClearer) ClearArmingState(context.Context) error {
 // decision only while it still matches the expected one.
 type failingArmingKeeper struct {
 	armed      *bootunit.ArmingState
+	readErr    error
 	failClears int
 	cleared    bool
 }
 
 func (f *failingArmingKeeper) ReadArmingState(context.Context) (*bootunit.ArmingState, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
 	return f.armed, nil
 }
 
@@ -76,6 +80,12 @@ func rejoinTestScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
+const (
+	rejoinTestPriorBoot   = "boot-0"
+	rejoinTestCurrentBoot = "boot-1"
+	rejoinTestIncNew      = "inc-new"
+)
+
 func rejoinTestNode() *corev1.Node {
 	return &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
@@ -94,7 +104,12 @@ func TestRejoinReleaserReleasesKeyedCordon(t *testing.T) {
 	scheme := rejoinTestScheme(t)
 	node := rejoinTestNode()
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
-	journal := &fakeArmingClearer{}
+	// A prior-boot record for this Node: the release reads it before the
+	// Node writes and clears exactly it through the conditional clear.
+	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+		IncidentID: "inc-a", BeforeBootID: rejoinTestPriorBoot,
+	}}
 	releaser := &RejoinReleaser{
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
 		RecoveryPeriod: 5 * time.Minute,
@@ -472,7 +487,7 @@ func TestRejoinReleaserClearsOnlyItsOwnIncident(t *testing.T) {
 		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
 	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
 		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
-		IncidentID: "inc-old", BeforeBootID: "boot-0",
+		IncidentID: "inc-old", BeforeBootID: rejoinTestPriorBoot,
 	}}
 	releaser := &RejoinReleaser{
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
@@ -486,7 +501,7 @@ func TestRejoinReleaserClearsOnlyItsOwnIncident(t *testing.T) {
 	releaser.beforeFinalWrite = func(context.Context) {
 		journal.armed = &bootunit.ArmingState{
 			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
-			IncidentID: "inc-new", BeforeBootID: testRebootBootID,
+			IncidentID: rejoinTestIncNew, BeforeBootID: testRebootBootID,
 		}
 	}
 
@@ -495,10 +510,93 @@ func TestRejoinReleaserClearsOnlyItsOwnIncident(t *testing.T) {
 	if err != nil || !released {
 		t.Fatalf("release = %v, %v; a replaced decision must still finish the release", released, err)
 	}
-	if journal.armed == nil || journal.armed.IncidentID != "inc-new" {
+	if journal.armed == nil || journal.armed.IncidentID != rejoinTestIncNew {
 		t.Fatalf("journal = %+v; the newer incident must keep its record", journal.armed)
 	}
 	if journal.cleared {
 		t.Fatal("the newer incident's decision was removed")
+	}
+}
+
+// An unreadable arming state postpones the whole release: proceeding blind
+// would end in a clear that cannot show WHAT it clears, and the next cycle
+// re-reads.
+func TestRejoinReleaserPostponesWhenArmingReadFails(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
+	journal := &failingArmingKeeper{
+		armed: &bootunit.ArmingState{
+			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+			IncidentID: "inc-a", BeforeBootID: rejoinTestPriorBoot,
+		},
+		readErr: errors.New("journal unreadable"),
+	}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+
+	released, err := releaser.Release(context.Background())
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; an unreadable decision must postpone the release", released, err)
+	}
+	live := &corev1.Node{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: node.Name}, live); err != nil {
+		t.Fatal(err)
+	}
+	if !live.Spec.Unschedulable {
+		t.Fatal("the release proceeded although the arming state could not be read")
+	}
+	if journal.cleared {
+		t.Fatal("a release without a read decision cleared journal state")
+	}
+	// The read heals: the next cycle releases and clears its OWN record.
+	journal.readErr = nil
+	released, err = releaser.Release(context.Background())
+	if err != nil || !released {
+		t.Fatalf("release = %v, %v; the healed read must complete the release", released, err)
+	}
+	if !journal.cleared {
+		t.Fatal("the healed release did not clear its own record")
+	}
+}
+
+// A release that read NO decision clears nothing at all: a record appearing
+// after the read belongs to a newer incident and must survive the release's
+// unconditional-free cleanup.
+func TestRejoinReleaserClearsNothingUnread(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
+	journal := &failingArmingKeeper{}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+	// A decision appears after the release read nothing: the newer incident
+	// keeps its record through the release's cleanup.
+	releaser.beforeFinalWrite = func(context.Context) {
+		if journal.armed == nil {
+			journal.armed = &bootunit.ArmingState{
+				Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+				IncidentID: rejoinTestIncNew, BeforeBootID: rejoinTestCurrentBoot,
+			}
+		}
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || !released {
+		t.Fatalf("release = %v, %v; an empty read must still finish the release", released, err)
+	}
+	if journal.cleared || journal.armed == nil || journal.armed.IncidentID != rejoinTestIncNew {
+		t.Fatalf("journal = %+v cleared=%t; the unread record must survive", journal.armed, journal.cleared)
 	}
 }

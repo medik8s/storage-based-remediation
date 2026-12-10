@@ -1850,8 +1850,8 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *m
 		args = append(args, fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, blockpernode.ProbeDevice))
 		args = append(args, fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking))
 		// The combined-outage grace of the API reachability classifier
-		// (AGT-05): how long storage unhealthy AND API unavailable must
-		// persist together before an autonomous reset may be committed.
+		// How long storage unhealthy AND API unavailable must persist together
+		// before an autonomous reset may be committed.
 		args = append(args, fmt.Sprintf("--%s=%s", agent.FlagTotalOutageGracePeriod,
 			sbrConfig.Spec.GetTotalOutageGracePeriod()))
 	} else if sbrConfig.Spec.HasSharedStorage() {

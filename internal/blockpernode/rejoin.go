@@ -94,10 +94,14 @@ func (r *RejoinReleaser) Release(ctx context.Context) (bool, error) {
 	}
 	// Read the decision this release is about to finish BEFORE the Node
 	// writes: the clear at the end removes exactly this decision, so a
-	// newer incident recorded later keeps its record.
+	// newer incident recorded later keeps its record. An unreadable record
+	// postpones the whole release: proceeding blind would end in a clear
+	// that cannot show WHAT it clears, and a retry one cycle later is
+	// always available.
 	expected, armingErr := r.readArming(ctx)
 	if armingErr != nil {
-		r.Log.Error(armingErr, "Cannot read the arming state before the release write; continuing, the cleanup retries")
+		r.Log.Error(armingErr, "Cannot read the arming state before the release write; postponing the release")
+		return false, nil
 	}
 	if r.isPendingReset(expected) {
 		// A decision recorded in the boot that is still running means a
@@ -248,31 +252,33 @@ func (r *RejoinReleaser) releasedNodeCleanup(ctx context.Context) (bool, error) 
 }
 
 // finishArming clears the recorded arming state and reports completion only
-// after the cleanup succeeds. A failed cleanup keeps the release unfinished:
-// the next cycle reaches the cleanup again even though the Node is already
-// schedulable. When the release knows which decision it finished, only that
-// decision is cleared - atomically, so a newer decision recorded meanwhile
-// keeps its record; a clear that matches nothing means this release's
-// decision is already gone and the release is complete.
+// after the cleanup succeeds. It removes EXACTLY the decision this release
+// read - atomically, through the conditional clear - so a decision recorded
+// after the read keeps its record. A release that read no decision clears
+// nothing: an unseen record is never this release's to remove. A failed
+// clear keeps the release unfinished: the next cycle reaches the cleanup
+// again even though the Node is already schedulable.
 func (r *RejoinReleaser) finishArming(ctx context.Context, expected *bootunit.ArmingState) (bool, error) {
-	if r.Journal == nil {
+	if r.Journal == nil || expected == nil {
+		// Nothing was read, so there is nothing this release was shown to
+		// finish: clearing unread state could remove a newer decision that
+		// appeared after the read.
 		return true, nil
 	}
-	if keeper, ok := r.Journal.(ArmingKeeper); ok && expected != nil {
-		cleared, err := keeper.ClearArmingStateFor(ctx, expected)
-		if err != nil {
-			r.Log.Error(err, "The cordon is released but the arming state was not cleared; retrying on the next cycle")
-			return false, nil
-		}
-		if !cleared {
-			r.Log.Info("The recorded arming state was replaced or already removed; this release has nothing left to clear",
-				"incidentID", expected.IncidentID)
-		}
+	keeper, ok := r.Journal.(ArmingKeeper)
+	if !ok {
+		// The journal cannot show the recorded decision, so it can never
+		// prove WHAT a clear would remove.
 		return true, nil
 	}
-	if err := r.Journal.ClearArmingState(ctx); err != nil {
+	cleared, err := keeper.ClearArmingStateFor(ctx, expected)
+	if err != nil {
 		r.Log.Error(err, "The cordon is released but the arming state was not cleared; retrying on the next cycle")
 		return false, nil
+	}
+	if !cleared {
+		r.Log.Info("The recorded arming state was replaced or already removed; this release has nothing left to clear",
+			"incidentID", expected.IncidentID)
 	}
 	return true, nil
 }

@@ -239,14 +239,13 @@ func runBlockPerNodeMode(
 	// already owns.
 	bootUnitNodeUID := setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
 
-	// The combined-outage provider (AGT-05 / RHWA-2069): the live API
-	// reachability classifier. The baseline for the Node identity check is
+	// The combined-outage provider: the live API reachability classifier. The baseline for the Node identity check is
 	// the boot unit's enrollment binding; without it (unit disabled or its
 	// setup failed) a bounded startup lookup supplies one, and when that
 	// also fails the identity check compares nothing rather than trust an
 	// identity it cannot show.
 	apiOutage := startBlockPerNodeAPIOutageTracker(ctx, observationClient, nodeName, namespace,
-		bootUnitNodeUID, *totalOutageGracePeriodFlag, interval, configEvent, log)
+		bootUnitNodeUID, *totalOutageGracePeriodFlag, configEvent, log)
 
 	producer := sbdprotocol.Producer{
 		BootID:      readBootID(),
@@ -522,23 +521,23 @@ const bpnIdentityLookupTimeout = 10 * time.Second
 // blockPerNodeAPIOutage reports the API-loss inputs of the reset decision
 // table: whether the API is unreachable and whether the combined
 // storage-plus-API outage window has passed its grace period. The provider
-// is the API reachability classifier (AGT-05 / RHWA-2069): a bounded,
-// authenticated, live request evaluated against the classification table of
-// design §5.5. A nil provider means no classification is available, and the
-// decision table never selects a reset without API-loss inputs: API loss
-// alone never resets, and storage loss alone never resets.
+// is the API reachability classifier: a bounded, authenticated, live request
+// evaluated against the classification table of design §5.5. A nil provider
+// means no classification is available, and the decision table never selects
+// a reset without API-loss inputs: API loss alone never resets, and storage
+// loss alone never resets.
 //
-// The loop invokes the provider only while the probe reports unhealthy
-// storage: the storage failure is what starts the API-loss evaluation, so a
-// healthy node makes no API checks at all (RHWA-2069 contract: no
-// continuous API probing).
-type blockPerNodeAPIOutage func() (apiUnavailable, combinedOutage bool)
+// Every evaluation passes the loop's CURRENT storage verdict. The classifier
+// owns the API-call contract: a healthy storage verdict performs no
+// reachability request at all - the storage failure is what starts the
+// API-loss evaluation, so healthy nodes consume no API calls.
+type blockPerNodeAPIOutage func(storageUnhealthy bool) (apiUnavailable, combinedOutage bool)
 
 // startBlockPerNodeRebootManager loads the journal budget and any reboot
 // decision recorded for this boot. A decision recorded in the boot that is
 // still running is resumed: feeding stays withheld so the armed watchdog
 // completes the reboot, and the incident is reported (event on the SBR
-// configuration object plus the resumed-decisions counter, AGT-06).
+// configuration object plus the resumed-decisions counter).
 func startBlockPerNodeRebootManager(
 	ctx context.Context,
 	journal *bootunit.Journal,
@@ -595,17 +594,16 @@ func startBlockPerNodeRebootManager(
 // own deadline: this runs before the probe starts, and a stalled API GET
 // must not delay probe startup. An expired lookup leaves the identity
 // unbound, never partially verified.
-// startBlockPerNodeAPIOutageTracker builds the AGT-05 / RHWA-2069 provider:
-// the live API reachability classifier and combined-outage grace. The
-// provider is invoked only while the storage evaluation reports unhealthy
-// (see blockPerNodeAPIOutage), so a healthy probe performs zero API checks;
-// while storage IS unhealthy, one bounded, authenticated request pair runs
-// per evaluation - no informer path, no background ticker.
+// startBlockPerNodeAPIOutageTracker builds the reachability classifier
+// provider: the live API evaluation and combined-outage grace. The provider
+// receives the loop's current storage verdict on every evaluation and
+// performs the live request pair only while that verdict is unhealthy - no
+// informer path, no background ticker, no request on a healthy node.
 func startBlockPerNodeAPIOutageTracker(
 	ctx context.Context,
 	c client.Client,
 	nodeName, namespace, enrolledNodeUID string,
-	gracePeriod, interval time.Duration,
+	gracePeriod time.Duration,
 	configEvent func(eventType, reason, message string),
 	log logr.Logger,
 ) blockPerNodeAPIOutage {
@@ -621,12 +619,11 @@ func startBlockPerNodeAPIOutageTracker(
 			return blockpernode.LiveAPICheck(ctx, c, nodeName, namespace, baseline, log)
 		},
 		GracePeriod: gracePeriod,
-		Interval:    interval,
 		Report:      apiOutageReporter(configEvent, log),
 		Log:         log,
 	}
-	return func() (bool, bool) {
-		return tracker.Outage(ctx)
+	return func(storageUnhealthy bool) (bool, bool) {
+		return tracker.Outage(ctx, storageUnhealthy)
 	}
 }
 
@@ -728,21 +725,28 @@ func runBlockPerNodeRebootLoop(
 	defer ticker.Stop()
 	reportedRefusal := false
 	for {
-		var apiUnavailable, combinedOutage bool
 		probeStatus := status()
 		storageUnhealthy := probeStatus.Failures >= maxFailures
-		// The outage provider runs only when storage is already unhealthy:
-		// API loss alone never resets, so a healthy probe must never cost an
-		// API probe (RHWA-2069 contract: the storage failure starts the
-		// API-loss evaluation; healthy nodes make no API checks).
-		if apiOutage != nil && storageUnhealthy {
-			apiUnavailable, combinedOutage = apiOutage()
-		}
 		// The budget epoch clears only from the probe's own streak: a
 		// recovery interrupts the window at the transition, never between
 		// two evaluations.
 		if manager != nil && probeStatus.Healthy && !probeStatus.HealthySince.IsZero() {
 			manager.ObserveHealthySince(probeStatus.HealthySince, time.Now(), recoveryPeriod)
+		}
+		var apiUnavailable, combinedOutage bool
+		if apiOutage != nil {
+			// The classifier owns the API-call contract: every evaluation
+			// reports the loop's CURRENT storage verdict, and a healthy
+			// verdict performs no reachability request at all - the storage
+			// failure is what starts the API-loss evaluation, so healthy
+			// nodes consume no API calls.
+			apiUnavailable, combinedOutage = apiOutage(storageUnhealthy)
+			// The live check can run up to its request deadline, and storage
+			// can recover while it is in flight. A commitment never rides a
+			// stale sample: recheck storage after the evaluation.
+			if storageUnhealthy {
+				storageUnhealthy = status().Failures >= maxFailures
+			}
 		}
 		switch manager.Decide(storageUnhealthy, apiUnavailable, combinedOutage) {
 		case blockpernode.DecisionReset:
@@ -754,7 +758,7 @@ func runBlockPerNodeRebootLoop(
 			// watchdog keeps feeding while the reason is visible. A budget
 			// refusal is BudgetExhausted; a reset disabled by configuration
 			// (detect-only, or a none reboot method) reports ResetDisabled -
-			// the budget never denied that attempt (design 5.6, AGT-08).
+			// the budget never denied that attempt (design 5.6).
 			if reason := manager.ReportReason(); reason != "" && !reportedRefusal {
 				reportedRefusal = true
 				message := reason
@@ -934,7 +938,7 @@ func runBlockPerNodeRejoinLoop(
 // serveBlockPerNodeMetrics registers the BlockPerNode-relevant metrics and
 // serves the Prometheus endpoint. The shared-mode path starts its server via
 // SBRAgent.initMetrics; BlockPerNode returns from main before that agent
-// exists, so without this the resumed-decisions counter (AGT-06) is
+// exists, so without this the resumed-decisions counter is
 // incremented but cannot be scraped.
 func serveBlockPerNodeMetrics(log logr.Logger) {
 	metricsOnce.Do(func() {
@@ -954,7 +958,7 @@ func serveBlockPerNodeMetrics(log logr.Logger) {
 }
 
 // bpnConfigEventReporter returns a best-effort reporter that publishes an
-// Event on the agent's SBR configuration object (AGT-06: a resumed decision
+// Event on the agent's SBR configuration object (a resumed decision
 // and a budget refusal must be visible without host access). The Event is
 // constructed explicitly with both namespaces set - a plain recorder derives
 // an unusable namespace from some objects (see the Node-event transport fix

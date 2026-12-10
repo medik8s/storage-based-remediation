@@ -2,6 +2,7 @@ package blockpernode
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ import (
 const apiCheckTimeout = 10 * time.Second
 
 // APIReachability is the classification of one live API check
-// (AGT-05 / RHWA-2069, design §5.5). Any API-server response means reached:
+// (design §5.5). Any API-server response means reached:
 // the API answered, so a reset cannot be authorized on that request alone
 // and the unavailability interval resets. Credential, certificate,
 // client-configuration and authorization failures are degradations - a
@@ -118,7 +119,7 @@ func checkNodeIdentity(
 }
 
 // classifyRequestError maps one request error to the classification rows of
-// the AGT-05 decision table:
+// the reachability decision table:
 //
 //	success, empty result or NotFound      -> reached
 //	429 or any other API-server response   -> reached (cannot authorize a reset)
@@ -139,12 +140,27 @@ func classifyRequestError(err error) (APIReachability, string) {
 	}
 	// Certificate validation failures are a degradation, and must be
 	// classified before the transport net.Error check: they arrive wrapped
-	// in the same *url.Error the transport failures use.
-	var unknownAuthority *x509.UnknownAuthorityError
-	var hostnameError *x509.HostnameError
-	var constraintViolation *x509.ConstraintViolationError
-	if errors.As(err, &unknownAuthority) || errors.As(err, &hostnameError) ||
-		errors.As(err, &constraintViolation) {
+	// in the same *url.Error the transport failures use. The crypto/x509
+	// types match in BOTH value and pointer form - the TLS handshake
+	// returns some of them as values, and a value-form certificate error
+	// must never fall through to the net.Error branch and count as outage
+	// evidence. Invalid certificates share the same row
+	// (x509.CertificateInvalidError, including expiry), and the TLS layer
+	// wraps x509 errors in *tls.CertificateVerificationError.
+	var certAuthorityPtr *x509.UnknownAuthorityError
+	var certAuthority x509.UnknownAuthorityError
+	var certHostnamePtr *x509.HostnameError
+	var certHostname x509.HostnameError
+	var certInvalidPtr *x509.CertificateInvalidError
+	var certInvalid x509.CertificateInvalidError
+	var constraintPtr *x509.ConstraintViolationError
+	var constraint x509.ConstraintViolationError
+	var tlsVerify *tls.CertificateVerificationError
+	if errors.As(err, &certAuthorityPtr) || errors.As(err, &certAuthority) ||
+		errors.As(err, &certHostnamePtr) || errors.As(err, &certHostname) ||
+		errors.As(err, &certInvalidPtr) || errors.As(err, &certInvalid) ||
+		errors.As(err, &constraintPtr) || errors.As(err, &constraint) ||
+		errors.As(err, &tlsVerify) {
 		return APIDegraded, fmt.Sprintf("certificate validation failure: %v", err)
 	}
 	// Transport-level failures - dial, DNS, network deadline. *url.Error
@@ -162,15 +178,14 @@ func classifyRequestError(err error) (APIReachability, string) {
 }
 
 // APIOutageTracker turns the live reachability checks into the API-loss
-// inputs of the reset decision table (AGT-05). It is the combined-outage
-// state machine: invoked only while storage is unhealthy (the evaluation
-// loop's contract - a healthy probe never runs an API check), it performs
-// one live check per evaluation, opens the combined-outage window when
-// storage unhealthy and API unavailable are observed together, and resets
-// the window when either side recovers - a reached, degraded or
-// identity-mismatch evaluation clears both clocks, and so does a pause of
-// at least two intervals between evaluations (the storage evaluation
-// recovered while the loop stopped calling).
+// inputs of the reset decision table. It is the combined-outage state
+// machine: every evaluation arrives with the loop's CURRENT storage verdict,
+// the API check runs only when that verdict is unhealthy (a healthy probe
+// performs no reachability request at all - the storage failure is what
+// starts the API-loss evaluation), and the combined-outage window opens when
+// storage unhealthy and API unavailable are observed together and resets the
+// moment either side recovers - explicitly, from the evaluation's own
+// inputs, never inferred from the spacing between calls.
 //
 // The clocks are in memory by design: the budget ledger is what keeps an
 // agent restart from gaining a second attempt in one outage, and a window
@@ -181,10 +196,6 @@ type APIOutageTracker struct {
 	// GracePeriod is totalOutageGracePeriod: how long the combined outage
 	// must persist before a reset may be committed.
 	GracePeriod time.Duration
-	// Interval is the evaluation cadence; a gap of at least two intervals
-	// means the storage evaluation recovered and the accumulated window
-	// resets.
-	Interval time.Duration
 	// Now is the clock.
 	Now func() time.Time
 	// Report runs on every classification change, never per evaluation, so
@@ -195,17 +206,20 @@ type APIOutageTracker struct {
 	Log    logr.Logger
 
 	mu               sync.Mutex
-	lastEvaluation   time.Time
 	unavailableSince time.Time
 	combinedSince    time.Time
 	reportedState    string
 	reported         bool
 }
 
-// Outage runs one evaluation and reports the decision-table inputs: whether
-// the API is currently unreachable, and whether the combined outage window
-// has persisted through the configured grace period.
-func (t *APIOutageTracker) Outage(ctx context.Context) (apiUnavailable, combinedOutage bool) {
+// Outage runs one evaluation with the loop's current storage verdict and
+// reports the decision-table inputs: whether the API is currently
+// unreachable, and whether the combined outage window has persisted through
+// the configured grace period. A healthy storage verdict performs no reacha-
+// bility request at all and clears the accumulated window: the combined
+// outage requires both sides at once, recovered explicitly by this
+// evaluation's own input, not inferred from time.
+func (t *APIOutageTracker) Outage(ctx context.Context, storageUnhealthy bool) (apiUnavailable, combinedOutage bool) {
 	if t.Check == nil {
 		// No check is never outage evidence: a reset needs a positive
 		// unreachable classification.
@@ -217,13 +231,18 @@ func (t *APIOutageTracker) Outage(ctx context.Context) (apiUnavailable, combined
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.lastEvaluation.IsZero() && now().Sub(t.lastEvaluation) > 2*t.Interval {
-		// The storage evaluation recovered between calls (the provider runs
-		// only while storage is unhealthy): the accumulated window never
-		// leaks into the next outage period.
+
+	if !storageUnhealthy {
+		// Healthy storage costs no API request (the agreed contract: the
+		// storage failure is what starts the API-loss evaluation) and the
+		// combined window cannot survive it - either side recovering
+		// resets the outage.
 		t.unavailableSince, t.combinedSince = time.Time{}, time.Time{}
+		// Close a reported classification: the outage window ended, so the
+		// next window reports its own state again.
+		t.reportChange(APICheckResult{Reachability: APIReached})
+		return false, false
 	}
-	t.lastEvaluation = now()
 
 	res := t.Check(ctx)
 	switch res.Reachability {

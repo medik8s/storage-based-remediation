@@ -14,7 +14,7 @@ import (
 
 const (
 	testRebootConfigUID = "config-uid"
-	testRebootBootID    = "boot-1"
+	testRebootBootID    = rejoinTestCurrentBoot
 	testRebootNodeUID   = "node-uid"
 )
 
@@ -208,7 +208,7 @@ func TestRebootManagerIgnoresEarlierBootOrForeignDecision(t *testing.T) {
 		arming *bootunit.ArmingState
 	}{
 		{"earlier boot", &bootunit.ArmingState{
-			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: testRebootNodeUID, BeforeBootID: "boot-0",
+			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: testRebootNodeUID, BeforeBootID: rejoinTestPriorBoot,
 		}},
 		{"foreign node", &bootunit.ArmingState{
 			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: "other", BeforeBootID: testRebootBootID,
@@ -243,7 +243,7 @@ func TestRebootManagerUnknownHistoryPermits(t *testing.T) {
 }
 
 // The resumed decision carries its recorded arming state so the caller can
-// report the incident ID and source (AGT-06).
+// report the incident ID and source.
 func TestRebootManagerOnResumedReceivesArmingState(t *testing.T) {
 	journal := &fakeRebootJournal{arming: &bootunit.ArmingState{
 		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: testRebootNodeUID,

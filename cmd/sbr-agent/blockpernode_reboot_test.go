@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,7 +123,7 @@ func TestStartBlockPerNodeRebootManagerResumesAndReports(t *testing.T) {
 	if stopFeed != 1 {
 		t.Fatalf("stopFeeding called %d times, want exactly one", stopFeed)
 	}
-	// AGT-06: the counter must actually grow, and the Event must land on
+	// The counter must actually grow, and the Event must land on
 	// the configuration object with both namespaces set (the real reporter,
 	// not an injected callback).
 	deadline := time.Now().Add(2 * time.Second)
@@ -195,9 +196,9 @@ func TestBlockPerNodeRebootLoopNeedsAPIOutageToReset(t *testing.T) {
 	}
 }
 
-// The outage provider runs only while storage is unhealthy: a healthy probe
-// must never cost an API probe (RHWA-2069 contract - no continuous API
-// checks). Storage loss alone, with the provider reporting API loss, still
+// The outage provider performs no reachability request while storage is
+// healthy: a healthy probe must never cost an API probe (no continuous
+// API checks). Storage loss alone, with the provider reporting API loss, still
 // selects no reset from a nil-provider seam; the point here is the provider
 // invocation policy.
 func TestBlockPerNodeRebootLoopProbesAPIOnlyWhenStorageUnhealthy(t *testing.T) {
@@ -207,9 +208,11 @@ func TestBlockPerNodeRebootLoopProbesAPIOnlyWhenStorageUnhealthy(t *testing.T) {
 		BootID: func() string { return readBootID().String() },
 		Log:    logr.Discard(), Now: time.Now,
 	}
-	providerCalls := 0
-	provider := blockPerNodeAPIOutage(func() (bool, bool) {
-		providerCalls++
+	var unhealthyEvaluations int
+	provider := blockPerNodeAPIOutage(func(storageUnhealthy bool) (bool, bool) {
+		if storageUnhealthy {
+			unhealthyEvaluations++
+		}
 		return false, false
 	})
 	unhealthy := false
@@ -222,17 +225,17 @@ func TestBlockPerNodeRebootLoopProbesAPIOnlyWhenStorageUnhealthy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
 		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
-	// Healthy storage: the provider is never invoked.
+	// Healthy storage: no evaluation with API-loss inputs ever runs.
 	time.Sleep(60 * time.Millisecond)
-	if providerCalls != 0 {
-		t.Fatalf("provider calls with healthy storage = %d, want 0", providerCalls)
+	if unhealthyEvaluations != 0 {
+		t.Fatalf("API-loss evaluations with healthy storage = %d, want 0", unhealthyEvaluations)
 	}
-	// Storage turns unhealthy: the provider runs.
+	// Storage turns unhealthy: the evaluations run.
 	unhealthy = true
 	time.Sleep(60 * time.Millisecond)
 	cancel()
-	if providerCalls == 0 {
-		t.Fatal("the provider was never invoked after storage became unhealthy")
+	if unhealthyEvaluations == 0 {
+		t.Fatal("the provider never saw an unhealthy storage verdict")
 	}
 	if manager.Committed() {
 		t.Fatal("a provider reporting no API loss must never commit a reset")
@@ -295,7 +298,7 @@ func TestBlockPerNodeRebootLoopCommitsOnCombinedOutage(t *testing.T) {
 
 	// The provider's contract is honored by the loop test above: it runs
 	// only while storage is unhealthy. Here it reports the matured inputs.
-	provider := blockPerNodeAPIOutage(func() (bool, bool) { return true, true })
+	provider := blockPerNodeAPIOutage(func(bool) (bool, bool) { return true, true })
 	status := func() blockpernode.ProbeStatus {
 		return blockpernode.ProbeStatus{Failures: 1 << 20}
 	}
@@ -328,4 +331,43 @@ func TestBlockPerNodeRebootLoopCommitsOnCombinedOutage(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("the loop never committed the combined-outage reset")
+}
+
+// Storage that recovers while the API evaluation is in flight must stop the
+// commitment: the loop rechecks storage after the evaluation and never lets
+// a decision ride the pre-check sample.
+func TestBlockPerNodeRebootLoopRechecksStorageAfterAPIEvaluation(t *testing.T) {
+	journal := bpnJournal(t)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Storage is unhealthy on the first sample; the provider's invocation is
+	// what "happens during" the evaluation, and it flips storage to healthy
+	// before the evaluation returns matured inputs.
+	var storageUnhealthy atomic.Bool
+	storageUnhealthy.Store(true)
+	status := func() blockpernode.ProbeStatus {
+		if storageUnhealthy.Load() {
+			return blockpernode.ProbeStatus{Failures: 1 << 20}
+		}
+		return blockpernode.ProbeStatus{Healthy: true}
+	}
+	provider := blockPerNodeAPIOutage(func(bool) (bool, bool) {
+		storageUnhealthy.Store(false) // storage recovers during the check
+		return true, true             // ... while the API stays unreachable
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+
+	time.Sleep(150 * time.Millisecond)
+	if manager.Committed() {
+		t.Fatal("the loop committed a reset on a storage sample taken before the API evaluation")
+	}
 }
