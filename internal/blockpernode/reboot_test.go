@@ -165,17 +165,26 @@ func TestRebootManagerBudgetExhausted(t *testing.T) {
 	}
 }
 
-func TestRebootManagerWriteFailureDoesNotCommit(t *testing.T) {
+// Design §5.6 decision table: the agent reboots even if the autonomous
+// decision write fails. A failed arming write degrades the next boot's
+// evidence but never blocks a permitted reset.
+func TestRebootManagerCommitsWhenArmingWriteFails(t *testing.T) {
 	journal := &fakeRebootJournal{armingWriteErr: errors.New("journal unavailable")}
 	manager, callbacks := newTestRebootManager(journal)
 	if err := manager.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.Commit(context.Background(), "test"); err == nil {
-		t.Fatal("expected commit failure")
+	if err := manager.Commit(context.Background(), "test"); err != nil {
+		t.Fatalf("a failed decision write must not block the permitted reset: %v", err)
 	}
-	if manager.Committed() || callbacks.stop != 0 || callbacks.reboot != 0 || callbacks.committed != 0 {
-		t.Fatalf("failed commit acted: committed=%v callbacks=%+v", manager.Committed(), callbacks)
+	if !manager.Committed() || callbacks.stop != 1 || callbacks.reboot != 1 || callbacks.committed != 1 {
+		t.Fatalf("commit with a failed write did not complete: committed=%v callbacks=%+v", manager.Committed(), callbacks)
+	}
+	// The budget charge still happened: the attempt is consumed even though
+	// its durable record could not be written.
+	if journal.budgetState == nil || journal.budgetState.CurrentEpoch == nil ||
+		!journal.budgetState.CurrentEpoch.AutonomousCharged {
+		t.Fatalf("budget = %+v, want a charged attempt", journal.budgetState)
 	}
 }
 
@@ -275,7 +284,9 @@ func TestRebootManagerRefusesCommitWithoutBootID(t *testing.T) {
 
 // A failed boot-unit gate write must refuse the protected reset: without the
 // flag the pre-kubelet unit skips the next boot and the Node would come back
-// unprotected. The decision is retried on a later evaluation.
+// unprotected. The refusal happens BEFORE the budget charge, so the outage
+// keeps its one attempt and the decision loop retries the gate with nothing
+// consumed.
 func TestRebootManagerRefusesCommitWhenGateFails(t *testing.T) {
 	journal := &fakeRebootJournal{}
 	manager, callbacks := newTestRebootManager(journal)
@@ -290,10 +301,13 @@ func TestRebootManagerRefusesCommitWhenGateFails(t *testing.T) {
 		t.Fatalf("refused commit must not latch or stop feeding: committed=%t reboots=%d stop=%d",
 			manager.Committed(), callbacks.reboot, callbacks.stop)
 	}
-	// The arming write happened first and stays for diagnosis; it does not
-	// make the reset protected.
-	if journal.arming == nil || journal.arming.Phase != bootunit.PhaseArmed {
-		t.Fatal("the recorded decision should remain for diagnosis")
+	// Nothing was charged and nothing recorded: the refusal is fully
+	// retryable through the decision loop.
+	if journal.budgetState != nil || journal.arming != nil {
+		t.Fatalf("refused commit charged or recorded: budget=%+v arming=%+v", journal.budgetState, journal.arming)
+	}
+	if decision := manager.Decide(true, true, true); decision != DecisionReset {
+		t.Fatalf("decision after the gate refusal = %s, want Reset to retry with an unconsumed budget", decision)
 	}
 	// A retry that can create the gate completes the commitment.
 	manager.CreateFlag = func() error { return nil }
@@ -357,6 +371,101 @@ func TestRebootManagerRetriesTransientArmingRead(t *testing.T) {
 	}
 	if !manager.Committed() {
 		t.Fatal("the retried read recovered the same-boot decision and must resume it")
+	}
+}
+
+// Commit reads the host boot ID once: the budget attempt and the arming
+// record must carry the same verified ID, never a mix of one successful and
+// one later-failing read.
+func TestRebootManagerCommitReadsBootIDOnce(t *testing.T) {
+	journal := &fakeRebootJournal{}
+	manager, callbacks := newTestRebootManager(journal)
+	reads := 0
+	manager.BootID = func() string {
+		reads++
+		if reads == 1 {
+			return testRebootBootID
+		}
+		return ""
+	}
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Commit(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 {
+		t.Fatalf("boot ID reads = %d, want exactly one read reused for every record", reads)
+	}
+	if journal.arming == nil || journal.arming.BeforeBootID != testRebootBootID {
+		t.Fatalf("arming = %+v, want the once-read boot ID", journal.arming)
+	}
+	if len(journal.budgetState.Attempts) != 1 || journal.budgetState.Attempts[0].BootID != testRebootBootID {
+		t.Fatalf("budget attempts = %+v, want the once-read boot ID", journal.budgetState.Attempts)
+	}
+	if callbacks.reboot != 1 {
+		t.Fatalf("reboots = %d, want the committed reset", callbacks.reboot)
+	}
+}
+
+// When every Load arming read fails, the startup state stays unresolved and
+// the manager continues on fresh observations (design §5.7 line 637): an
+// unreadable record is never invented into a resume, and the unknown
+// history, after the fresh failure checks, permits a reset again
+// (design §5.6 line 585).
+func TestRebootManagerUnresolvedArmingReadContinuesFresh(t *testing.T) {
+	journal := &fakeRebootJournal{
+		armingReadErr: errors.New("journal unreadable"),
+		budgetReadErr: errors.New("journal unreadable"),
+	}
+	manager, callbacks := newTestRebootManager(journal)
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if manager.Committed() || callbacks.stop != 0 {
+		t.Fatal("an unreadable decision must never latch a resume")
+	}
+	if !manager.HistoryUnknown() {
+		t.Fatal("an unreadable journal means unknown history")
+	}
+	if decision := manager.Decide(true, true, true); decision != DecisionReset {
+		t.Fatalf("decision = %s, want Reset on fresh observations with unknown history", decision)
+	}
+	if reason := manager.ReportReason(); reason != "" {
+		t.Fatalf("refusal reason = %q, want none: the unknown history still permits", reason)
+	}
+}
+
+// The resumed decision re-creates the boot unit's gate before withholding
+// food: a vanished flag must not turn the resumed reset into an unprotected
+// boot. A re-create failure is reported but never refuses the resume -
+// design §5.6 line 627 keeps a decision already made for this boot.
+func TestRebootManagerResumeRecreatesGate(t *testing.T) {
+	resumeJournal := func() *fakeRebootJournal {
+		return &fakeRebootJournal{arming: &bootunit.ArmingState{
+			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: testRebootNodeUID,
+			IncidentID: "incident-9", BeforeBootID: testRebootBootID, Source: bootunit.SourceAutonomous,
+		}}
+	}
+
+	gates := 0
+	manager, callbacks := newTestRebootManager(resumeJournal())
+	manager.CreateFlag = func() error { gates++; return nil }
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if gates != 1 || !manager.Committed() || callbacks.stop != 1 {
+		t.Fatalf("gates=%d committed=%t stop=%d, want one re-created gate and a latched resume",
+			gates, manager.Committed(), callbacks.stop)
+	}
+
+	failing, failingCallbacks := newTestRebootManager(resumeJournal())
+	failing.CreateFlag = func() error { return errors.New("state dir read-only") }
+	if err := failing.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !failing.Committed() || failingCallbacks.stop != 1 {
+		t.Fatal("a gate re-create failure must not refuse a decision already made for this boot")
 	}
 }
 

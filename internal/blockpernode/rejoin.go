@@ -23,11 +23,15 @@ type ArmingClearer interface {
 }
 
 // ArmingKeeper reads and clears the journal decision. The rejoin release
-// prefers a keeper: it clears only the decision recorded for this Node, so a
-// retry cannot remove a newer decision from a different incident.
+// prefers a keeper: it removes only the decision recorded for this Node, so
+// a retry cannot remove a newer decision from a different incident.
 type ArmingKeeper interface {
 	ArmingClearer
 	ReadArmingState(context.Context) (*bootunit.ArmingState, error)
+	// ClearArmingStateFor removes the recorded decision only while it still
+	// matches the expected one, atomically. The release's cleanup uses it so
+	// a decision recorded after the release's read keeps its protection.
+	ClearArmingStateFor(context.Context, *bootunit.ArmingState) (bool, error)
 }
 
 // RejoinReleaser releases the boot unit's keyed cordon after sustained healthy
@@ -40,7 +44,12 @@ type RejoinReleaser struct {
 	Journal        ArmingClearer
 	RecoveryPeriod time.Duration
 	HealthyFor     func() (time.Duration, bool)
-	Log            logr.Logger
+	// BootID reports the host's current boot ID. The arming cleanup uses it
+	// to leave same-boot decisions alone: a decision recorded in the boot
+	// that is still running is a pending reset owned by the reboot manager,
+	// never a stale rejoin record.
+	BootID func() string
+	Log    logr.Logger
 
 	// beforeFinalWrite runs after the condition write and immediately before
 	// the fresh pre-write checks. Tests use it to change the cluster state
@@ -49,9 +58,6 @@ type RejoinReleaser struct {
 	injected         bool
 }
 
-// Release returns true only after it removed the condition, the keyed cordon
-// and the journal arming state. Every interrupted write leaves a state the
-// next cycle can safely redo.
 // Release returns true only after it removed the condition, the keyed cordon
 // and the journal arming state. Every interrupted write leaves a state the
 // next cycle can safely redo.
@@ -86,6 +92,19 @@ func (r *RejoinReleaser) Release(ctx context.Context) (bool, error) {
 	if claimed || !r.healthyForPeriod() {
 		return false, nil
 	}
+	// Read the decision this release is about to finish BEFORE the Node
+	// writes: the clear at the end removes exactly this decision, so a
+	// newer incident recorded later keeps its record.
+	expected, armingErr := r.readArming(ctx)
+	if armingErr != nil {
+		r.Log.Error(armingErr, "Cannot read the arming state before the release write; continuing, the cleanup retries")
+	}
+	if r.isPendingReset(expected) {
+		// A decision recorded in the boot that is still running means a
+		// protected reset is in flight. Uncordoning now would release the
+		// Node before the reboot that the decision already charged for.
+		return false, nil
+	}
 	if err := r.clearRejoinCondition(ctx, node); err != nil {
 		return false, err
 	}
@@ -97,7 +116,33 @@ func (r *RejoinReleaser) Release(ctx context.Context) (bool, error) {
 	if r.beforeFinalWrite != nil {
 		r.beforeFinalWrite(ctx)
 	}
-	return r.writeFinalRelease(ctx, node)
+	released, err := r.writeFinalRelease(ctx, node)
+	if err != nil || !released {
+		return released, err
+	}
+	return r.finishArming(ctx, expected)
+}
+
+// readArming returns the recorded arming state when the journal can show it.
+func (r *RejoinReleaser) readArming(ctx context.Context) (*bootunit.ArmingState, error) {
+	keeper, ok := r.Journal.(ArmingKeeper)
+	if !ok {
+		return nil, nil
+	}
+	return keeper.ReadArmingState(ctx)
+}
+
+// isPendingReset reports whether arming is a decision recorded in the boot
+// that is still running: a reset the reboot manager owns and must complete.
+// It requires positive evidence - an armed record plus a matching, readable
+// current boot ID - so an unreadable boot ID never blocks a release whose
+// record is stale by every other measure.
+func (r *RejoinReleaser) isPendingReset(arming *bootunit.ArmingState) bool {
+	if arming == nil || arming.Phase != bootunit.PhaseArmed || r.BootID == nil {
+		return false
+	}
+	current := r.BootID()
+	return current != "" && arming.BeforeBootID != "" && arming.BeforeBootID == current
 }
 
 // guardsHold reports whether the node-local release guards hold on node:
@@ -171,13 +216,15 @@ func (r *RejoinReleaser) writeFinalRelease(ctx context.Context, node *corev1.Nod
 		return false, fmt.Errorf("uncordon %s and remove %s: %w",
 			r.NodeName, bootunit.RejoinCordonAnnotation, err)
 	}
-	return r.finishArming(ctx)
+	return true, nil
 }
 
 // releasedNodeCleanup runs when the Node is already schedulable: the cordon
 // was released in an earlier cycle and only the arming cleanup may still be
 // pending. Only a journal that can show the recorded decision can prove
-// that; the cleanup finishes only the decision recorded for this Node.
+// that; the cleanup finishes only a decision recorded in an earlier boot for
+// this Node - a decision from the boot that is still running is a pending
+// reset owned by the reboot manager, never a stale rejoin record.
 func (r *RejoinReleaser) releasedNodeCleanup(ctx context.Context) (bool, error) {
 	keeper, ok := r.Journal.(ArmingKeeper)
 	if !ok {
@@ -194,17 +241,33 @@ func (r *RejoinReleaser) releasedNodeCleanup(ctx context.Context) (bool, error) 
 	if arming.NodeUID != "" && r.NodeUID != "" && arming.NodeUID != r.NodeUID {
 		return false, nil
 	}
-	return r.finishArming(ctx)
+	if r.isPendingReset(arming) {
+		return false, nil
+	}
+	return r.finishArming(ctx, arming)
 }
 
 // finishArming clears the recorded arming state and reports completion only
 // after the cleanup succeeds. A failed cleanup keeps the release unfinished:
 // the next cycle reaches the cleanup again even though the Node is already
-// schedulable. When the journal exposes the recorded decision, only the
-// decision bound to this Node is cleared, so a newer decision from another
-// incident is never removed.
-func (r *RejoinReleaser) finishArming(ctx context.Context) (bool, error) {
+// schedulable. When the release knows which decision it finished, only that
+// decision is cleared - atomically, so a newer decision recorded meanwhile
+// keeps its record; a clear that matches nothing means this release's
+// decision is already gone and the release is complete.
+func (r *RejoinReleaser) finishArming(ctx context.Context, expected *bootunit.ArmingState) (bool, error) {
 	if r.Journal == nil {
+		return true, nil
+	}
+	if keeper, ok := r.Journal.(ArmingKeeper); ok && expected != nil {
+		cleared, err := keeper.ClearArmingStateFor(ctx, expected)
+		if err != nil {
+			r.Log.Error(err, "The cordon is released but the arming state was not cleared; retrying on the next cycle")
+			return false, nil
+		}
+		if !cleared {
+			r.Log.Info("The recorded arming state was replaced or already removed; this release has nothing left to clear",
+				"incidentID", expected.IncidentID)
+		}
 		return true, nil
 	}
 	if err := r.Journal.ClearArmingState(ctx); err != nil {

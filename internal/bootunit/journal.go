@@ -292,6 +292,10 @@ func (j *Journal) WriteArmingState(ctx context.Context, arming *ArmingState) err
 // journal intact. Called after the protected boot completes, or when a
 // pending request is confirmed cancelled. Clearing an absent journal, or one
 // with no arming state, succeeds without writing.
+//
+// A caller that cannot show WHICH decision it released must prefer
+// ClearArmingStateFor: this unconditional clear removes whichever decision
+// the journal holds at write time, including a newer one.
 func (j *Journal) ClearArmingState(ctx context.Context) error {
 	res, err := j.store.Load(ctx)
 	if err != nil {
@@ -312,6 +316,54 @@ func (j *Journal) ClearArmingState(ctx context.Context) error {
 		return nil
 	})
 	return err
+}
+
+// ClearArmingStateFor removes the recorded arming state only while it still
+// matches expect: same incident, same deciding boot, same phase. The match
+// and the delete run inside one journal transaction, so a decision recorded
+// between the caller's read and this clear is never removed - a newer
+// incident from a later evaluation keeps its protection. It returns false
+// when the recorded state no longer matches: the caller's own decision is
+// already gone (cleared or replaced) and there is nothing left to finish.
+func (j *Journal) ClearArmingStateFor(ctx context.Context, expect *ArmingState) (bool, error) {
+	if expect == nil {
+		return false, fmt.Errorf("expected arming state must not be nil")
+	}
+	res, err := j.store.Load(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read journal before clear: %w", err)
+	}
+	if res.Status == nodestate.StatusAbsent {
+		return false, nil
+	}
+	if !res.Status.Trusted() {
+		return false, fmt.Errorf("cannot clear on %s journal: %w", res.Status, res.Cause)
+	}
+	if _, ok := res.Document.Agent.Extra[KeyArmingState]; !ok {
+		return false, nil
+	}
+
+	cleared := false
+	_, err = j.store.Update(ctx, func(doc *nodestate.Document) error {
+		recorded, perr := ParseArmingState(doc.Agent.Extra[KeyArmingState])
+		if perr != nil {
+			// A present-but-invalid record is corruption, not absence: fail
+			// closed and let the caller retry rather than deleting bytes this
+			// agent cannot interpret.
+			return fmt.Errorf("decode recorded arming state before clear: %w", perr)
+		}
+		if recorded == nil || recorded.IncidentID != expect.IncidentID ||
+			recorded.BeforeBootID != expect.BeforeBootID || recorded.Phase != expect.Phase {
+			return nil
+		}
+		delete(doc.Agent.Extra, KeyArmingState)
+		cleared = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return cleared, nil
 }
 
 // ReadBudgetState loads the reset-budget ledger from Agent.Extra. An absent

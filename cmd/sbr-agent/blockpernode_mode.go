@@ -314,8 +314,14 @@ func runBlockPerNodeMode(
 		go runBlockPerNodeRebootLoop(ctx, rebootManager, apiOutage,
 			probe.Status, maxFailures, interval, *autonomousRebootRecoveryPeriodFlag,
 			configEvent, log)
-		startBlockPerNodeRejoin(ctx, observationClient, nodeName, configName, namespace,
-			journal, bootUnitNodeUID, probe.Status, log)
+		// The rejoin release retries the enrollment when the startup binding
+		// is missing (for example the API was unreachable at agent start):
+		// a postponed release must not stay postponed forever.
+		enroll := func() string {
+			return setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
+		}
+		startBlockPerNodeRejoin(ctx, observationClient, nodeName, journal,
+			bootUnitNodeUID, enroll, probe.Status, log)
 		<-ctx.Done()
 		<-probeDone
 		// Do not close the device here. A kernel read/write may still be
@@ -518,6 +524,11 @@ const bpnIdentityLookupTimeout = 10 * time.Second
 // means no classification is available, and the decision table never selects
 // a reset without API-loss inputs: API loss alone never resets, and storage
 // loss alone never resets.
+//
+// The loop invokes the provider only while the probe reports unhealthy
+// storage: the storage failure is what starts the API-loss evaluation, so a
+// healthy node makes no API checks at all. RHWA-2069 must implement the
+// classifier against this contract - no continuous API probing.
 type blockPerNodeAPIOutage func() (apiUnavailable, combinedOutage bool)
 
 // startBlockPerNodeRebootManager loads the journal budget and any reboot
@@ -639,11 +650,15 @@ func runBlockPerNodeRebootLoop(
 	reportedRefusal := false
 	for {
 		var apiUnavailable, combinedOutage bool
-		if apiOutage != nil {
-			apiUnavailable, combinedOutage = apiOutage()
-		}
 		probeStatus := status()
 		storageUnhealthy := probeStatus.Failures >= maxFailures
+		// The outage provider runs only when storage is already unhealthy:
+		// API loss alone never resets, so a healthy probe must never cost an
+		// API probe (RHWA-2069 contract: the storage failure starts the
+		// API-loss evaluation; healthy nodes make no API checks).
+		if apiOutage != nil && storageUnhealthy {
+			apiUnavailable, combinedOutage = apiOutage()
+		}
 		// The budget epoch clears only from the probe's own streak: a
 		// recovery interrupts the window at the transition, never between
 		// two evaluations.
@@ -752,33 +767,33 @@ func setupBlockPerNodeBootUnit(
 
 // startBlockPerNodeRejoin starts the release loop that uncordons a keyed
 // boot-unit cordon after sustained healthy storage with no remediation CR.
+//
+// The release identity is the boot unit's enrollment binding - the UID bound
+// with a durable journal write when the unit was enrolled - and never a
+// name-based Node lookup, which could hand the releaser a replacement Node's
+// UID and let it uncordon a cordon that was never placed for that Node. A
+// missing binding postpones the release until enroll re-establishes it.
 func startBlockPerNodeRejoin(
 	ctx context.Context,
 	c client.Client,
-	nodeName, configName, namespace string,
+	nodeName string,
 	journal *bootunit.Journal,
-	fallbackNodeUID string,
+	enrolledNodeUID string,
+	enroll func() string,
 	status func() blockpernode.ProbeStatus,
 	log logr.Logger,
 ) {
 	if c == nil || !*bootUnitEnabled {
 		return
 	}
-	// The boot-unit setup bound its own node UID after a durable journal
-	// write (the enrollment path); the release uses that verified binding
-	// and falls back to nothing - an unverified identity postpones the
-	// release instead of borrowing the UID of whichever Node holds the name.
-	nodeUID, _ := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
-	if nodeUID == "" {
-		nodeUID = fallbackNodeUID
-	}
 	var armingClearer blockpernode.ArmingClearer
 	if journal != nil {
 		armingClearer = journal
 	}
 	releaser := &blockpernode.RejoinReleaser{
-		Client: c, NodeName: nodeName, NodeUID: nodeUID,
+		Client: c, NodeName: nodeName, NodeUID: enrolledNodeUID,
 		Journal: armingClearer, RecoveryPeriod: *autonomousRebootRecoveryPeriodFlag,
+		BootID: currentHostBootID,
 		HealthyFor: func() (time.Duration, bool) {
 			st := status()
 			if !st.Healthy || st.HealthySince.IsZero() {
@@ -792,19 +807,38 @@ func startBlockPerNodeRejoin(
 		},
 		Log: log,
 	}
-	go runBlockPerNodeRejoinLoop(ctx, releaser, log)
+	go runBlockPerNodeRejoinLoop(ctx, releaser, enroll, rejoinLoopInterval, log)
 }
 
+// rejoinLoopInterval is the rejoin release cadence. A cycle that cannot
+// release leaves the state for the next tick to redo.
+const rejoinLoopInterval = 30 * time.Second
+
 // runBlockPerNodeRejoinLoop releases the boot unit's keyed cordon after
-// sustained healthy storage when no remediation CR claimed the Node.
-func runBlockPerNodeRejoinLoop(ctx context.Context, releaser *blockpernode.RejoinReleaser, log logr.Logger) {
-	ticker := time.NewTicker(30 * time.Second)
+// sustained healthy storage when no remediation CR claimed the Node. A node
+// without a verified enrollment binding retries the enrollment instead: the
+// release cannot act on identity it cannot show, and the enrollment is what
+// re-establishes it.
+func runBlockPerNodeRejoinLoop(
+	ctx context.Context,
+	releaser *blockpernode.RejoinReleaser,
+	enroll func() string,
+	interval time.Duration,
+	log logr.Logger,
+) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if releaser.NodeUID == "" && enroll != nil {
+				if uid := enroll(); uid != "" {
+					releaser.NodeUID = uid
+					log.Info("Re-established the boot unit enrollment binding for the rejoin release")
+				}
+			}
 			released, err := releaser.Release(ctx)
 			if err != nil {
 				log.Error(err, "Cannot evaluate the BlockPerNode rejoin-cordon release; retrying")

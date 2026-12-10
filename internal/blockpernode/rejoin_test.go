@@ -26,7 +26,9 @@ func (f *fakeArmingClearer) ClearArmingState(context.Context) error {
 	return nil
 }
 
-// failingArmingKeeper fails the first clear and records the retries.
+// failingArmingKeeper fails the first clear and records the retries. Its
+// ClearArmingStateFor mirrors the journal's contract: it removes the recorded
+// decision only while it still matches the expected one.
 type failingArmingKeeper struct {
 	armed      *bootunit.ArmingState
 	failClears int
@@ -38,12 +40,28 @@ func (f *failingArmingKeeper) ReadArmingState(context.Context) (*bootunit.Arming
 }
 
 func (f *failingArmingKeeper) ClearArmingState(ctx context.Context) error {
+	_, err := f.clear(ctx, nil)
+	return err
+}
+
+func (f *failingArmingKeeper) ClearArmingStateFor(ctx context.Context, expect *bootunit.ArmingState) (bool, error) {
+	return f.clear(ctx, expect)
+}
+
+func (f *failingArmingKeeper) clear(_ context.Context, expect *bootunit.ArmingState) (bool, error) {
 	if f.failClears == 0 {
+		if expect != nil {
+			if f.armed == nil || f.armed.IncidentID != expect.IncidentID ||
+				f.armed.BeforeBootID != expect.BeforeBootID || f.armed.Phase != expect.Phase {
+				return false, nil
+			}
+		}
 		f.cleared = true
-		return nil
+		f.armed = nil
+		return true, nil
 	}
 	f.failClears--
-	return errors.New("journal busy")
+	return false, errors.New("journal busy")
 }
 
 func rejoinTestScheme(t *testing.T) *runtime.Scheme {
@@ -368,5 +386,119 @@ func TestRejoinReleaserRetriesArmingCleanupAfterCordonRelease(t *testing.T) {
 	}
 	if !journal.cleared {
 		t.Fatal("the retried cleanup did not clear the arming state")
+	}
+}
+
+// The arming cleanup never clears a decision recorded in the boot that is
+// still running: that is a pending reset owned by the reboot manager, never
+// a stale rejoin record.
+func TestRejoinReleaserCleanupLeavesCurrentBootDecision(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).
+		WithObjects(func() *corev1.Node {
+			n := rejoinTestNode()
+			n.Spec.Unschedulable = false
+			n.Annotations = map[string]string{}
+			return n
+		}()).
+		Build()
+	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+		IncidentID: "inc-pending", BeforeBootID: testRebootBootID,
+	}}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		BootID:         func() string { return testRebootBootID },
+		Log:            logr.Discard(),
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; a current-boot decision must postpone the cleanup", released, err)
+	}
+	if journal.cleared || journal.armed == nil {
+		t.Fatal("the cleanup cleared a pending reset's decision")
+	}
+}
+
+// A cordoned Node with a same-boot armed record postpones the release: the
+// protected reset is in flight and the cordon must survive the reboot.
+func TestRejoinReleaserPostponesWhileResetPending(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
+	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+		IncidentID: "inc-pending", BeforeBootID: testRebootBootID,
+	}}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		BootID:         func() string { return testRebootBootID },
+		Log:            logr.Discard(),
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; an in-flight reset must postpone the release", released, err)
+	}
+	live := &corev1.Node{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: node.Name}, live); err != nil {
+		t.Fatal(err)
+	}
+	if !live.Spec.Unschedulable {
+		t.Fatal("the keyed cordon was removed although a reset is pending in this boot")
+	}
+	if journal.cleared {
+		t.Fatal("the pending reset's decision was cleared")
+	}
+}
+
+// The clear at the end of a release removes only the decision the release
+// read: a newer incident recorded meanwhile keeps its record, and the
+// conditional clear fails to match, so the release still completes.
+func TestRejoinReleaserClearsOnlyItsOwnIncident(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
+	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+		IncidentID: "inc-old", BeforeBootID: "boot-0",
+	}}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		BootID:         func() string { return testRebootBootID },
+		Log:            logr.Discard(),
+	}
+	// A newer incident replaces the recorded decision after the release read
+	// it but before the clear: the conditional clear must not remove it.
+	releaser.beforeFinalWrite = func(context.Context) {
+		journal.armed = &bootunit.ArmingState{
+			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+			IncidentID: "inc-new", BeforeBootID: testRebootBootID,
+		}
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || !released {
+		t.Fatalf("release = %v, %v; a replaced decision must still finish the release", released, err)
+	}
+	if journal.armed == nil || journal.armed.IncidentID != "inc-new" {
+		t.Fatalf("journal = %+v; the newer incident must keep its record", journal.armed)
+	}
+	if journal.cleared {
+		t.Fatal("the newer incident's decision was removed")
 	}
 }

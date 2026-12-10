@@ -61,13 +61,14 @@ func bpnRebootScheme(t *testing.T) *runtime.Scheme {
 }
 
 const (
-	bpnTestNodeName = "node"
-	bpnTestNodeUID  = "node-uid"
+	bpnTestNodeName  = "node"
+	bpnTestNodeUID   = "node-uid"
+	bpnTestConfigUID = "config-uid"
 )
 
 func bpnTestConfig(namespace string) *v1alpha1.StorageBasedRemediationConfig {
 	return &v1alpha1.StorageBasedRemediationConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: namespace, UID: "config-uid"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: namespace, UID: bpnTestConfigUID},
 	}
 }
 
@@ -168,7 +169,7 @@ func testReadCounter(t *testing.T, counter prometheus.Counter) float64 {
 // storage loss alone never selects a reset and the manager never commits.
 func TestBlockPerNodeRebootLoopNeedsAPIOutageToReset(t *testing.T) {
 	journal := bpnJournal(t)
-	nodeUID, configUID := bpnTestNodeUID, "config-uid"
+	nodeUID, configUID := bpnTestNodeUID, bpnTestConfigUID
 	manager := &blockpernode.RebootManager{
 		Journal: journal, NodeUID: nodeUID, ConfigUID: configUID,
 		BootID:     func() string { return readBootID().String() },
@@ -191,5 +192,83 @@ func TestBlockPerNodeRebootLoopNeedsAPIOutageToReset(t *testing.T) {
 
 	if manager.Committed() || commitCount != 0 {
 		t.Fatal("storage loss alone must never select a reset while the API seam is absent")
+	}
+}
+
+// The outage provider runs only while storage is unhealthy: a healthy probe
+// must never cost an API probe (RHWA-2069 contract - no continuous API
+// checks). Storage loss alone, with the provider reporting API loss, still
+// selects no reset from a nil-provider seam; the point here is the provider
+// invocation policy.
+func TestBlockPerNodeRebootLoopProbesAPIOnlyWhenStorageUnhealthy(t *testing.T) {
+	journal := bpnJournal(t)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	providerCalls := 0
+	provider := blockPerNodeAPIOutage(func() (bool, bool) {
+		providerCalls++
+		return false, false
+	})
+	unhealthy := false
+	status := func() blockpernode.ProbeStatus {
+		if unhealthy {
+			return blockpernode.ProbeStatus{Failures: 1 << 20}
+		}
+		return blockpernode.ProbeStatus{Healthy: true}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+	// Healthy storage: the provider is never invoked.
+	time.Sleep(60 * time.Millisecond)
+	if providerCalls != 0 {
+		t.Fatalf("provider calls with healthy storage = %d, want 0", providerCalls)
+	}
+	// Storage turns unhealthy: the provider runs.
+	unhealthy = true
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	if providerCalls == 0 {
+		t.Fatal("the provider was never invoked after storage became unhealthy")
+	}
+	if manager.Committed() {
+		t.Fatal("a provider reporting no API loss must never commit a reset")
+	}
+}
+
+// A rejoin release without a verified enrollment binding retries the
+// enrollment instead of acting on missing identity: once the enrollment
+// returns a UID, the release proceeds under that binding.
+func TestBlockPerNodeRejoinLoopRetriesEnrollment(t *testing.T) {
+	scheme := bpnRebootScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).Build()
+	releaser := &blockpernode.RejoinReleaser{
+		Client: c, NodeName: bpnTestNodeName, NodeUID: "",
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+	enrollCalls := 0
+	enroll := func() string {
+		enrollCalls++
+		return "enrolled-uid"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runBlockPerNodeRejoinLoop(ctx, releaser, enroll, 10*time.Millisecond, logr.Discard())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for releaser.NodeUID == "" && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if releaser.NodeUID != "enrolled-uid" {
+		t.Fatalf("release identity = %q; the loop must adopt the enrollment binding", releaser.NodeUID)
+	}
+	if enrollCalls == 0 {
+		t.Fatal("the loop never retried the enrollment")
 	}
 }

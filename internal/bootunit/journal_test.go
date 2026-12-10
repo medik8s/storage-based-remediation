@@ -211,6 +211,65 @@ func TestJournalClearArmingState(t *testing.T) {
 	}
 }
 
+// ClearArmingStateFor must remove only the decision it was shown: a record
+// replaced by a newer incident between the caller's read and the clear keeps
+// its protection, and the clear then reports that nothing matched.
+func TestJournalClearArmingStateForRemovesOnlyTheExpectedDecision(t *testing.T) {
+	ctx := context.Background()
+	j := newTestJournal(t)
+
+	if cleared, err := j.ClearArmingStateFor(ctx, armedState()); err != nil || cleared {
+		t.Fatalf("clear on absent journal = %v, %v; want no error, no clear", cleared, err)
+	}
+
+	if err := j.WriteArmingState(ctx, armedState()); err != nil {
+		t.Fatalf("WriteArmingState: %v", err)
+	}
+
+	// The exact decision matches and is removed.
+	cleared, err := j.ClearArmingStateFor(ctx, armedState())
+	if err != nil || !cleared {
+		t.Fatalf("matching clear = %v, %v; want a successful conditional clear", cleared, err)
+	}
+	got, err := j.ReadArmingState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatalf("matching decision survived the clear: %+v", got)
+	}
+
+	// A newer incident must survive a clear shown the older decision.
+	if err := j.WriteArmingState(ctx, armedState()); err != nil {
+		t.Fatal(err)
+	}
+	newer := armedState()
+	newer.IncidentID = "incident-newer"
+	newer.BeforeBootID = "boot-after"
+	if err := j.WriteArmingState(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err = j.ClearArmingStateFor(ctx, armedState())
+	if err != nil {
+		t.Fatalf("conditional clear against a newer incident: %v", err)
+	}
+	if cleared {
+		t.Fatal("a clear shown the old decision removed the newer incident")
+	}
+	got, err = j.ReadArmingState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.IncidentID != newer.IncidentID {
+		t.Fatalf("journal = %+v; the newer incident must keep its record", got)
+	}
+
+	// A nil expectation is a programming error, never a clear-everything.
+	if cleared, err := j.ClearArmingStateFor(ctx, nil); err == nil || cleared {
+		t.Fatalf("nil expectation = %v, %v; want an error and no clear", cleared, err)
+	}
+}
+
 // writeDocument writes a hand-built document through the journal's store so
 // tests can arrange shutdown states and I/O ring entries.
 func writeDocument(t *testing.T, j *Journal, mutate func(*nodestate.Document)) {

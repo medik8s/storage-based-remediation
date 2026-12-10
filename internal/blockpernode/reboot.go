@@ -14,6 +14,11 @@ import (
 // armingReadAttempts bounds the Load-time retries of the arming-state read.
 const armingReadAttempts = 3
 
+// armingWriteTimeout bounds a Commit's arming-state write. Design §5.7 line
+// 609: the agent waits at most two seconds for the journal operation and
+// continues to reboot if the write fails.
+const armingWriteTimeout = 2 * time.Second
+
 // RebootJournal is the node-local state the reboot manager needs. The
 // production implementation is *bootunit.Journal.
 type RebootJournal interface {
@@ -102,7 +107,15 @@ func (m *RebootManager) Load(ctx context.Context) error {
 		arming, err = m.Journal.ReadArmingState(ctx)
 	}
 	if err != nil {
-		m.Log.Error(err, "Cannot read the reboot decision from the journal; the startup state is unresolved")
+		// Design §5.7 line 637: a replacement process that cannot read the
+		// journal continues checking the conditions for an autonomous reboot
+		// with fresh observations; it never invents a resume from unreadable
+		// bytes, and a lost history permits a reboot again after the fresh
+		// checks (design §5.6 line 585). The uncommitted manager plus the
+		// unknown-history ledger IS that continuation.
+		m.Log.Error(err,
+			"Cannot read the reboot decision from the journal; the startup state is unresolved",
+			"continuation", "fresh observations")
 		return nil
 	}
 	if arming == nil || arming.Phase != bootunit.PhaseArmed {
@@ -117,6 +130,20 @@ func (m *RebootManager) Load(ctx context.Context) error {
 	if current == "" || arming.BeforeBootID != current {
 		// Recorded in an earlier boot: the boot unit handles the evidence.
 		return nil
+	}
+	// The gate was created when the decision was made and a pod restart does
+	// not clear it, but the decision must not depend on that: re-create it
+	// best-effort so a vanished flag cannot turn the resumed reset into an
+	// unprotected boot. Design §5.6 line 627 and §5.4 line 547 keep the
+	// decision itself: an agent completes any reboot it already chose for
+	// this boot, so a re-create failure is reported, never a resume refusal
+	// that would strand a charged attempt on a node that keeps feeding.
+	if m.CreateFlag != nil {
+		if err := m.CreateFlag(); err != nil {
+			m.Log.Error(err,
+				"Cannot re-create the boot unit gate for the resumed reboot decision",
+				"continuation", "the decision made for this boot", "incidentID", arming.IncidentID)
+		}
 	}
 	m.commitLatch("resumed a reboot decision recorded in this boot", false)
 	if m.OnResumed != nil {
@@ -161,14 +188,28 @@ func (m *RebootManager) HistoryUnknown() bool {
 	return m.ledger == nil || m.ledger.HistoryUnknown()
 }
 
-// Commit charges the autonomous attempt, records the decision durably and
-// only then stops feeding and asks for the reset. A failed decision write
-// does not commit the process.
+// Commit opens the boot unit's gate, charges the autonomous attempt, records
+// the decision and then stops feeding and asks for the reset.
+//
+// The order is load-bearing. The gate comes first: without it the pre-kubelet
+// unit skips the next boot and the reset would return the Node unprotected,
+// so a gate failure refuses the reset BEFORE the budget is charged - the
+// refusal stays retryable through the decision loop and the outage keeps its
+// one unused attempt. The arming write comes last and is best-effort by
+// design (§5.6 decision table: "Try to write the autonomous reboot decision
+// to the host journal. Reboot even if the write fails"; §5.7 line 609 bounds
+// the journal operation at two seconds) - a failed write never blocks a
+// permitted reboot, it only degrades the next boot's evidence, which the
+// design tolerates (§5.1 row 16: a lost record can allow one more reboot).
 func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	if m.committed {
 		return nil
 	}
-	if m.bootID() == "" {
+	// One read, one decision: the same verified ID must reach the budget
+	// attempt and the arming record, never a mix of a successful and a
+	// later-failing read.
+	bootID := m.bootID()
+	if bootID == "" {
 		// Design 5.7: a missing or invalid boot ID postpones any new
 		// requested or autonomous reboot. Committing with an invented ID
 		// would poison the resume comparison at the next start.
@@ -182,10 +223,15 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	if err != nil || epochID == "" {
 		epochID = "local-" + incidentID
 	}
+	if m.CreateFlag != nil {
+		if err := m.CreateFlag(); err != nil {
+			return fmt.Errorf("open the boot unit gate for the protected reset (incident %s): %w", incidentID, err)
+		}
+	}
 	if m.ledger != nil {
 		attempt := budget.Attempt{
 			ID: incidentID, EpochID: epochID, Kind: budget.KindAutonomous,
-			NodeUID: m.NodeUID, ConfigUID: m.ConfigUID, BootID: m.bootID(),
+			NodeUID: m.NodeUID, ConfigUID: m.ConfigUID, BootID: bootID,
 			TS: m.Now(),
 		}
 		if err := m.ledger.Charge(attempt, m.Now()); err != nil {
@@ -197,19 +243,13 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	}
 	arming := &bootunit.ArmingState{
 		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: m.NodeUID, ConfigUID: m.ConfigUID,
-		IncidentID: incidentID, BeforeBootID: m.bootID(), Source: bootunit.SourceAutonomous,
+		IncidentID: incidentID, BeforeBootID: bootID, Source: bootunit.SourceAutonomous,
 	}
-	if err := m.Journal.WriteArmingState(ctx, arming); err != nil {
-		return fmt.Errorf("record reboot decision: %w", err)
-	}
-	if m.CreateFlag != nil {
-		if err := m.CreateFlag(); err != nil {
-			// Without the gate flag the pre-kubelet unit skips itself at the
-			// next boot, and the reboot would return the Node unprotected.
-			// The reset is refused instead and retried on the next
-			// evaluation; the recorded decision stays for diagnosis.
-			return fmt.Errorf("open the boot unit gate for the protected reset (incident %s): %w", incidentID, err)
-		}
+	writeCtx, cancel := context.WithTimeout(ctx, armingWriteTimeout)
+	defer cancel()
+	if err := m.Journal.WriteArmingState(writeCtx, arming); err != nil {
+		m.Log.Error(err, "Cannot record the reboot decision in the journal; continuing the committed reset per design 5.6",
+			"incidentID", incidentID)
 	}
 	m.commitLatch(reason, true)
 	return nil
