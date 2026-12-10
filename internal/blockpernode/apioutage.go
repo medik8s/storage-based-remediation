@@ -6,7 +6,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
@@ -38,6 +42,78 @@ const (
 	APIUnreachable APIReachability = "Unreachable"
 )
 
+// APIProbeOutcome is the evidence of one raw reachability request: whether
+// the API server produced an HTTP response at all, and the transport error
+// when it did not. The FIRST response is the evidence - a probe never
+// retries, so a client-retry ladder cannot turn an answered 429 into a
+// deadline error.
+type APIProbeOutcome struct {
+	// Responded reports whether an HTTP response arrived.
+	Responded bool
+	// StatusCode is the first response's status code when Responded is true.
+	StatusCode int
+	// Err is the transport-level error when Responded is false.
+	Err error
+}
+
+// APIProbe issues one bounded reachability request against a known resource
+// path and reports the first response.
+type APIProbe func(context.Context) APIProbeOutcome
+
+// NewHTTPProbe builds the reachability request: one bounded, authenticated
+// GET against a known resource path, with no retry ladder and no resource
+// discovery. The FIRST HTTP response is the evidence and the transport
+// deadline is enforced on the http layer. The typed client is unsuitable
+// here: client-go retries 429 and 5xx internally and can surface the final
+// context deadline as a transport error, and its first use can pay resource
+// discovery that eats the deadline - both would misreport a responding API
+// as unreachable, and API-unavailable is reset-authorizing evidence.
+func NewHTTPProbe(cfg *rest.Config, namespace string) (APIProbe, error) {
+	if cfg == nil || cfg.Host == "" {
+		return nil, fmt.Errorf("no API host configured")
+	}
+	transport, err := rest.TransportFor(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("build the API transport: %w", err)
+	}
+	probeClient := &http.Client{Transport: transport, Timeout: apiCheckTimeout}
+	url := strings.TrimSuffix(cfg.Host, "/") +
+		"/apis/" + v1alpha1.GroupVersion.Group + "/" + v1alpha1.GroupVersion.Version +
+		"/namespaces/" + namespace + "/storagebasedremediations?limit=1"
+	return func(ctx context.Context) APIProbeOutcome {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return APIProbeOutcome{Err: err}
+		}
+		if cfg.BearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.BearerToken)
+		}
+		resp, err := probeClient.Do(req)
+		if err != nil {
+			return APIProbeOutcome{Err: err}
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+		return APIProbeOutcome{Responded: true, StatusCode: resp.StatusCode}
+	}, nil
+}
+
+// classifyProbeOutcome applies the classification table to one raw probe
+// outcome: an HTTP response proves the transport path (authorization
+// failures degrade; every other response - success, empty, NotFound, 429,
+// 5xx - is a reached API, because a reset cannot be authorized on an
+// answered request); only transport-level failures are unavailability.
+func classifyProbeOutcome(outcome APIProbeOutcome) (APIReachability, string) {
+	if !outcome.Responded {
+		return classifyRequestError(outcome.Err)
+	}
+	switch outcome.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return APIDegraded, fmt.Sprintf("authorization failure: HTTP %d", outcome.StatusCode)
+	}
+	return APIReached, fmt.Sprintf("the API responded: HTTP %d", outcome.StatusCode)
+}
+
 // APICheckResult is one evaluation of the API: the reachability
 // classification and whether the Node identity check found the own Node
 // absent or replaced. An identity mismatch is reported distinctly and is
@@ -49,26 +125,20 @@ type APICheckResult struct {
 	Detail           string
 }
 
-// LiveAPICheck performs the bounded, authenticated API evaluation. The
-// reachability request lists a single SBR remediation CR from the agent's
-// namespace: success and an empty result mean reachable, and the CR being
-// absent alone is never evidence of unavailability. When the API answered
-// at all, the identity request reads the own Node by name and compares its
-// UID with the baseline recorded at enrollment, so a replacement Node that
-// reuses the name is caught instead of trusted.
+// LiveAPICheck performs the bounded, authenticated API evaluation: the raw
+// probe answers reachability from the first response, and when the API
+// answered at all the identity request reads the own Node by name and
+// compares its UID with the baseline recorded at enrollment, so a
+// replacement Node that reuses the name is caught instead of trusted.
 func LiveAPICheck(
 	ctx context.Context,
+	probe APIProbe,
 	c client.Client,
-	nodeName, namespace, baselineNodeUID string,
+	nodeName, baselineNodeUID string,
 	log logr.Logger,
 ) APICheckResult {
-	listCtx, cancel := context.WithTimeout(ctx, apiCheckTimeout)
-	defer cancel()
-	res := APICheckResult{Reachability: APIReached}
-	list := &v1alpha1.StorageBasedRemediationList{}
-	if err := c.List(listCtx, list, client.InNamespace(namespace), client.Limit(1)); err != nil {
-		res.Reachability, res.Detail = classifyRequestError(err)
-	}
+	res := APICheckResult{}
+	res.Reachability, res.Detail = classifyProbeOutcome(probe(ctx))
 	// The identity check only runs when the API answered the first request:
 	// a Node read cannot add knowledge through a broken transport. When the
 	// Node read itself fails at transport level, it is the fresher evidence

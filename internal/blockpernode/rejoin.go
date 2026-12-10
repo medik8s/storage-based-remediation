@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/annotations"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -297,7 +298,11 @@ func (r *RejoinReleaser) claimedByRemediation(ctx context.Context, node *corev1.
 		return false, fmt.Errorf("list remediation CRs: %w", err)
 	}
 	for _, cr := range list.Items {
-		if cr.Name == r.NodeName {
+		// The same target resolution the remediation controller applies:
+		// the NHC node-name annotation with a generated request name is how
+		// requests normally arrive, so the CR's own name alone proves
+		// nothing.
+		if requestedNodeName(&cr) == r.NodeName {
 			return true, nil
 		}
 		if r.NodeUID != "" && string(cr.Status.NodeUID) == r.NodeUID {
@@ -308,4 +313,14 @@ func (r *RejoinReleaser) claimedByRemediation(ctx context.Context, node *corev1.
 		}
 	}
 	return false, nil
+}
+
+// requestedNodeName mirrors the controller's targetNodeName rule: the
+// remediation request targets the Node named in the node-name annotation,
+// falling back to the request's own name when the annotation is absent.
+func requestedNodeName(remediation *v1alpha1.StorageBasedRemediation) string {
+	if name := remediation.Annotations[annotations.NodeNameAnnotation]; name != "" {
+		return name
+	}
+	return remediation.Name
 }

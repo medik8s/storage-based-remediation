@@ -83,7 +83,13 @@ func (m *RebootManager) Load(ctx context.Context) error {
 		m.NewEpoch = budget.NewLocalEpochID
 	}
 	persist := func(state budget.State) error {
-		return m.Journal.WriteBudgetState(context.Background(), func(*budget.State) (*budget.State, error) {
+		// The persist is best-effort by design, so it is also BOUNDED: a
+		// stalled storage write must never hold the decision loop up while
+		// the watchdog keeps being fed. The in-memory charge stands either
+		// way; the journal retries on its own schedule.
+		persistCtx, cancel := context.WithTimeout(context.Background(), armingWriteTimeout)
+		defer cancel()
+		return m.Journal.WriteBudgetState(persistCtx, func(*budget.State) (*budget.State, error) {
 			next := state
 			return &next, nil
 		})
@@ -201,10 +207,18 @@ func (m *RebootManager) HistoryUnknown() bool {
 // the journal operation at two seconds) - a failed write never blocks a
 // permitted reboot, it only degrades the next boot's evidence, which the
 // design tolerates (§5.1 row 16: a lost record can allow one more reboot).
+// commitTimeout bounds the whole decision-loop wait: the budget persist and
+// the arming write are each bounded at armingWriteTimeout, and the total
+// sum must stay small enough that one stalled journal still leaves the
+// process (and the host lock) responsive.
+const commitTimeout = 5 * time.Second
+
 func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	if m.committed {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, commitTimeout)
+	defer cancel()
 	// One read, one decision: the same verified ID must reach the budget
 	// attempt and the arming record, never a mix of a successful and a
 	// later-failing read.

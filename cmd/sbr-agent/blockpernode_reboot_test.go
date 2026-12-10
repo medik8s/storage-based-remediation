@@ -78,7 +78,7 @@ func bpnTestConfig(namespace string) *v1alpha1.StorageBasedRemediationConfig {
 func TestStartBlockPerNodeRebootManagerWithoutJournal(t *testing.T) {
 	manager, committed := startBlockPerNodeRebootManager(
 		context.Background(), nil, nil, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, nil, nil, logr.Discard())
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
 
 	if manager != nil {
 		t.Fatal("a nil journal must not produce a reboot manager")
@@ -111,13 +111,17 @@ func TestStartBlockPerNodeRebootManagerResumesAndReports(t *testing.T) {
 	}
 
 	var stopFeed int
+	// The shared flag is what the process exit path consults: it must flip
+	// with the resume so a committed decision keeps the watchdog armed.
+	var rebootCommitted atomic.Bool
 	manager, committed := startBlockPerNodeRebootManager(
 		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, func() { stopFeed++ }, realReporter, logr.Discard())
+		false, RebootMethodSystemctlReboot, func() { stopFeed++ },
+		&rebootCommitted, realReporter, logr.Discard())
 	if manager == nil {
 		t.Fatal("a journal must produce a reboot manager")
 	}
-	if !manager.Committed() || !committed() {
+	if !manager.Committed() || !committed() || !rebootCommitted.Load() {
 		t.Fatal("a same-boot decision must latch the manager and the committed flag")
 	}
 	if stopFeed != 1 {
@@ -369,5 +373,32 @@ func TestBlockPerNodeRebootLoopRechecksStorageAfterAPIEvaluation(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if manager.Committed() {
 		t.Fatal("the loop committed a reset on a storage sample taken before the API evaluation")
+	}
+}
+
+// The arming gate is wired only when the boot unit is enabled: with the
+// unit disabled there is no next-boot protection to demand, and a failed
+// flag write must never veto a reset the decision table permitted.
+func TestStartBlockPerNodeRebootManagerGateOnlyWithBootUnit(t *testing.T) {
+	scheme := bpnRebootScheme(t)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: bpnTestNodeName, UID: bpnTestNodeUID}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	oldEnabled := *bootUnitEnabled
+	defer func() { *bootUnitEnabled = oldEnabled }()
+
+	*bootUnitEnabled = false
+	manager, _ := startBlockPerNodeRebootManager(
+		context.Background(), bpnJournal(t), c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+	if manager == nil || manager.CreateFlag != nil {
+		t.Fatal("with the boot unit disabled the arming gate must not be wired")
+	}
+
+	*bootUnitEnabled = true
+	manager, _ = startBlockPerNodeRebootManager(
+		context.Background(), bpnJournal(t), c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+	if manager == nil || manager.CreateFlag == nil {
+		t.Fatal("with the boot unit enabled the arming gate must be wired")
 	}
 }

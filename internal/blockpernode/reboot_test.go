@@ -491,3 +491,42 @@ func (c *countingArmingJournal) ReadArmingState(ctx context.Context) (*bootunit.
 func (c *countingArmingJournal) WriteArmingState(ctx context.Context, arming *bootunit.ArmingState) error {
 	return c.delegate.WriteArmingState(ctx, arming)
 }
+
+// stalledBudgetJournal blocks every budget write until the caller's context
+// expires: it models a journal stuck on storage I/O, which must not hold
+// the decision loop (and the watchdog feeding) unbounded.
+type stalledBudgetJournal struct {
+	fakeRebootJournal
+}
+
+func (j *stalledBudgetJournal) WriteBudgetState(
+	ctx context.Context, _ func(*budget.State) (*budget.State, error),
+) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A stalled budget persist is bounded: the commit still completes within the
+// decision-loop budget, the in-memory charge stands, and the best-effort
+// arming write cannot block either - the reset proceeds on the fresh
+// evidence instead of feeding the watchdog indefinitely.
+func TestRebootManagerCommitBoundedOnStalledJournal(t *testing.T) {
+	journal := &stalledBudgetJournal{fakeRebootJournal{
+		armingWriteErr: context.DeadlineExceeded,
+	}}
+	manager, callbacks := newTestRebootManager(journal)
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if err := manager.Commit(context.Background(), "test"); err != nil {
+		t.Fatalf("a stalled journal must not refuse a permitted reset: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > commitTimeout+time.Second {
+		t.Fatalf("commit took %s on a stalled journal, want it bounded near %s", elapsed, commitTimeout)
+	}
+	if !manager.Committed() || callbacks.stop != 1 || callbacks.reboot != 1 {
+		t.Fatalf("committed=%t stop=%d reboot=%d; the reset must proceed",
+			manager.Committed(), callbacks.stop, callbacks.reboot)
+	}
+}

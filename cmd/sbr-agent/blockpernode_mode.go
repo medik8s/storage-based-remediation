@@ -197,6 +197,12 @@ func runBlockPerNodeMode(
 			log.Error(err, "Release BlockPerNode host lock")
 		}
 	}()
+	// Set when a reboot decision is committed or resumed in this boot
+	// (before the watchdog start, so the exit path below can see it): an
+	// armed watchdog is the committed reset's fallback, and disarming it
+	// after the decision - while a stalled software reboot waits - would
+	// cancel the reset the decision charged for.
+	var rebootCommitted atomic.Bool
 	// The journal is opened only after the host lock is held: the lock must
 	// precede the first mutable journal load.
 	journal := openNodeJournal(log)
@@ -207,9 +213,20 @@ func runBlockPerNodeMode(
 		ctx, watchdogPath, detectOnly, *watchdogTestOnly, reportLifecycleEvent, log)
 	if wd != nil {
 		defer func() {
+			// A committed or resumed reboot decision has already stopped
+			// feeding, and the armed watchdog is that reset's fallback:
+			// disarming - or closing, which on a non-nowayout device is a
+			// magic-close disarm - would remove the reset entirely while a
+			// stalled software reboot still waits. Keep the handle open and
+			// let the hardware timeout or the reboot command finish the
+			// reset.
+			if rebootCommitted.Load() {
+				log.Info("Reboot decision committed for this boot; the watchdog stays armed as the reset fallback")
+				return
+			}
 			// A planned stop must disarm the watchdog through the verified
-			// path (AGT-02): a bare close never counts as disarm. The feeder
-			// has already stopped; the cancel defer below runs first.
+			// path: a bare close never counts as disarm. The feeder has
+			// already stopped; the cancel defer below runs first.
 			if real, ok := wd.(*watchdog.Watchdog); ok {
 				if err := real.DisarmVerified(); err != nil {
 					log.Error(err, "Disarm BlockPerNode watchdog; the device may still be armed",
@@ -233,7 +250,7 @@ func runBlockPerNodeMode(
 	configEvent := bpnConfigEventReporter(observationClient, configName, namespace, log)
 	rebootManager, committed := startBlockPerNodeRebootManager(
 		ctx, journal, observationClient, nodeName, configName, namespace,
-		detectOnly, rebootMethod, wdCancel, configEvent, log)
+		detectOnly, rebootMethod, wdCancel, &rebootCommitted, configEvent, log)
 	// The boot unit gate for the NEXT boot opens after a durable journal
 	// write (RecordRunning), under the same host lock and journal this path
 	// already owns.
@@ -244,7 +261,11 @@ func runBlockPerNodeMode(
 	// setup failed) a bounded startup lookup supplies one, and when that
 	// also fails the identity check compares nothing rather than trust an
 	// identity it cannot show.
-	apiOutage := startBlockPerNodeAPIOutageTracker(ctx, observationClient, nodeName, namespace,
+	apiProbe, probeErr := blockpernode.NewHTTPProbe(restConfig, namespace)
+	if probeErr != nil {
+		log.Error(probeErr, "Cannot build the live API reachability probe; the decision table never selects a reset")
+	}
+	apiOutage := startBlockPerNodeAPIOutageTracker(ctx, observationClient, apiProbe, nodeName,
 		bootUnitNodeUID, *totalOutageGracePeriodFlag, configEvent, log)
 
 	producer := sbdprotocol.Producer{
@@ -546,10 +567,14 @@ func startBlockPerNodeRebootManager(
 	detectOnly bool,
 	rebootMethod string,
 	wdCancel context.CancelFunc,
+	rebootCommitted *atomic.Bool,
 	configEvent func(eventType, reason, message string),
 	log logr.Logger,
 ) (*blockpernode.RebootManager, func() bool) {
-	var committed atomic.Bool
+	if rebootCommitted == nil {
+		rebootCommitted = &atomic.Bool{}
+	}
+	committed := rebootCommitted
 	if journal == nil {
 		return nil, committed.Load
 	}
@@ -561,7 +586,6 @@ func startBlockPerNodeRebootManager(
 		DetectOnly:  detectOnly || rebootMethod == RebootMethodNone,
 		NewIncident: bootunit.NewIncidentID,
 		NewEpoch:    budget.NewLocalEpochID,
-		CreateFlag:  bootunit.CreateArmingFlag,
 		StopFeeding: func() {
 			if wdCancel != nil {
 				wdCancel()
@@ -581,6 +605,13 @@ func startBlockPerNodeRebootManager(
 	}
 	if err := manager.Load(ctx); err != nil {
 		log.Error(err, "Cannot load the BlockPerNode reboot journal")
+	}
+	// The arming gate belongs to the boot unit: with the unit disabled
+	// there is no next-boot protection to demand, and a failed flag write
+	// must never veto a reset the decision table permitted. With the unit
+	// enabled, Commit refuses a reset whose protection it cannot arm.
+	if *bootUnitEnabled {
+		manager.CreateFlag = bootunit.CreateArmingFlag
 	}
 	if manager.Committed() {
 		committed.Store(true)
@@ -602,12 +633,13 @@ func startBlockPerNodeRebootManager(
 func startBlockPerNodeAPIOutageTracker(
 	ctx context.Context,
 	c client.Client,
-	nodeName, namespace, enrolledNodeUID string,
+	probe blockpernode.APIProbe,
+	nodeName, enrolledNodeUID string,
 	gracePeriod time.Duration,
 	configEvent func(eventType, reason, message string),
 	log logr.Logger,
 ) blockPerNodeAPIOutage {
-	if c == nil {
+	if c == nil || probe == nil {
 		return nil
 	}
 	baseline := enrolledNodeUID
@@ -616,7 +648,7 @@ func startBlockPerNodeAPIOutageTracker(
 	}
 	tracker := &blockpernode.APIOutageTracker{
 		Check: func(ctx context.Context) blockpernode.APICheckResult {
-			return blockpernode.LiveAPICheck(ctx, c, nodeName, namespace, baseline, log)
+			return blockpernode.LiveAPICheck(ctx, probe, c, nodeName, baseline, log)
 		},
 		GracePeriod: gracePeriod,
 		Report:      apiOutageReporter(configEvent, log),

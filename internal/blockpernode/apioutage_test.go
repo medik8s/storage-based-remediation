@@ -6,6 +6,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -89,54 +92,67 @@ func apiOutageTestNode(uid string) *corev1.Node {
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: apiOutageTestNodeName, UID: types.UID(uid)}}
 }
 
-// LiveAPICheck with real client paths: the small CR list for reachability,
-// the own Node for identity.
-func TestLiveAPICheckIdentityAndReachability(t *testing.T) {
+// LiveAPICheck classifies the RAW probe's first HTTP response and the
+// identity matrix: any response but an authorization failure is a reached
+// API; transport-level failures classify by cause; the own Node is read and
+// bound to the baseline only when the API answered.
+func TestLiveAPICheckProbeAndIdentity(t *testing.T) {
 	scheme := apiOutageTestScheme(t)
 	base := apiOutageTestNode(apiOutageTestBaseline)
 
-	cases := []struct {
+	type checkCase struct {
 		name      string
+		outcome   APIProbeOutcome
 		node      *corev1.Node
 		baseline  string
-		intercept interceptor.Funcs
+		intercept *interceptor.Funcs
 		wantReach APIReachability
 		wantMiss  bool
-	}{
+	}
+	responded := func(status int) APIProbeOutcome {
+		return APIProbeOutcome{Responded: true, StatusCode: status}
+	}
+	transport := func(err error) APIProbeOutcome { return APIProbeOutcome{Err: err} }
+	// row builds the common shape: the own Node present and matched.
+	row := func(name string, outcome APIProbeOutcome, want APIReachability) checkCase {
+		return checkCase{name: name, outcome: outcome, node: base,
+			baseline: apiOutageTestBaseline, wantReach: want}
+	}
+	cases := []checkCase{
+		row("success is reached", responded(200), APIReached),
+		row("not found is reached", responded(404), APIReached),
+		row("429 is reached - the first response is the evidence", responded(429), APIReached),
+		row("5xx is reached", responded(503), APIReached),
+		row("unauthorized is degradation", responded(401), APIDegraded),
+		row("forbidden is degradation", responded(403), APIDegraded),
+		row("transport failure is unreachable",
+			transport(&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}),
+			APIUnreachable),
 		{
-			name: "empty CR list and matching Node are reached",
-			node: base, baseline: apiOutageTestBaseline,
-			wantReach: APIReached,
-		},
-		{
-			name: "Node absent is an identity mismatch on a reached API",
-			node: nil, baseline: apiOutageTestBaseline,
+			name:      "Node absent is an identity mismatch on a reached API",
+			outcome:   responded(200),
+			baseline:  apiOutageTestBaseline,
 			wantReach: APIReached, wantMiss: true,
 		},
 		{
-			name: "Node name reuse is an identity mismatch",
-			node: apiOutageTestNode("uid-replacement"), baseline: apiOutageTestBaseline,
+			name:      "Node name reuse is an identity mismatch",
+			outcome:   responded(200),
+			node:      apiOutageTestNode("uid-replacement"),
+			baseline:  apiOutageTestBaseline,
 			wantReach: APIReached, wantMiss: true,
 		},
 		{
-			name: "empty baseline compares nothing",
-			node: apiOutageTestNode("uid-replacement"), baseline: "",
+			name:      "empty baseline compares nothing",
+			outcome:   responded(200),
+			node:      apiOutageTestNode("uid-replacement"),
 			wantReach: APIReached,
 		},
 		{
-			name: "transport-level list failure is unreachable",
-			node: base, baseline: apiOutageTestBaseline,
-			intercept: interceptor.Funcs{List: func(
-				ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption,
-			) error {
-				return &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
-			}},
-			wantReach: APIUnreachable,
-		},
-		{
-			name: "transport-level Node read failure is the fresher evidence",
-			node: base, baseline: apiOutageTestBaseline,
-			intercept: interceptor.Funcs{Get: func(
+			name:     "transport-level Node read failure is the fresher evidence",
+			outcome:  responded(200),
+			node:     base,
+			baseline: apiOutageTestBaseline,
+			intercept: &interceptor.Funcs{Get: func(
 				ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
 			) error {
 				return context.DeadlineExceeded
@@ -146,12 +162,21 @@ func TestLiveAPICheckIdentityAndReachability(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			builder := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(tc.intercept)
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tc.intercept != nil {
+				builder = builder.WithInterceptorFuncs(*tc.intercept)
+			}
 			if tc.node != nil {
 				builder = builder.WithObjects(tc.node)
 			}
 			c := builder.Build()
-			res := LiveAPICheck(context.Background(), c, apiOutageTestNodeName, "ns", tc.baseline, logr.Discard())
+			var p APIProbe
+			if tc.outcome.Responded {
+				p = func(context.Context) APIProbeOutcome { return responded(tc.outcome.StatusCode) }
+			} else {
+				p = func(context.Context) APIProbeOutcome { return tc.outcome }
+			}
+			res := LiveAPICheck(context.Background(), p, c, apiOutageTestNodeName, tc.baseline, logr.Discard())
 			if res.Reachability != tc.wantReach {
 				t.Fatalf("reachability = %q, want %q (detail: %s)", res.Reachability, tc.wantReach, res.Detail)
 			}
@@ -159,6 +184,64 @@ func TestLiveAPICheckIdentityAndReachability(t *testing.T) {
 				t.Fatalf("identity mismatch = %t, want %t (detail: %s)", res.IdentityMismatch, tc.wantMiss, res.Detail)
 			}
 		})
+	}
+}
+
+// The production probe talks to a real HTTP server: the first response is
+// preserved (a 429 with no retry ladder), an untrusted certificate is a
+// degradation, and a refused connection is unavailability.
+func TestNewHTTPProbeFirstResponseAndTLSClassification(t *testing.T) {
+	// A responding server: any status reaches, the probe performs exactly
+	// one request - a storm of retries would show up as several handler
+	// hits for the 429.
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	probe, err := NewHTTPProbe(&rest.Config{Host: srv.URL, BearerToken: "token"}, "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome := probe(context.Background())
+	if !outcome.Responded || outcome.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("probe outcome = %+v; want the first 429 response preserved", outcome)
+	}
+	if requests > 2 { // one probe, at most a redundant connection attempt
+		t.Fatalf("handler hits = %d; the retry ladder ran", requests)
+	}
+
+	// An untrusted certificate is a degradation, never outage evidence.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer tlsSrv.Close()
+	tlsProbe, err := NewHTTPProbe(&rest.Config{Host: tlsSrv.URL}, "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome = tlsProbe(context.Background())
+	if outcome.Responded {
+		t.Fatal("a self-signed certificate produced an HTTP response")
+	}
+	if reach, _ := classifyRequestError(outcome.Err); reach != APIDegraded {
+		t.Fatalf("untrusted certificate classified as %q, want degraded", reach)
+	}
+
+	// A refused connection is unavailability.
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	refusedProbe, err := NewHTTPProbe(&rest.Config{Host: closedURL}, "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome = refusedProbe(context.Background())
+	if outcome.Responded {
+		t.Fatal("a refused connection produced an HTTP response")
+	}
+	if reach, _ := classifyRequestError(outcome.Err); reach != APIUnreachable {
+		t.Fatalf("connection refused classified as %q, want unreachable", reach)
 	}
 }
 

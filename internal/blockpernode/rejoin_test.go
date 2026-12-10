@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/annotations"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -84,6 +85,7 @@ const (
 	rejoinTestPriorBoot   = "boot-0"
 	rejoinTestCurrentBoot = "boot-1"
 	rejoinTestIncNew      = "inc-new"
+	rejoinTestIncA        = "inc-a"
 )
 
 func rejoinTestNode() *corev1.Node {
@@ -108,7 +110,7 @@ func TestRejoinReleaserReleasesKeyedCordon(t *testing.T) {
 	// Node writes and clears exactly it through the conditional clear.
 	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
 		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
-		IncidentID: "inc-a", BeforeBootID: rejoinTestPriorBoot,
+		IncidentID: rejoinTestIncA, BeforeBootID: rejoinTestPriorBoot,
 	}}
 	releaser := &RejoinReleaser{
 		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
@@ -529,7 +531,7 @@ func TestRejoinReleaserPostponesWhenArmingReadFails(t *testing.T) {
 	journal := &failingArmingKeeper{
 		armed: &bootunit.ArmingState{
 			Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
-			IncidentID: "inc-a", BeforeBootID: rejoinTestPriorBoot,
+			IncidentID: rejoinTestIncA, BeforeBootID: rejoinTestPriorBoot,
 		},
 		readErr: errors.New("journal unreadable"),
 	}
@@ -598,5 +600,55 @@ func TestRejoinReleaserClearsNothingUnread(t *testing.T) {
 	}
 	if journal.cleared || journal.armed == nil || journal.armed.IncidentID != rejoinTestIncNew {
 		t.Fatalf("journal = %+v cleared=%t; the unread record must survive", journal.armed, journal.cleared)
+	}
+}
+
+// A remediation request that targets the node through the node-name
+// annotation with a generated name must also hold the release: the request
+// name alone proves nothing, so the claim check must resolve the target the
+// same way the controller does.
+func TestRejoinReleaserHoldsForAnnotationTargetedRequest(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	// A generated request name with the node-name annotation targeting this
+	// node and no status UID yet - exactly the fresh-request shape.
+	request := &v1alpha1.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{
+		Name: "sbrr-7f3a-generated", Namespace: "default",
+		Annotations: map[string]string{annotations.NodeNameAnnotation: node.Name},
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node, request).Build()
+	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID),
+		IncidentID: rejoinTestIncA, BeforeBootID: rejoinTestPriorBoot,
+	}}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; an annotation-targeted request must hold the release", released, err)
+	}
+	if journal.cleared {
+		t.Fatal("the release cleaned up while a request targeted the node")
+	}
+	// The annotation is absent: the request targets nothing, the release
+	// proceeds (name does not match the node either).
+	if err := c.Delete(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	request.Annotations = nil
+	request.ResourceVersion = ""
+	if err := c.Create(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	released, err = releaser.Release(context.Background())
+	if err != nil || !released {
+		t.Fatalf("release = %v, %v; an unrelated request must not hold the release", released, err)
 	}
 }
