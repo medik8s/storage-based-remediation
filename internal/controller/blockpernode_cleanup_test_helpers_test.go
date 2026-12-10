@@ -711,11 +711,31 @@ func cleanupBlockRequest(method, pathContains string) cleanupFilter {
 	return block
 }
 
-// cleanupPassThroughAfter runs the mutation before the request continues to
-// the API server, the way a competing client races the controller.
-func cleanupPassThroughAfter(mutate func()) cleanupFilter {
-	return func(_ *http.Request, _ http.RoundTripper) (*http.Response, error, bool) {
+// cleanupMutateOnStatusPatch runs the mutation once, before the first
+// matching status write of the request continues to the API server: the
+// competing change lands while that status patch is in flight, so the
+// server rejects the patch against its stale resource version. The mutation
+// fires on no other request, and it disarms after one use.
+func cleanupMutateOnStatusPatch(mutate func()) cleanupFilter {
+	var (
+		mu    sync.Mutex
+		armed = true
+	)
+	return func(request *http.Request, _ http.RoundTripper) (*http.Response, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !armed {
+			return nil, nil, false
+		}
+		if request.Method != http.MethodPatch ||
+			!strings.Contains(request.URL.Path, "/storagebasedremediations/") ||
+			!strings.HasSuffix(request.URL.Path, "/status") {
+			return nil, nil, false
+		}
 		mutate()
+		armed = false
+		// The request continues to the server, whose version precondition
+		// now produces the real conflict.
 		return nil, nil, false
 	}
 }

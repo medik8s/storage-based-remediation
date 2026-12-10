@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -84,13 +85,22 @@ type cleanupScanOutcome struct {
 	// deleting reports that the live request has started deletion: the
 	// caller stops new cleanup actions and releases.
 	deleting bool
+	// completed reports that the live gate found a recorded terminal
+	// result before any workload read ran: the caller routes the request to
+	// restriction maintenance, which runs no scan.
+	completed bool
+	// held carries the errCannotAct reason that live state produced during
+	// the scan: the state can change back, so the caller requeues quietly.
+	held error
 }
 
 // runCleanupScan runs one bounded scan. The scan registers itself before its
 // final pre-scan live checks, so an event that arrived earlier cannot let a
-// scan run against state the live read already replaced. The scan's context
-// ends at the observation deadline or when a watch event cancels it; the
-// parent context still covers the caller's final checks and release.
+// scan run against state the live read already replaced. Those pre-scan
+// checks repeat the complete live gate and run under the shared scan
+// context, so the observation deadline and a registry cancellation can end
+// them. The parent context still covers the caller's final checks and the
+// release, which run after any cancellation.
 func (r *SBRRemediationReconciler) runCleanupScan(
 	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation,
 	_ *corev1.Node, deadline time.Time,
@@ -108,76 +118,106 @@ func (r *SBRRemediationReconciler) runCleanupScan(
 		remediation.Status.ConfigUID, cancel)
 	defer r.cleanupScans.unregister(remediation.UID)
 
-	// Final pre-scan live checks, after the registration closed the race for
-	// earlier events: the request must still be the same, not deleting, and
-	// still carry its finalizer.
-	live, err := r.liveCleanupRequest(ctx, remediation)
-	if err != nil {
-		return cleanupScanOutcome{}, err
-	}
-	if !live.DeletionTimestamp.IsZero() {
-		return cleanupScanOutcome{findings: newCleanupFindings(), deleting: true}, nil
-	}
-
 	findings := newCleanupFindings()
 
-	// Node identity: the live target Node still has the saved UID.
-	if node, err := r.liveNode(scanCtx, targetNodeName(remediation)); err != nil ||
-		node.UID != remediation.Status.NodeUID {
-		reason := "the live Node read failed"
-		if err == nil {
-			reason = fmt.Sprintf("the live Node UID %q is not the saved UID %q",
-				node.UID, remediation.Status.NodeUID)
-		}
-		logger.Info("The scan cannot confirm the Node identity", "reason", reason)
+	// Final pre-scan live checks, after the registration closed the race for
+	// earlier events. The complete gate repeats: the expected request
+	// identity, no deletion, the finalizer, the saved bindings, the matching
+	// acceptance, the bound configuration that still permits this policy,
+	// and the one active request. Every check runs under the shared scan
+	// context, so neither the deadline nor a cancellation can leave it stuck.
+	gatePassed := false
+	liveState, err := r.cleanupLiveState(scanCtx, r.oosFacts(remediation))
+	switch {
+	case err != nil && scanCtx.Err() != nil:
+		// The window ended or a watch event cancelled the scan before the
+		// gate completed. No workload read ran: the Node identity check
+		// stays incomplete so the findings can never appear complete and
+		// empty.
 		findings.incompleteNode = true
-	}
-
-	// Pods and VolumeAttachments are read independently: one failing or
-	// slow check never suppresses the other, and both join the scan before
-	// it leaves.
-	var pods group[cleanupPage[corev1.Pod]]
-	var attachments group[cleanupPage[storagev1.VolumeAttachment]]
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		pods.set(r.listScanPods(scanCtx, targetNodeName(remediation)))
-	}()
-	go func() {
-		defer wg.Done()
-		attachments.set(r.listScanVolumeAttachments(scanCtx, targetNodeName(remediation)))
-	}()
-	wg.Wait()
-
-	for _, pod := range pods.value.items {
-		if findings.pods[pod.UID] == nil {
-			copied := pod
-			findings.pods[pod.UID] = &copied
+	case err != nil && errors.Is(err, errCannotAct):
+		// A live check rejected the request. Only a started deletion
+		// preempts the plan's release path; any other hold requeues.
+		fresh, readErr := r.liveCleanupRequest(ctx, remediation)
+		if readErr == nil && !fresh.DeletionTimestamp.IsZero() {
+			return cleanupScanOutcome{findings: findings, deleting: true}, nil
 		}
-	}
-	if !pods.value.complete {
-		findings.incompletePods = true
-	}
-	for _, attachment := range attachments.value.items {
-		if findings.attachments[attachment.UID] == nil {
-			copied := attachment
-			findings.attachments[attachment.UID] = &copied
+		if readErr != nil {
+			return cleanupScanOutcome{}, readErr
 		}
-	}
-	if !attachments.value.complete {
-		findings.incompleteAttachments = true
+		logger.Info("The scan holds the request", "reason", err.Error())
+		return cleanupScanOutcome{findings: findings, held: err}, nil
+	case err != nil:
+		return cleanupScanOutcome{}, err
+	case cleanupTerminalRecorded(liveState):
+		// The gate permits completed requests because restriction
+		// maintenance shares it. A completed request starts no workload
+		// read: the caller must route it to maintenance.
+		logger.Info("The scan stops: the request already records a terminal result")
+		return cleanupScanOutcome{findings: findings, completed: true}, nil
+	default:
+		gatePassed = true
 	}
 
-	// Exclusion lookups need the bound configuration, resolved live through
-	// the saved UID. A configuration failure leaves the scan incomplete and
-	// every object counted.
-	config, configErr := r.configByUID(scanCtx, remediation.Status.ConfigUID)
-	if configErr != nil {
-		logger.Info("The scan cannot resolve the bound configuration", "reason", configErr.Error())
-		findings.incompleteExclusions = true
-	} else {
-		r.applyScanExclusions(scanCtx, config, targetNodeName(remediation), findings)
+	if gatePassed {
+		// Node identity: the live target Node still has the saved UID.
+		if node, err := r.liveNode(scanCtx, targetNodeName(remediation)); err != nil ||
+			node.UID != remediation.Status.NodeUID {
+			reason := "the live Node read failed"
+			if err == nil {
+				reason = fmt.Sprintf("the live Node UID %q is not the saved UID %q",
+					node.UID, remediation.Status.NodeUID)
+			}
+			logger.Info("The scan cannot confirm the Node identity", "reason", reason)
+			findings.incompleteNode = true
+		}
+
+		// Pods and VolumeAttachments are read independently: one failing or
+		// slow check never suppresses the other, and both join the scan
+		// before it leaves.
+		var pods group[cleanupPage[corev1.Pod]]
+		var attachments group[cleanupPage[storagev1.VolumeAttachment]]
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			pods.set(r.listScanPods(scanCtx, targetNodeName(remediation)))
+		}()
+		go func() {
+			defer wg.Done()
+			attachments.set(r.listScanVolumeAttachments(scanCtx, targetNodeName(remediation)))
+		}()
+		wg.Wait()
+
+		for _, pod := range pods.value.items {
+			if findings.pods[pod.UID] == nil {
+				copied := pod
+				findings.pods[pod.UID] = &copied
+			}
+		}
+		if !pods.value.complete {
+			findings.incompletePods = true
+		}
+		for _, attachment := range attachments.value.items {
+			if findings.attachments[attachment.UID] == nil {
+				copied := attachment
+				findings.attachments[attachment.UID] = &copied
+			}
+		}
+		if !attachments.value.complete {
+			findings.incompleteAttachments = true
+		}
+
+		// Exclusion lookups need the bound configuration, resolved live
+		// through the saved UID. A configuration failure leaves the scan
+		// incomplete and every object counted.
+		config, configErr := r.configByUID(scanCtx, remediation.Status.ConfigUID)
+		if configErr != nil {
+			logger.Info("The scan cannot resolve the bound configuration", "reason", configErr.Error())
+			findings.incompleteExclusions = true
+		} else {
+			r.applyScanExclusions(scanCtx, config, targetNodeName(remediation), findings)
+		}
 	}
 
 	// A cancelled or expired scan reads the live request again with the
@@ -315,6 +355,14 @@ func (r *SBRRemediationReconciler) applyScanExclusions(
 		// excluded on labels or names alone.
 		return
 	}
+	// The controlling owner of the DaemonSet must be the configuration
+	// itself. The managed-probe check above compares the owner UID, but a
+	// reference of another kind with the same UID also matches a UID check,
+	// so the kind is checked here explicitly.
+	if controller := metav1.GetControllerOf(daemon); controller == nil ||
+		controller.Kind != "StorageBasedRemediationConfig" {
+		return
+	}
 
 	candidates := make([]*corev1.Pod, 0, len(findings.pods))
 	for _, pod := range findings.pods {
@@ -366,6 +414,17 @@ func (r *SBRRemediationReconciler) excludeAgentProbe(
 		return false
 	}
 	if pod.UID == "" || pod.UID != listed.UID || pod.Spec.NodeName != nodeName {
+		return false
+	}
+	// The live Pod answers to the same DaemonSet and the bound
+	// configuration. A Pod whose controller reference or configuration label
+	// no longer matches keeps its place in the findings.
+	liveController := metav1.GetControllerOf(pod)
+	if liveController == nil || liveController.Kind != "DaemonSet" ||
+		liveController.UID != daemon.UID {
+		return false
+	}
+	if pod.Labels[blockpernode.ConfigurationUIDLabel] != string(config.UID) {
 		return false
 	}
 

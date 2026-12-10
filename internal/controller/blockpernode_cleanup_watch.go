@@ -193,9 +193,16 @@ func (r *SBRRemediationReconciler) cancelScanOnChange(oldObject, newObject clien
 	oldRequest, okOld := oldObject.(*medik8sv1alpha1.StorageBasedRemediation)
 	newRequest, okNew := newObject.(*medik8sv1alpha1.StorageBasedRemediation)
 	if !okOld || !okNew || oldRequest.UID != newRequest.UID {
-		if okNew {
-			// A replacement destroys the old request's identity; its scan
-			// has no live request to act for any more.
+		// A replacement destroyed the old request's identity, including the
+		// delete-and-recreate case that a watch reports as one update. The
+		// running scan is registered under the OLD UID, so that UID is the
+		// one the cancellation must reach. The new UID is cancelled as well:
+		// a scan that an earlier reconcile of the replacement registered
+		// also observes the replacement.
+		if okOld {
+			r.cleanupScans.cancelForCR(oldRequest.UID)
+		}
+		if okNew && oldRequest.UID != newRequest.UID {
 			r.cleanupScans.cancelForCR(newRequest.UID)
 		}
 		return

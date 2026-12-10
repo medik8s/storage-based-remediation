@@ -183,6 +183,13 @@ func (r *SBRRemediationReconciler) cleanupBlockPerNode(
 			// starts the window. Retry from live state.
 			return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 		}
+		if cleanupTerminalRecorded(live) {
+			// Another writer completed this request while the attempt
+			// confirmed its taint. The completed request goes to
+			// restriction maintenance: no workload read and no new
+			// observation window.
+			return r.maintainAfterCompletion(ctx, remediation, nodeName)
+		}
 	}
 
 	// Phase two: observe within the saved window.
@@ -200,6 +207,18 @@ func (r *SBRRemediationReconciler) cleanupBlockPerNode(
 			}
 			*remediation = *live
 			return r.releaseBlockPerNode(ctx, remediation)
+		}
+		if outcome.completed {
+			// The live gate found a recorded terminal result before any
+			// workload read ran: the completed request keeps restrictions
+			// through the maintenance path only.
+			return r.maintainAfterCompletion(ctx, remediation, nodeName)
+		}
+		if outcome.held != nil {
+			// Live state stopped permitting this policy during the scan.
+			// The state can change back, so the request requeues quietly.
+			logger.Info("Holding the cleanup", "reason", outcome.held.Error())
+			return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 		}
 		if err != nil {
 			return requeueOnConflict(err)
@@ -274,9 +293,14 @@ func (r *SBRRemediationReconciler) confirmOutOfService(
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}
 
-	confirmedAt := time.Now()
+	// The writer callback keeps the request copy whose live read qualified
+	// the last successful addition attempt. The confirmation save patches
+	// against exactly that version, so request state this attempt did not
+	// qualify - a moved target or a changed acceptance - conflicts the
+	// conditional write instead of becoming its base.
+	var qualifying *medik8sv1alpha1.StorageBasedRemediation
 	err := r.nodeWriter.AddOutOfServiceTaint(ctx, nodeName, remediation.Status.NodeUID,
-		remediation.UID, r.oosEligibility(facts))
+		remediation.UID, r.oosEligibilityQualifying(facts, &qualifying))
 	if err != nil {
 		switch {
 		case errors.Is(err, noderestrictions.ErrTaintConflict):
@@ -298,59 +322,87 @@ func (r *SBRRemediationReconciler) confirmOutOfService(
 	}
 
 	// The writer confirmed the exact taint, also when another actor already
-	// carried it. Save the first confirmed time of this attempt, only when
-	// the stored field is still empty.
-	if err := r.saveOOSConfirmation(ctx, remediation, confirmedAt); err != nil {
+	// carried it. The saved time quotes the moment of confirmation: time the
+	// writer spent reading, checking, and retrying stays outside the
+	// observation window.
+	confirmedAt := time.Now()
+	if err := r.saveOOSConfirmation(ctx, remediation, qualifying, confirmedAt); err != nil {
 		return requeueOnConflict(err)
 	}
 	return ctrl.Result{}, nil
 }
 
-// saveOOSConfirmation saves the confirmed time of this attempt when the
-// stored field is empty. After a conflict or a lost response it reads the
-// live request and preserves any stored value: the stored time always wins.
+// saveOOSConfirmation saves the confirmed time of this attempt in one
+// conditional write against the request version that qualified the taint
+// confirmation. A stored time always wins and is never replaced. A conflict
+// or a lost response is not retried with the captured timestamp here: the
+// caller requeues, and the fresh pass repeats live eligibility and taint
+// confirmation before another save attempt.
 func (r *SBRRemediationReconciler) saveOOSConfirmation(
-	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, confirmedAt time.Time,
+	ctx context.Context,
+	remediation, qualified *medik8sv1alpha1.StorageBasedRemediation, confirmedAt time.Time,
 ) error {
-	return r.retryOnConflict(ctx, remediation, func() error {
-		if !remediation.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("%w: request %s is being deleted",
-				errCannotAct, client.ObjectKeyFromObject(remediation))
-		}
-		if cleanupTerminalRecorded(remediation) {
-			// The request already carries its result: the window belonged to
-			// the attempt that wrote it.
-			return nil
-		}
-		if remediation.Status.OOSConfirmedAt != nil {
-			return nil
-		}
-		patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		remediation.Status.OOSConfirmedAt = &metav1.Time{Time: confirmedAt}
-		return r.Status().Patch(ctx, remediation, patch)
-	})
+	if qualified == nil || qualified.UID != remediation.UID {
+		// No live read qualified this attempt: the attempt never confirmed
+		// OOS against request state it can name, so it saves nothing.
+		return fmt.Errorf("%w: no qualifying request read for the confirmation",
+			errCannotAct)
+	}
+	if !qualified.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: request %s is being deleted",
+			errCannotAct, client.ObjectKeyFromObject(remediation))
+	}
+	if cleanupTerminalRecorded(qualified) {
+		// The qualifying read already carried its result: the window
+		// belonged to the attempt that wrote it, and this attempt starts
+		// nothing.
+		return nil
+	}
+	if qualified.Status.OOSConfirmedAt != nil {
+		// A stored time always wins. Preserving it also covers the case
+		// where an earlier write committed although its response was lost.
+		return nil
+	}
+	// The precondition is the qualifying version: a target move, an
+	// acceptance change, or any other write in between conflicts here and
+	// returns the caller to the full live gate.
+	patch := client.MergeFromWithOptions(qualified.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	qualified.Status.OOSConfirmedAt = &metav1.Time{Time: confirmedAt}
+	return r.Status().Patch(ctx, qualified, patch)
 }
 
 // oosEligibility is the writer callback of the OOS phase: it runs after
 // every Node read, including after a conflict, and re-checks the full live
 // gate before each addition attempt. Assignment state is not part of it.
 func (r *SBRRemediationReconciler) oosEligibility(facts oosEligibilityFacts) noderestrictions.Eligible {
+	return r.oosEligibilityQualifying(facts, nil)
+}
+
+// oosEligibilityQualifying additionally records, in qualified, the live
+// request copy that passed every check of its attempt. A caller that changes
+// the Node then patches request status against exactly that version, so
+// state the attempt did not qualify never becomes a write base.
+func (r *SBRRemediationReconciler) oosEligibilityQualifying(
+	facts oosEligibilityFacts, qualified **medik8sv1alpha1.StorageBasedRemediation,
+) noderestrictions.Eligible {
 	return func(ctx context.Context, node *corev1.Node, _ noderestrictions.Record) error {
 		current, err := r.cleanupLiveState(ctx, facts)
 		if err != nil {
 			return err
 		}
 		// The acceptance due time is re-checked before each addition
-		// attempt, with the condition this attempt observed.
+		// attempt. The live gate above guarantees the matching acceptance,
+		// so its transition time bounds the wait.
 		accepted := meta.FindStatusCondition(current.Status.Conditions,
 			string(medik8sv1alpha1.SBRRemediationConditionAccepted))
-		if accepted == nil || accepted.Status != metav1.ConditionTrue ||
-			!accepted.LastTransitionTime.Equal(&facts.acceptedTransition) {
-			return fmt.Errorf("%w: request %s has no matching acceptance",
-				errCannotAct, facts.key)
-		}
 		if wait := time.Until(accepted.LastTransitionTime.Add(facts.oosDelay)); wait > 0 {
 			return fmt.Errorf("%w: %s left", errOOSNotYetDue, wait)
+		}
+		if qualified != nil {
+			// Recording happens only after every check of this attempt
+			// passed, so a rejected or not-yet-due attempt never supplies a
+			// write base.
+			*qualified = current
 		}
 		return nil
 	}
@@ -391,6 +443,16 @@ func (r *SBRRemediationReconciler) cleanupLiveState(
 	}
 	if current.Status.ConfigUID == "" {
 		return nil, fmt.Errorf("%w: request %s has no saved configuration", errCannotAct, facts.key)
+	}
+	// Matching live acceptance: every cleanup decision, including terminal
+	// publication and the restoration paths that do not run the writer
+	// callback, requires the acceptance this attempt started with.
+	accepted := meta.FindStatusCondition(current.Status.Conditions,
+		string(medik8sv1alpha1.SBRRemediationConditionAccepted))
+	if accepted == nil || accepted.Status != metav1.ConditionTrue ||
+		!accepted.LastTransitionTime.Equal(&facts.acceptedTransition) {
+		return nil, fmt.Errorf("%w: request %s has no matching acceptance",
+			errCannotAct, facts.key)
 	}
 	config, err := r.configByUID(ctx, current.Status.ConfigUID)
 	if err != nil {
@@ -447,6 +509,29 @@ func (r *SBRRemediationReconciler) repairCordonForCleanup(
 	}
 	_, err = r.peerCordonAndAccept(ctx, remediation, config)
 	return err
+}
+
+// maintainAfterCompletion routes a request that a scan-side live read found
+// completed to the restriction-maintenance path with a fresh Node.
+func (r *SBRRemediationReconciler) maintainAfterCompletion(
+	ctx context.Context, remediation *medik8sv1alpha1.StorageBasedRemediation, nodeName string,
+) (ctrl.Result, error) {
+	logger := logf.FromContext(ctx).WithValues("request", client.ObjectKeyFromObject(remediation))
+	node, err := r.liveNode(ctx, nodeName)
+	if err != nil {
+		if errors.Is(err, errCannotAct) {
+			logger.Info("Holding the completed request", "reason", err.Error())
+			return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if node.UID != remediation.Status.NodeUID {
+		logger.Info("Holding the completed request", "reason",
+			fmt.Sprintf("request is bound to Node UID %q, live Node UID %q",
+				remediation.Status.NodeUID, node.UID))
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	}
+	return r.maintainCleanupResult(ctx, remediation, node)
 }
 
 // maintainCleanupResult preserves a recorded terminal result and maintains

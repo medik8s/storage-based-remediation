@@ -208,11 +208,22 @@ func (r *SBRRemediationReconciler) submitTaintConflictReport(
 		events: []cleanupReportEvent{{
 			eventType: "Warning",
 			reason:    ReasonOutOfServiceTaintConflict,
-			message: fmt.Sprintf(
-				"Node %s carries a taint with the OutOfService key and effect but another value. "+
-					"SBR keeps the entry and waits; the cleanup window has not started.", nodeName),
+			message: cleanupConflictMessage(remediation, nodeName),
 		}},
 	})
+}
+
+// cleanupConflictMessage states the exact-taint value conflict. The sentence
+// about the cleanup window is selected from the saved confirmation state:
+// the restoration paths also report conflicts while a saved window exists.
+func cleanupConflictMessage(remediation *medik8sv1alpha1.StorageBasedRemediation, nodeName string) string {
+	window := "No cleanup observation window has started."
+	if remediation.Status.OOSConfirmedAt != nil {
+		window = "The saved observation window continues unchanged."
+	}
+	return fmt.Sprintf(
+		"Node %s carries a taint with the OutOfService key and effect but another value. "+
+			"SBR keeps the entry and waits. %s", nodeName, window)
 }
 
 // report builds the optional Events and the findings hash of one scan.
@@ -280,7 +291,7 @@ func (f *cleanupFindings) report(remediation *medik8sv1alpha1.StorageBasedRemedi
 			eventType: "Warning",
 			reason:    ReasonWorkloadObservationIncomplete,
 			message: fmt.Sprintf("The OutOfService observation window could not complete its checks: %s. "+
-				"Unknown checks never count as zero confirmed objects.", strings.Join(categories, "; ")),
+				"Unknown checks never count as zero confirmed objects.", strings.Join(categories, ". ")),
 		})
 	}
 

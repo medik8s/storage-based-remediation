@@ -354,32 +354,45 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 			fixture := cleanupSetup(cleanupOptions{acceptedAgo: time.Second, oosDelay: time.Millisecond})
 			transport := &cleanupTransport{}
 			conflictingPeer, _ := cleanupControlledReconciler(fixture, transport)
-			transport.cleanupAddFilter(cleanupOnce(cleanupPassThroughAfter(func() {
-				// A competing client changes the request between the read
-				// and the write, so the conditional patch conflicts.
+			// A competing client changes the request while the confirmation
+			// PATCH is in flight: the filter selects the request-status
+			// write, mutates the object once, and lets the stale patch
+			// continue to the server.
+			transport.cleanupAddFilter(cleanupMutateOnStatusPatch(func() {
 				live := envClaimLiveRequest(fixture.request)
 				if live.Annotations == nil {
 					live.Annotations = map[string]string{}
 				}
 				live.Annotations["test.medik8s.io/competing"] = "1"
 				Expect(k8sClient.Update(ctx, live)).To(Succeed())
-			})))
+			}))
 
 			result, err := cleanupPass(conflictingPeer, fixture)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0), "the conflict requeues a fresh pass")
+			// The competing change landed, and the confirmation time did
+			// not: the stale status patch was rejected.
+			Expect(envClaimLiveRequest(fixture.request).Annotations).
+				To(HaveKeyWithValue("test.medik8s.io/competing", "1"))
+			Expect(envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt).To(BeNil())
 
-			// The fresh pass saves its own first confirmed time, and every
-			// later pass preserves it.
+			// The fresh pass repeats live eligibility and taint confirmation
+			// before another save, and every later pass preserves the time
+			// it stores.
 			peer, _ := cleanupControlledReconciler(fixture, &cleanupTransport{})
 			_, err = cleanupPass(peer, fixture)
 			Expect(err).NotTo(HaveOccurred())
-			stored := *envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt
+			confirmed := envClaimLiveRequest(fixture.request)
+			Expect(confirmed.Status.OOSConfirmedAt).NotTo(BeNil())
+			stored := *confirmed.Status.OOSConfirmedAt
 			Expect(stored.Time).NotTo(BeZero())
 
 			_, err = cleanupPass(peer, fixture)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt.Time).To(Equal(stored.Time))
+			// The confirmed Node carries the exact taint through the fresh
+			// eligibility and taint confirmation of the second pass.
+			Expect(cleanupExactTaint(envClaimLiveNode(fixture.node.Name))).NotTo(BeNil())
 		})
 	})
 
@@ -452,9 +465,11 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 			transport := &cleanupTransport{}
 			peer, _ := cleanupControlledReconciler(fixture, transport)
 			// A competing client removes the SBR finalizer while the
-			// terminal patch is on its way: the conditional write fails, and
-			// the captured decision is not retried.
-			transport.cleanupAddFilter(cleanupOnce(cleanupPassThroughAfter(func() {
+			// terminal publication patch is in flight: the filter selects
+			// the request-status write, mutates the object once, and lets
+			// the stale patch continue to the server. The captured decision
+			// is not retried.
+			transport.cleanupAddFilter(cleanupMutateOnStatusPatch(func() {
 				live := envClaimLiveRequest(fixture.request)
 				finalizers := live.Finalizers[:0]
 				for _, finalizer := range live.Finalizers {
@@ -464,7 +479,7 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 				}
 				live.Finalizers = finalizers
 				Expect(k8sClient.Update(ctx, live)).To(Succeed())
-			})))
+			}))
 
 			updates := cleanupWatchRequest(fixture, func() {
 				result, err := cleanupPass(peer, fixture)
@@ -479,6 +494,12 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 					To(BeNil(), "no stale success may appear")
 			}
 			cleanupRequireNoTerminal(fixture)
+			// The competing change landed during the publication write,
+			// which the server then rejected: the stored request carries no
+			// SBR finalizer and no result.
+			Expect(envClaimLiveRequest(fixture.request).Finalizers).
+				NotTo(ContainElement(SBRRemediationFinalizer),
+					"the mutation raced the publication, not the first read")
 
 			// The fresh pass sees the lost finalizer and holds: the gate,
 			// not the captured decision, decides.
