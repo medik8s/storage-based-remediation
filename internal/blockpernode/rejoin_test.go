@@ -2,6 +2,7 @@ package blockpernode
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -23,6 +24,26 @@ type fakeArmingClearer struct{ cleared bool }
 func (f *fakeArmingClearer) ClearArmingState(context.Context) error {
 	f.cleared = true
 	return nil
+}
+
+// failingArmingKeeper fails the first clear and records the retries.
+type failingArmingKeeper struct {
+	armed      *bootunit.ArmingState
+	failClears int
+	cleared    bool
+}
+
+func (f *failingArmingKeeper) ReadArmingState(context.Context) (*bootunit.ArmingState, error) {
+	return f.armed, nil
+}
+
+func (f *failingArmingKeeper) ClearArmingState(ctx context.Context) error {
+	if f.failClears == 0 {
+		f.cleared = true
+		return nil
+	}
+	f.failClears--
+	return errors.New("journal busy")
 }
 
 func rejoinTestScheme(t *testing.T) *runtime.Scheme {
@@ -237,5 +258,115 @@ func TestRejoinReleaserIgnoresEmptyOwnerRecord(t *testing.T) {
 
 	if err != nil || !released {
 		t.Fatalf("release = %v, %v; an empty owner record must not hold the rejoin", released, err)
+	}
+}
+
+// An unverified Node binding postpones the release: a same-named replacement
+// Node must never be uncordoned on identity borrowed from the name.
+func TestRejoinReleaserPostponesOnUnknownIdentity(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: "", Journal: &fakeArmingClearer{},
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; want postponement on unknown identity", released, err)
+	}
+	if !node.Spec.Unschedulable {
+		t.Fatal("the keyed cordon was released without a verified Node UID")
+	}
+}
+
+// A remediation CR that appears after the first claim check but before the
+// spec write must stop the release: the design requires a fresh check before
+// each write, and CR creation does not change the Node resource version.
+func TestRejoinReleaserStopsWhenACRAppearsBeforeTheWrite(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).WithObjects(node).Build()
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: &fakeArmingClearer{},
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+	// Intercept the path after the status write: the CR appears while the
+	// condition removal is in flight.
+	releaser.beforeFinalWrite = func(ctx context.Context) {
+		if releaser.injected {
+			return
+		}
+		releaser.injected = true
+		cr := &v1alpha1.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{Name: node.Name}}
+		if err := c.Create(ctx, cr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	released, err := releaser.Release(context.Background())
+
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; the fresh claim check must stop the release", released, err)
+	}
+	live := &corev1.Node{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: node.Name}, live); err != nil {
+		t.Fatal(err)
+	}
+	if !live.Spec.Unschedulable {
+		t.Fatal("the keyed cordon was removed although a remediation CR names the Node")
+	}
+}
+
+// A failed arming cleanup is retried on the next cycle even though the Node
+// is already schedulable; completion is reported only after the cleanup
+// succeeds, and only the decision recorded for this Node is cleared.
+func TestRejoinReleaserRetriesArmingCleanupAfterCordonRelease(t *testing.T) {
+	scheme := rejoinTestScheme(t)
+	node := rejoinTestNode()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).
+		WithObjects(func() *corev1.Node {
+			n := rejoinTestNode()
+			n.Spec.Unschedulable = false
+			n.Annotations = map[string]string{}
+			return n
+		}()).
+		Build()
+	journal := &failingArmingKeeper{armed: &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: string(node.UID), IncidentID: "inc-1",
+	}, failClears: 1}
+	releaser := &RejoinReleaser{
+		Client: c, NodeName: node.Name, NodeUID: string(node.UID), Journal: journal,
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+
+	// First cycle: the Node is already schedulable (cordon released in an
+	// earlier cycle) and the cleanup fails - the release stays unfinished.
+	released, err := releaser.Release(context.Background())
+	if err != nil || released {
+		t.Fatalf("release = %v, %v; a failed cleanup must not report a finished release", released, err)
+	}
+	if journal.cleared {
+		t.Fatal("the keeper must not report success on the failed clear")
+	}
+	// Second cycle: the cleanup retries and completes; only now does the
+	// release finish.
+	released, err = releaser.Release(context.Background())
+	if err != nil || !released {
+		t.Fatalf("release = %v, %v; the retried cleanup must complete the release", released, err)
+	}
+	if !journal.cleared {
+		t.Fatal("the retried cleanup did not clear the arming state")
 	}
 }

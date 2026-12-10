@@ -3256,7 +3256,7 @@ func main() {
 			*ioTimeout,
 			*maxConsecutiveFailuresFlag,
 			*detectOnlyMode,
-			*rebootMethod,
+			rebootMethodValue,
 			logger,
 		)
 		blockCancel()

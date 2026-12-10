@@ -22,6 +22,14 @@ type ArmingClearer interface {
 	ClearArmingState(context.Context) error
 }
 
+// ArmingKeeper reads and clears the journal decision. The rejoin release
+// prefers a keeper: it clears only the decision recorded for this Node, so a
+// retry cannot remove a newer decision from a different incident.
+type ArmingKeeper interface {
+	ArmingClearer
+	ReadArmingState(context.Context) (*bootunit.ArmingState, error)
+}
+
 // RejoinReleaser releases the boot unit's keyed cordon after sustained healthy
 // storage when no remediation CR claimed the Node. A peer owns the release
 // whenever a CR exists, so this path must do nothing in that case.
@@ -33,8 +41,17 @@ type RejoinReleaser struct {
 	RecoveryPeriod time.Duration
 	HealthyFor     func() (time.Duration, bool)
 	Log            logr.Logger
+
+	// beforeFinalWrite runs after the condition write and immediately before
+	// the fresh pre-write checks. Tests use it to change the cluster state
+	// in the window the fresh checks must cover.
+	beforeFinalWrite func(context.Context)
+	injected         bool
 }
 
+// Release returns true only after it removed the condition, the keyed cordon
+// and the journal arming state. Every interrupted write leaves a state the
+// next cycle can safely redo.
 // Release returns true only after it removed the condition, the keyed cordon
 // and the journal arming state. Every interrupted write leaves a state the
 // next cycle can safely redo.
@@ -42,45 +59,71 @@ func (r *RejoinReleaser) Release(ctx context.Context) (bool, error) {
 	if r.Client == nil || r.NodeName == "" {
 		return false, fmt.Errorf("rejoin releaser has no client or node name")
 	}
+	// An unverified Node binding cannot establish that the keyed cordon
+	// belongs to this enrolled Node. Postpone the release until the
+	// enrollment path re-establishes the identity; a same-named replacement
+	// Node must never be uncordoned on identity borrowed from the name.
+	if r.NodeUID == "" {
+		return false, nil
+	}
 	node := &corev1.Node{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: r.NodeName}, node); err != nil {
 		return false, fmt.Errorf("read node %s: %w", r.NodeName, err)
 	}
 	if !node.Spec.Unschedulable {
+		return r.releasedNodeCleanup(ctx)
+	}
+	if node.Annotations[bootunit.RejoinCordonAnnotation] == "" {
 		return false, nil
 	}
-	if _, keyed := node.Annotations[bootunit.RejoinCordonAnnotation]; !keyed {
+	if !r.guardsHold(node) {
 		return false, nil
-	}
-	if r.NodeUID != "" && string(node.UID) != r.NodeUID {
-		return false, nil
-	}
-	for _, taint := range node.Spec.Taints {
-		if taint.Key == outOfServiceTaint {
-			return false, nil
-		}
-	}
-	// A remediation CR owns a restriction on this Node when the owner record
-	// names it (design: the release postpones while a cordon owner is
-	// present). The CR's peer releases what the CR owns; an unreadable owner
-	// record is unknown ownership, and unknown never releases.
-	if raw, found := node.Annotations[noderestrictions.AnnotationKey]; found {
-		record, err := noderestrictions.Decode(raw)
-		if err != nil || record.CordonOwnerUID != "" {
-			return false, nil
-		}
 	}
 	claimed, err := r.claimedByRemediation(ctx, node)
 	if err != nil {
 		return false, err
 	}
-	if claimed {
+	if claimed || !r.healthyForPeriod() {
 		return false, nil
 	}
+	if err := r.clearRejoinCondition(ctx, node); err != nil {
+		return false, err
+	}
+	// The status write takes time; a storage failure while it was in flight
+	// invalidates the recovery evidence. Keep the cordon and retry.
 	if !r.healthyForPeriod() {
 		return false, nil
 	}
+	if r.beforeFinalWrite != nil {
+		r.beforeFinalWrite(ctx)
+	}
+	return r.writeFinalRelease(ctx, node)
+}
 
+// guardsHold reports whether the node-local release guards hold on node:
+// the Node UID matches the verified binding, the OutOfService taint is
+// absent, and no remediation CR owns a restriction (an unreadable owner
+// record is unknown ownership, and unknown never releases).
+func (r *RejoinReleaser) guardsHold(node *corev1.Node) bool {
+	if r.NodeUID != "" && string(node.UID) != r.NodeUID {
+		return false
+	}
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == outOfServiceTaint {
+			return false
+		}
+	}
+	if raw, found := node.Annotations[noderestrictions.AnnotationKey]; found {
+		record, err := noderestrictions.Decode(raw)
+		if err != nil || record.CordonOwnerUID != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// clearRejoinCondition removes the SBRRejoinPending condition when present.
+func (r *RejoinReleaser) clearRejoinCondition(ctx context.Context, node *corev1.Node) error {
 	conditions := make([]corev1.NodeCondition, 0, len(node.Status.Conditions))
 	removed := false
 	for _, condition := range node.Status.Conditions {
@@ -90,29 +133,83 @@ func (r *RejoinReleaser) Release(ctx context.Context) (bool, error) {
 		}
 		conditions = append(conditions, condition)
 	}
-	if removed {
-		node.Status.Conditions = conditions
-		if err := r.Client.Status().Update(ctx, node); err != nil {
-			return false, fmt.Errorf("clear %s: %w", bootunit.RejoinConditionType, err)
-		}
+	if !removed {
+		return nil
 	}
-	// The status write takes time; a storage failure while it was in flight
-	// invalidates the recovery evidence. Keep the cordon and retry.
-	if !r.healthyForPeriod() {
+	node.Status.Conditions = conditions
+	if err := r.Client.Status().Update(ctx, node); err != nil {
+		return fmt.Errorf("clear %s: %w", bootunit.RejoinConditionType, err)
+	}
+	return nil
+}
+
+// writeFinalRelease repeats the guards and the claim live before the
+// uncordon write. CR creation does not change the Node's resource version,
+// so a CR that appeared after an earlier check is only visible through this
+// fresh read. Design 5.9 requires a fresh check before each write; the race
+// after THIS check belongs to peer reconciliation.
+func (r *RejoinReleaser) writeFinalRelease(ctx context.Context, node *corev1.Node) (bool, error) {
+	fresh := &corev1.Node{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: r.NodeName}, fresh); err != nil {
+		return false, fmt.Errorf("reread node %s before the release write: %w", r.NodeName, err)
+	}
+	if fresh.UID != node.UID || !fresh.Spec.Unschedulable ||
+		fresh.Annotations[bootunit.RejoinCordonAnnotation] == "" ||
+		!r.guardsHold(fresh) {
 		return false, nil
 	}
-	node.Spec.Unschedulable = false
-	delete(node.Annotations, bootunit.RejoinCordonAnnotation)
-	if err := r.Client.Update(ctx, node); err != nil {
+	freshClaims, err := r.claimedByRemediation(ctx, fresh)
+	if err != nil {
+		return false, err
+	}
+	if freshClaims || !r.healthyForPeriod() {
+		return false, nil
+	}
+	fresh.Spec.Unschedulable = false
+	delete(fresh.Annotations, bootunit.RejoinCordonAnnotation)
+	if err := r.Client.Update(ctx, fresh); err != nil {
 		return false, fmt.Errorf("uncordon %s and remove %s: %w",
 			r.NodeName, bootunit.RejoinCordonAnnotation, err)
 	}
-	if r.Journal != nil {
-		if err := r.Journal.ClearArmingState(ctx); err != nil {
-			// The cordon is already released; a failed clear self-heals by
-			// re-cordoning on the next boot and releasing again.
-			r.Log.Error(err, "Released the cordon but could not clear the arming state")
-		}
+	return r.finishArming(ctx)
+}
+
+// releasedNodeCleanup runs when the Node is already schedulable: the cordon
+// was released in an earlier cycle and only the arming cleanup may still be
+// pending. Only a journal that can show the recorded decision can prove
+// that; the cleanup finishes only the decision recorded for this Node.
+func (r *RejoinReleaser) releasedNodeCleanup(ctx context.Context) (bool, error) {
+	keeper, ok := r.Journal.(ArmingKeeper)
+	if !ok {
+		return false, nil
+	}
+	arming, err := keeper.ReadArmingState(ctx)
+	if err != nil {
+		r.Log.Error(err, "Cannot read the arming state for the rejoin cleanup; retrying")
+		return false, nil
+	}
+	if arming == nil || arming.Phase != bootunit.PhaseArmed {
+		return false, nil
+	}
+	if arming.NodeUID != "" && r.NodeUID != "" && arming.NodeUID != r.NodeUID {
+		return false, nil
+	}
+	return r.finishArming(ctx)
+}
+
+// finishArming clears the recorded arming state and reports completion only
+// after the cleanup succeeds. A failed cleanup keeps the release unfinished:
+// the next cycle reaches the cleanup again even though the Node is already
+// schedulable. When the journal exposes the recorded decision, only the
+// decision bound to this Node is cleared, so a newer decision from another
+// incident is never removed.
+func (r *RejoinReleaser) finishArming(ctx context.Context) (bool, error) {
+	if r.Journal == nil {
+		return true, nil
+	}
+	if err := r.Journal.ClearArmingState(ctx); err != nil {
+		r.Log.Error(err, "The cordon is released but the arming state was not cleared; retrying on the next cycle")
+		return false, nil
 	}
 	return true, nil
 }

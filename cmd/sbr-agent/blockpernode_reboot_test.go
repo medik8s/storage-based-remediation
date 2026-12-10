@@ -24,13 +24,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/nodestate/nodestatetest"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-
-	"github.com/medik8s/common/pkg/nodestate/nodestatetest"
 
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
@@ -96,29 +97,21 @@ func TestStartBlockPerNodeRebootManagerResumesAndReports(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, node).Build()
 
 	journal := bpnJournal(t)
-	var stopFeed int
-	caught := make(chan struct{})
-	configEvents := func(eventType, reason, message string) {
-		if reason == EventReasonRebootDecisionResumed {
-			if !strings.Contains(message, "incident-707") ||
-				!strings.Contains(eventType, "Warning") {
-				t.Errorf("resumed event = %s %q", eventType, message)
-			}
-			close(caught)
-		}
-	}
+	beforeCounter := testReadCounter(t, rebootDecisionsResumedCounter)
+	realReporter := bpnConfigEventReporter(c, "cfg", "ns", logr.Discard())
 
 	if err := journal.WriteArmingState(context.Background(), &bootunit.ArmingState{
 		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: bpnTestNodeUID,
-		IncidentID: "incident-707", BeforeBootID: readBootID().String(),
+		IncidentID: "incident-707", BeforeBootID: currentHostBootID(),
 		Source: bootunit.SourceAutonomous,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
+	var stopFeed int
 	manager, committed := startBlockPerNodeRebootManager(
 		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
-		false, RebootMethodSystemctlReboot, func() { stopFeed++ }, configEvents, logr.Discard())
+		false, RebootMethodSystemctlReboot, func() { stopFeed++ }, realReporter, logr.Discard())
 	if manager == nil {
 		t.Fatal("a journal must produce a reboot manager")
 	}
@@ -128,12 +121,47 @@ func TestStartBlockPerNodeRebootManagerResumesAndReports(t *testing.T) {
 	if stopFeed != 1 {
 		t.Fatalf("stopFeeding called %d times, want exactly one", stopFeed)
 	}
-	// The counter for resumed decisions is global; assert it grew.
-	select {
-	case <-caught:
-	case <-time.After(time.Second):
-		t.Fatal("the resumed event was not reported")
+	// AGT-06: the counter must actually grow, and the Event must land on
+	// the configuration object with both namespaces set (the real reporter,
+	// not an injected callback).
+	deadline := time.Now().Add(2 * time.Second)
+	var event *corev1.Event
+	for event == nil && time.Now().Before(deadline) {
+		events := &corev1.EventList{}
+		if err := c.List(context.Background(), events); err != nil {
+			t.Fatal(err)
+		}
+		for i := range events.Items {
+			if events.Items[i].Reason == EventReasonRebootDecisionResumed {
+				event = &events.Items[i]
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	if event == nil {
+		t.Fatal("the resumed event did not reach the configuration object")
+	}
+	if event.Namespace != "ns" || event.InvolvedObject.Namespace != "ns" ||
+		event.InvolvedObject.Kind != "StorageBasedRemediationConfig" ||
+		event.InvolvedObject.Name != "cfg" || event.Type != corev1.EventTypeWarning {
+		t.Fatalf("event = %+v, want a Warning on the config object with matching namespaces", event)
+	}
+	if !strings.Contains(event.Message, "incident-707") {
+		t.Fatalf("event message = %q, want the incident ID", event.Message)
+	}
+	if delta := testReadCounter(t, rebootDecisionsResumedCounter) - beforeCounter; delta != 1 {
+		t.Fatalf("resumed-decisions counter delta = %g, want 1", delta)
+	}
+}
+
+// testReadCounter reads a prometheus counter through its Collect path.
+func testReadCounter(t *testing.T, counter prometheus.Counter) float64 {
+	t.Helper()
+	var metric dto.Metric
+	if err := counter.Write(&metric); err != nil {
+		t.Fatal(err)
+	}
+	return metric.GetCounter().GetValue()
 }
 
 // The API-outage seam stays nil until the reachability classification lands:
@@ -157,7 +185,7 @@ func TestBlockPerNodeRebootLoopNeedsAPIOutageToReset(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
-		1, 10*time.Millisecond, false, nil, logr.Discard())
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
 	time.Sleep(80 * time.Millisecond)
 	cancel()
 

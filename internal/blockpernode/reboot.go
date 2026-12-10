@@ -11,6 +11,9 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 )
 
+// armingReadAttempts bounds the Load-time retries of the arming-state read.
+const armingReadAttempts = 3
+
 // RebootJournal is the node-local state the reboot manager needs. The
 // production implementation is *bootunit.Journal.
 type RebootJournal interface {
@@ -91,8 +94,15 @@ func (m *RebootManager) Load(ctx context.Context) error {
 	}
 
 	arming, err := m.Journal.ReadArmingState(ctx)
+	for attempt := 1; err != nil && attempt < armingReadAttempts; attempt++ {
+		// A transient read failure must not turn an armed current-boot
+		// decision into "no decision": the resume below stops feeding, so
+		// the read is retried before Load gives up and reports.
+		m.Log.Info("Cannot read the reboot decision from the journal; retrying", "attempt", attempt, "error", err.Error())
+		arming, err = m.Journal.ReadArmingState(ctx)
+	}
 	if err != nil {
-		m.Log.Error(err, "Cannot read the reboot decision from the journal")
+		m.Log.Error(err, "Cannot read the reboot decision from the journal; the startup state is unresolved")
 		return nil
 	}
 	if arming == nil || arming.Phase != bootunit.PhaseArmed {
@@ -134,11 +144,17 @@ func (m *RebootManager) Decide(storageUnhealthy, apiUnavailable, combinedOutage 
 	return DecisionReset
 }
 
-func (m *RebootManager) ExhaustedReason() string {
-	if m.ledger == nil {
-		return ""
+// ReportReason names why Decide refused a reset: the budget denied the
+// attempt, or the configuration disabled it. The empty string means Decide
+// did not report a refusal.
+func (m *RebootManager) ReportReason() string {
+	if !m.committed && m.DetectOnly {
+		return budget.ReasonReportDetectOnly
 	}
-	return m.ledger.Exhausted()
+	if m.ledger != nil && !m.ledger.PermitsAutonomous() {
+		return m.ledger.Exhausted()
+	}
+	return ""
 }
 
 func (m *RebootManager) HistoryUnknown() bool {
@@ -151,6 +167,12 @@ func (m *RebootManager) HistoryUnknown() bool {
 func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	if m.committed {
 		return nil
+	}
+	if m.bootID() == "" {
+		// Design 5.7: a missing or invalid boot ID postpones any new
+		// requested or autonomous reboot. Committing with an invented ID
+		// would poison the resume comparison at the next start.
+		return fmt.Errorf("refusing the reset: the host boot ID is not readable")
 	}
 	incidentID, err := m.NewIncident()
 	if err != nil {
@@ -182,7 +204,11 @@ func (m *RebootManager) Commit(ctx context.Context, reason string) error {
 	}
 	if m.CreateFlag != nil {
 		if err := m.CreateFlag(); err != nil {
-			m.Log.Error(err, "Failed to open the boot unit gate after recording the decision", "incidentID", incidentID)
+			// Without the gate flag the pre-kubelet unit skips itself at the
+			// next boot, and the reboot would return the Node unprotected.
+			// The reset is refused instead and retried on the next
+			// evaluation; the recorded decision stays for diagnosis.
+			return fmt.Errorf("open the boot unit gate for the protected reset (incident %s): %w", incidentID, err)
 		}
 	}
 	m.commitLatch(reason, true)

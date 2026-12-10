@@ -157,8 +157,8 @@ func TestRebootManagerBudgetExhausted(t *testing.T) {
 	if decision := manager.Decide(true, true, true); decision != DecisionReport {
 		t.Fatalf("decision = %s, want Report", decision)
 	}
-	if manager.ExhaustedReason() != budget.ReasonBudgetExhausted {
-		t.Fatalf("exhausted reason = %q", manager.ExhaustedReason())
+	if manager.ReportReason() != budget.ReasonBudgetExhausted {
+		t.Fatalf("exhausted reason = %q", manager.ReportReason())
 	}
 	if callbacks.stop != 0 || callbacks.reboot != 0 {
 		t.Fatalf("exhausted budget acted: %+v", callbacks)
@@ -254,4 +254,131 @@ func TestRebootManagerOnResumedReceivesArmingState(t *testing.T) {
 	if resumed == nil || resumed.IncidentID != "incident-707" || resumed.Source != bootunit.SourceAutonomous {
 		t.Fatalf("OnResumed received %+v, want the recorded arming state", resumed)
 	}
+}
+
+// Committing without a readable host boot ID must be refused: an invented ID
+// would poison the resume comparison at the next start (design 5.7).
+func TestRebootManagerRefusesCommitWithoutBootID(t *testing.T) {
+	journal := &fakeRebootJournal{}
+	manager, callbacks := newTestRebootManager(journal)
+	manager.BootID = func() string { return "" }
+	manager.CreateFlag = func() error { return nil }
+
+	if err := manager.Commit(context.Background(), "test"); err == nil {
+		t.Fatal("commit without a boot ID must fail")
+	}
+	if manager.Committed() || callbacks.reboot != 0 || journal.armingWriteCalls != 0 {
+		t.Fatalf("unbooted commit latched or wrote: committed=%t reboots=%d writes=%d",
+			manager.Committed(), callbacks.reboot, journal.armingWriteCalls)
+	}
+}
+
+// A failed boot-unit gate write must refuse the protected reset: without the
+// flag the pre-kubelet unit skips the next boot and the Node would come back
+// unprotected. The decision is retried on a later evaluation.
+func TestRebootManagerRefusesCommitWhenGateFails(t *testing.T) {
+	journal := &fakeRebootJournal{}
+	manager, callbacks := newTestRebootManager(journal)
+	manager.CreateFlag = func() error { return errors.New("state dir read-only") }
+
+	err := manager.Commit(context.Background(), "test")
+
+	if err == nil {
+		t.Fatal("commit with a failed gate write must be refused")
+	}
+	if manager.Committed() || callbacks.reboot != 0 || callbacks.stop != 0 {
+		t.Fatalf("refused commit must not latch or stop feeding: committed=%t reboots=%d stop=%d",
+			manager.Committed(), callbacks.reboot, callbacks.stop)
+	}
+	// The arming write happened first and stays for diagnosis; it does not
+	// make the reset protected.
+	if journal.arming == nil || journal.arming.Phase != bootunit.PhaseArmed {
+		t.Fatal("the recorded decision should remain for diagnosis")
+	}
+	// A retry that can create the gate completes the commitment.
+	manager.CreateFlag = func() error { return nil }
+	if err := manager.Commit(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.Committed() || callbacks.reboot != 1 {
+		t.Fatal("the retried commit must complete the reset")
+	}
+}
+
+// A disabled reset (detect-only or none reboot method) reports
+// ResetDisabled, not BudgetExhausted: the budget never denied the attempt.
+func TestRebootManagerReportReasonDistinguishesDisabledFromExhausted(t *testing.T) {
+	journal := &fakeRebootJournal{}
+	manager, _ := newTestRebootManager(journal)
+	manager.DetectOnly = true
+
+	if got := manager.ReportReason(); got != budget.ReasonReportDetectOnly {
+		t.Fatalf("detect-only refusal = %q, want %q", got, budget.ReasonReportDetectOnly)
+	}
+
+	exhausted := &budget.State{SchemaVersion: budget.SchemaVersion, HistoryKnown: true, CurrentEpoch: &budget.Epoch{
+		ID: "e", AutonomousCharged: true,
+	}, Attempts: []budget.Attempt{{
+		ID: "i", EpochID: "e", Kind: budget.KindAutonomous, NodeUID: testRebootNodeUID,
+		ConfigUID: testRebootConfigUID, BootID: testRebootBootID, TS: time.Unix(1, 0),
+	}}}
+	journal2 := &fakeRebootJournal{budgetState: exhausted}
+	manager2, _ := newTestRebootManager(journal2)
+	if err := manager2.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := manager2.ReportReason(); got != budget.ReasonBudgetExhausted {
+		t.Fatalf("budget refusal = %q, want %q", got, budget.ReasonBudgetExhausted)
+	}
+}
+
+// A transient arming-state read failure is retried at Load before the
+// startup gives up and reports an unresolved state.
+func TestRebootManagerRetriesTransientArmingRead(t *testing.T) {
+	journal := &fakeRebootJournal{}
+	journal.armingReadErr = errors.New("transient")
+	var reads int
+	inner := &countingArmingJournal{delegate: journal}
+	reads = 0
+	_ = reads
+	manager, _ := newTestRebootManager(inner)
+	inner.onRead = func(j *countingArmingJournal) {
+		reads++
+		if reads >= 2 {
+			j.delegate.armingReadErr = nil
+			j.delegate.arming = &bootunit.ArmingState{
+				Version: 1, Phase: bootunit.PhaseArmed, NodeUID: testRebootNodeUID,
+				IncidentID: "incident-2", BeforeBootID: testRebootBootID, Source: bootunit.SourceAutonomous,
+			}
+		}
+	}
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.Committed() {
+		t.Fatal("the retried read recovered the same-boot decision and must resume it")
+	}
+}
+
+type countingArmingJournal struct {
+	delegate *fakeRebootJournal
+	onRead   func(*countingArmingJournal)
+}
+
+func (c *countingArmingJournal) ReadBudgetState(ctx context.Context) (*budget.State, error) {
+	return c.delegate.ReadBudgetState(ctx)
+}
+func (c *countingArmingJournal) WriteBudgetState(
+	ctx context.Context, mutate func(*budget.State) (*budget.State, error),
+) error {
+	return c.delegate.WriteBudgetState(ctx, mutate)
+}
+func (c *countingArmingJournal) ReadArmingState(ctx context.Context) (*bootunit.ArmingState, error) {
+	if c.onRead != nil {
+		c.onRead(c)
+	}
+	return c.delegate.ReadArmingState(ctx)
+}
+func (c *countingArmingJournal) WriteArmingState(ctx context.Context, arming *bootunit.ArmingState) error {
+	return c.delegate.WriteArmingState(ctx, arming)
 }

@@ -48,7 +48,13 @@ type ProbeStatus struct {
 	// Cause is the specific failure that produced the current streak. It stays
 	// set after Reason becomes the aggregate ProbeReasonStorageUnhealthy so the
 	// health publisher can report why storage failed.
-	Cause         string
+	Cause string
+	// HealthySince is the start of the current successful streak. Zero means
+	// the probe is not healthy, or the streak began before this process
+	// started. The recovery clocks (rejoin release, reset-budget epoch) use
+	// this value so a failure and recovery occurring between two evaluations
+	// cannot keep a stale health window.
+	HealthySince  time.Time
 	LastError     string
 	Sequence      uint64
 	Submitted     uint64
@@ -75,17 +81,18 @@ type Probe struct {
 	// boot-local and never moves backwards within this process.
 	startedAt time.Time
 
-	mu          sync.Mutex
-	sequence    uint64
-	submitted   uint64
-	completed   uint64
-	failures    int
-	healthy     bool
-	reason      string
-	cause       string
-	lastError   string
-	lastAttempt time.Time
-	lastFailure time.Time
+	mu           sync.Mutex
+	sequence     uint64
+	submitted    uint64
+	completed    uint64
+	failures     int
+	healthy      bool
+	healthySince time.Time
+	reason       string
+	cause        string
+	lastError    string
+	lastAttempt  time.Time
+	lastFailure  time.Time
 }
 
 type probeResult struct {
@@ -120,7 +127,8 @@ func (p *Probe) Status() ProbeStatus {
 	defer p.mu.Unlock()
 	return ProbeStatus{
 		Healthy: p.healthy, Failures: p.failures, Reason: p.reason, Cause: p.cause,
-		LastError: p.lastError, Sequence: p.sequence, Submitted: p.submitted,
+		HealthySince: p.healthySince,
+		LastError:    p.lastError, Sequence: p.sequence, Submitted: p.submitted,
 		Completed: p.completed, LastAttemptAt: p.lastAttempt,
 	}
 }
@@ -261,6 +269,13 @@ func (p *Probe) recordSuccess(frame sbdprotocol.PerNodeHeartbeat) {
 	// write publishes it, so watchers observe the completion one cycle after
 	// it happened.
 	p.completed = frame.Sequence
+	// The successful streak starts when health is re-established after a
+	// failure. A process that starts healthy keeps its startup time: the
+	// fresh observation at startup satisfies the observation standard, and
+	// the recovery clocks treat this process's own evidence as the window.
+	if !p.healthy || p.healthySince.IsZero() {
+		p.healthySince = time.Now()
+	}
 	p.failures = 0
 	p.healthy = true
 	p.reason = ""
@@ -282,6 +297,7 @@ func (p *Probe) recordFailure(reason string, err error) {
 	p.lastFailure = now
 	p.failures++
 	p.healthy = false
+	p.healthySince = time.Time{}
 	p.lastError = ""
 	if err != nil {
 		p.lastError = err.Error()

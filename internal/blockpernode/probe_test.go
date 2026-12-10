@@ -344,3 +344,33 @@ func TestProbeKeepsFailureCauseAtThreshold(t *testing.T) {
 		t.Fatalf("recovery kept failure detail: %+v", status)
 	}
 }
+
+// A failure and recovery occurring between two evaluations must not leave an
+// old HealthySince in place: the recovery clocks must measure the NEW
+// streak. The probe records the streak at the transition, not at sample
+// time.
+func TestProbeHealthySinceTracksStreakTransitions(t *testing.T) {
+	p, err := NewProbe(&fakeProbeDevice{}, time.Second, time.Second, 2, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !p.Status().HealthySince.IsZero() {
+		t.Fatal("a fresh probe has no healthy streak yet")
+	}
+	frame := sbdprotocol.PerNodeHeartbeat{Sequence: 1}
+	p.recordSuccess(frame)
+	first := p.Status().HealthySince
+	if first.IsZero() {
+		t.Fatal("success must start the streak")
+	}
+	p.recordFailure(ProbeReasonIOFailed, fmt.Errorf("io"))
+	if !p.Status().HealthySince.IsZero() {
+		t.Fatal("failure must end the streak")
+	}
+	p.recordSuccess(frame)
+	second := p.Status().HealthySince
+	if second.Before(first) || !second.After(first) {
+		t.Fatalf("recovery must start a new streak: first=%v second=%v", first, second)
+	}
+}
