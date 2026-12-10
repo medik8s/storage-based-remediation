@@ -315,6 +315,7 @@ github.com/jmespath/go-jmespath
 github.com/json-iterator/go
 # github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7 => github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7
 ## explicit; go 1.20
+github.com/medik8s/common/pkg/annotations
 github.com/medik8s/common/pkg/conditions
 github.com/medik8s/common/pkg/nodeidentity
 github.com/medik8s/common/pkg/nodestate
