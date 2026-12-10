@@ -58,7 +58,7 @@ const (
 func checkForDefaultReconcile(counter int, result reconcile.Result, err error) {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(result).To(Equal(reconcile.Result{}))
-	Expect(counter).To(BeNumerically("==", 6))
+	Expect(counter).To(BeNumerically("==", 7))
 }
 
 // hasEvent reports whether events contains at least one event with the given reason and type.
@@ -586,20 +586,32 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			Expect(container.Args).To(ContainElement("--watchdog-path=/dev/watchdog"))
 
 			By("verifying the DaemonSet has correct volume mounts")
-			Expect(container.VolumeMounts).To(HaveLen(4))
+			// Not an exact count: adding a mount must not require editing
+			// this spec (the boot unit's own name-based assertions live in
+			// bootunit_mounts_test.go). What matters is that every mount
+			// the agent needs is present.
 			volumeMountNames := make([]string, len(container.VolumeMounts))
 			for i, vm := range container.VolumeMounts {
 				volumeMountNames[i] = vm.Name
 			}
-			Expect(volumeMountNames).To(ContainElements("dev", "sys", "proc", "shared-storage"))
+			// The first four carry the agent's storage and host access. This
+			// configuration is Filesystem mode, so the journal and the boot
+			// unit are disabled and none of their host surface (host-state,
+			// host-systemd, host-usr-local, host-etc-kubernetes) may appear.
+			Expect(volumeMountNames).To(ContainElements(
+				"dev", "sys", "proc", "shared-storage"))
+			Expect(volumeMountNames).NotTo(ContainElements(
+				"host-systemd", "host-usr-local", "host-etc-kubernetes", "host-state"))
 
 			By("verifying the DaemonSet has correct volumes")
-			Expect(daemonSet.Spec.Template.Spec.Volumes).To(HaveLen(4))
 			volumeNames := make([]string, len(daemonSet.Spec.Template.Spec.Volumes))
 			for i, v := range daemonSet.Spec.Template.Spec.Volumes {
 				volumeNames[i] = v.Name
 			}
-			Expect(volumeNames).To(ContainElements("dev", "sys", "proc", "shared-storage"))
+			Expect(volumeNames).To(ContainElements(
+				"dev", "sys", "proc", "shared-storage"))
+			Expect(volumeNames).NotTo(ContainElements(
+				"host-systemd", "host-usr-local", "host-etc-kubernetes", "host-state"))
 
 			By("verifying the DaemonSet has correct security context")
 			Expect(*container.SecurityContext.Privileged).To(BeTrue())
@@ -1140,14 +1152,14 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 		})
 
 		It("should emit a ValidationError warning event when the spec fails validation", func() {
-			By("creating an StorageBasedRemediationConfig with an invalid spec " +
-				"(Block mode requires a SharedStorageClass)")
+			By("creating an StorageBasedRemediationConfig with an invalid StorageClass name")
 			blockMode := medik8sv1alpha1.SharedStorageVolumeModeBlock
 			resource := &medik8sv1alpha1.StorageBasedRemediationConfig{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: namespace},
 				Spec: medik8sv1alpha1.StorageBasedRemediationConfigSpec{
 					WatchdogPath:            "/dev/watchdog",
 					SharedStorageVolumeMode: &blockMode,
+					SharedStorageClass:      "-invalid-storage-class",
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -1542,7 +1554,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 			})
 			By("expecting reconciliation to fail due to storage class incompatibility")
 			Expect(err).To(HaveOccurred())
-			Expect(counter).To(BeNumerically("==", 3))
+			Expect(counter).To(BeNumerically("==", 4))
 			Expect(result).To(Equal(reconcile.Result{}))
 			Expect(err.Error()).To(ContainSubstring("only supports ReadWriteOnce"))
 
@@ -1614,7 +1626,7 @@ var _ = Describe("StorageBasedRemediationConfig Controller", func() {
 				Name:      sbrConfig.Name,
 				Namespace: sbrConfig.Namespace,
 			})
-			Expect(counter).To(BeNumerically("==", 3))
+			Expect(counter).To(BeNumerically("==", 4))
 			Expect(result).To(Equal(reconcile.Result{}))
 			Expect(err.Error()).To(ContainSubstring("no shared storage configured"))
 		})

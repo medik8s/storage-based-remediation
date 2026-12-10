@@ -24,6 +24,25 @@ spec:
   nodeSelector:
     node-role.kubernetes.io/worker: ""
 
+  # API example only. BlockPerNode operation is not implemented.
+  # These fields do not provide a working BlockPerNode deployment.
+  # ioTimeout does not change the running agent timeout.
+  # sharedStorageClass: "rwx-block-storage"
+  # BlockPerNode requires an RWX Block StorageClass. Watchers mount each claim read-only.
+  # sharedStorageVolumeMode: BlockPerNode
+  # ioTimeout: 15s
+  # totalOutageGracePeriod: 60s
+  # autonomousRebootRecoveryPeriod: 5m
+  # peerCordonDelay: 3s
+  # peerOOSDelay: 60s
+  # bootUnitEnabled: false
+  # watcherGroupSize: 16
+  # watcherGroupLabels:
+  #   - example.com/rack
+  # Optional enabled boot-unit example. Set both fields together:
+  # bootUnitEnabled: true
+  # bootUnitTimeout: 2m  # Example only. The API has no default.
+
 
   # ========================================================================
   # MULTIPLE STORAGEBASEDREMEDIATIONCONFIG SUPPORT (NEW in v1.1+)

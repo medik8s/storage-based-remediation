@@ -67,15 +67,22 @@ spec:
               and is not re-read from the Node when the operator writes the fence message.
             type: object
           status:
-            description: StorageBasedRemediationStatus defines the observed state
-              of StorageBasedRemediation.
+            description: |-
+              StorageBasedRemediationStatus defines the observed state of StorageBasedRemediation.
+              Status reports the authoritative Node record. Status does not authorize execution.
             properties:
+              beforeBootID:
+                description: BeforeBootID records the original kernel boot ID. Only
+                  the target writes it. Every peer preserves it.
+                minLength: 1
+                type: string
               conditions:
                 description: |-
                   Conditions represent the latest available observations of the remediation's current state.
-                  Known types include LeadershipAcquired, FencingInProgress, FencingSucceeded, Ready,
+                  Known types include LeadershipAcquired, Accepted, FencingInProgress, FencingSucceeded, Ready,
                   Processing, and Succeeded. Processing and Succeeded are the standard medik8s conditions
                   used by NHC for escalating remediations.
+                  BlockPerNode peers write FencingSucceeded=True, Succeeded=True, Ready=True, Processing=False, and FencingInProgress=False together.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -134,8 +141,37 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              configUID:
+                description: ConfigUID binds the request to its applicable configuration.
+                  The first reconciler writes it. Both reconcilers preserve it.
+                minLength: 1
+                type: string
+              nodeUID:
+                description: NodeUID binds the request to the live target Node. The
+                  first reconciler writes it. Both reconcilers preserve it.
+                minLength: 1
+                type: string
+              oosConfirmedAt:
+                description: |-
+                  OOSConfirmedAt records the first peer confirmation of this request's exact OutOfService taint.
+                  Peers preserve this time throughout the five-minute wait. The value cannot change or be removed after assignment.
+                format: date-time
+                type: string
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: nodeUID cannot change or be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.nodeUID) || (has(self.status)
+            && has(self.status.nodeUID) && self.status.nodeUID == oldSelf.status.nodeUID)'
+        - message: configUID cannot change or be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.configUID) || (has(self.status)
+            && has(self.status.configUID) && self.status.configUID == oldSelf.status.configUID)'
+        - message: beforeBootID cannot change or be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.beforeBootID) || (has(self.status)
+            && has(self.status.beforeBootID) && self.status.beforeBootID == oldSelf.status.beforeBootID)'
+        - message: oosConfirmedAt cannot change or be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.oosConfirmedAt) || (has(self.status)
+            && has(self.status.oosConfirmedAt) && self.status.oosConfirmedAt == oldSelf.status.oosConfirmedAt)'
     served: true
     storage: true
     subresources:

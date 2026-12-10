@@ -99,13 +99,37 @@ spec:
 | Field | Default | Note |
 |---|---|---|
 | `watchdogPath` | `/dev/watchdog` | |
-| `sharedStorageVolumeMode` | `Filesystem` | `Filesystem` or `Block`; immutable after creation; see §2.6 |
+| `sharedStorageVolumeMode` | `Filesystem` | `Filesystem`, `Block`, or `BlockPerNode`. The effective mode is immutable. BlockPerNode defines the API only. |
+| `ioTimeout` | `2s`, or `15s` for BlockPerNode | API definition only. The running agent continues to use `2s`. |
+| `totalOutageGracePeriod` | `60s` for BlockPerNode | Optional, `0s` through `1h`. BlockPerNode only. The effective value is immutable. |
+| `autonomousRebootRecoveryPeriod` | `5m` for BlockPerNode | Optional, positive. BlockPerNode only. The effective value is immutable. |
+| `peerCordonDelay` | `3s` | BlockPerNode only. Positive duration from CR creation. The effective value is immutable. |
+| `peerOOSDelay` | `60s` | BlockPerNode only. Positive duration from the first `Accepted=True` transition. The effective value is immutable. |
+| `bootUnitEnabled` | `false` | BlockPerNode only. Enabling requires an explicit positive timeout. |
+| `bootUnitTimeout` | None | BlockPerNode only. Positive duration. It has no effect when the unit is disabled. |
+| `watcherGroupSize` | `16` | BlockPerNode only. Integer of at least one. |
+| `watcherGroupLabels` | Empty list | BlockPerNode only. Distinct valid Node label keys, in addition to region and zone. |
 | `sbrTimeoutSeconds` | `30` | 10–300s allowed; heartbeat interval = this / 2 |
 | `maxConsecutiveFailures` | `7` | 2–32 allowed; threshold for local self-fence and peer-unhealthy detection |
 | `sbrUpdateInterval`, `peerCheckInterval` | derived: `sbrTimeoutSeconds / 6` | Not separately configurable |
 | `nodeSelector` | `node-role.kubernetes.io/worker: ""` + `kubernetes.io/os=linux` | |
 
-**Not configurable via the CR** (fixed constants in `internal/agent/constants.go`, passed as agent CLI args by the controller): `rebootMethod` (`systemctl-reboot`), `logLevel` (`debug`), `staleNodeTimeout` (`1h`), `iotimeout` (`2s`). Agent image comes from the operator's `RELATED_IMAGE_AGENT` env var, not a spec field. `watchdogTimeout` and `petIntervalMultiple` no longer exist as agent settings.
+The controller continues to pass fixed agent settings from `internal/agent/constants.go`.
+These settings include `rebootMethod` (`systemctl-reboot`), `logLevel` (`debug`), `staleNodeTimeout` (`1h`), and `iotimeout` (`2s`).
+The new `ioTimeout` API field does not change the running agent setting.
+Both peer delays are immutable. Both boot-unit fields and both watcher fields are mutable.
+Peers preserve each request's first acceptance and OOS confirmation times.
+Shared modes reject explicit values, including a false boot flag or an empty label list.
+API acceptance does not establish BlockPerNode runtime support.
+The operator obtains the agent image from `RELATED_IMAGE_AGENT`.
+`watchdogTimeout` and `petIntervalMultiple` no longer exist as agent settings.
+
+See the [storage mode and duration API](sbr-config-user-guide.md#storage-mode-and-duration-api) for bounds and update rules.
+
+The local watchdog loop also checks elapsed time since the last completed heartbeat.
+If no heartbeat completes for `maxConsecutiveFailures × heartbeatInterval`, stalled
+storage I/O reaches the self-fence decision even when it has not returned errors.
+The existing remediation-CR check and detect-only suppression still apply.
 
 The local watchdog loop also checks elapsed time since the last completed heartbeat.
 If no heartbeat completes for `maxConsecutiveFailures × heartbeatInterval`, stalled
@@ -246,6 +270,47 @@ Scrape: agent runs with `hostNetwork: true`; scrape via node IP on port 8082. Th
 | Fencing never starts | Fencing runs in agents, not the operator pod; confirm agent pods are Ready and CR name matches node name exactly |
 | `spec.nodeName` rejection | Remove this field — it does not exist in the current CRD |
 | Remediation forced complete but node still up | Timeout path; node may not have rebooted — check agent and node logs |
+
+### 5.6 Node held by the pre-kubelet cordon (`SBRRejoinPending`)
+
+*BlockPerNode mode only.* After an armed reboot, the pre-kubelet self-cordon
+unit cordons the node and publishes the `SBRRejoinPending` condition before
+kubelet starts, so no workload is scheduled onto the node before the cluster
+has finished evacuating it. The unit never releases the cordon itself —
+release belongs to whoever owns the remediation:
+
+- **A remediation CR exists**: a peer releases the cordon, the OutOfService
+  taint and the condition together when the CR's restrictions are released at
+  CR cleanup (NHC deletes the CR after its `healthyDelay`).
+- **No CR ever existed** (autonomous reboot): the local agent releases the
+  cordon and clears the condition after storage has stayed healthy for the
+  `autonomousRebootRecoveryPeriod` and a live check shows no CR and no
+  OutOfService taint.
+
+The `SBRRejoinCordonHeld` alert (see
+[Prometheus metrics](sbr-agent-prometheus-metrics.md)) fires when a re-joined
+node stays held longer than expected — a stuck CR, or an agent that cannot
+verify or perform its release.
+
+**Break-glass release** (last resort, when neither automatic path works):
+
+```bash
+# All three changes go together — a node released without clearing the
+# condition (or the reverse) is a support incident waiting to happen.
+oc uncordon <node>
+oc patch node <node> --subresource=status --type strategic \
+  -p '{"status":{"conditions":[{"type":"SBRRejoinPending","$patch":"delete"}]}}'
+oc patch node <node> --type merge \
+  -p '{"metadata":{"annotations":{"sbr.medik8s.io/rejoin-cordon":null}}}'
+```
+
+Check *why* the node was held before releasing it: the cordon exists so that
+workloads do not start on a node whose volumes may not have detached yet.
+If an active remediation CR names the node, let the peer path finish instead.
+
+Manual installation of the boot unit on any node is unsupported — the agent
+installs it (and refuses control-plane nodes), so out-of-band installs have
+no owner for their cordon.
 
 ---
 

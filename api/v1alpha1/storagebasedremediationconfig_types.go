@@ -18,10 +18,14 @@ package v1alpha1
 
 import (
 	"fmt"
+	"strings"
 	"time"
 	"unicode"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 )
@@ -37,6 +41,16 @@ const (
 	DefaultSBRTimeoutSeconds = 30
 	// DefaultMaxConsecutiveFailures is the runtime default when maxConsecutiveFailures is unset on the CR (no OpenAPI default).
 	DefaultMaxConsecutiveFailures = 7
+
+	DefaultPeerCordonDelay  time.Duration = 3 * time.Second
+	DefaultPeerOOSDelay     time.Duration = 60 * time.Second
+	DefaultBootUnitEnabled                = false
+	DefaultWatcherGroupSize int32         = 16
+
+	DefaultIOTimeout                      time.Duration = 2 * time.Second
+	DefaultBlockPerNodeIOTimeout          time.Duration = 15 * time.Second
+	DefaultTotalOutageGracePeriod         time.Duration = 60 * time.Second
+	DefaultAutonomousRebootRecoveryPeriod time.Duration = 5 * time.Minute
 	// RelatedImageAgent when this env is set it contains the image of SBR agent
 	RelatedImageAgent = "RELATED_IMAGE_AGENT"
 )
@@ -51,7 +65,7 @@ const (
 	DetectOnlyModeEnabled DetectOnlyModeType = "Enabled"
 )
 
-// SharedStorageVolumeModeType specifies the volume mode for shared storage PVCs.
+// SharedStorageVolumeModeType selects the SBR storage mode, not the Kubernetes PVC volumeMode.
 type SharedStorageVolumeModeType string
 
 const (
@@ -59,6 +73,8 @@ const (
 	SharedStorageVolumeModeFilesystem SharedStorageVolumeModeType = "Filesystem"
 	// SharedStorageVolumeModeBlock uses a raw block device RWX PVC.
 	SharedStorageVolumeModeBlock SharedStorageVolumeModeType = "Block"
+	// SharedStorageVolumeModeBlockPerNode uses one RWX Block PVC per node with read-only watchers.
+	SharedStorageVolumeModeBlockPerNode SharedStorageVolumeModeType = "BlockPerNode"
 )
 
 // SBRConfigConditionType represents the type of condition for StorageBasedRemediationConfig
@@ -70,10 +86,27 @@ const (
 	// SBRConfigConditionSharedStorageReady indicates whether shared storage is properly configured
 	SBRConfigConditionSharedStorageReady SBRConfigConditionType = "SharedStorageReady"
 	// SBRConfigConditionReady indicates the overall readiness of the StorageBasedRemediationConfig
-	SBRConfigConditionReady SBRConfigConditionType = "Ready"
+	SBRConfigConditionReady                 SBRConfigConditionType = "Ready"
+	SBRConfigConditionWatcherResourcesReady SBRConfigConditionType = "WatcherResourcesReady"
 )
 
 // StorageBasedRemediationConfigSpec defines the desired state of StorageBasedRemediationConfig.
+// +kubebuilder:validation:XValidation:rule="!has(self.sharedStorageVolumeMode) || !(self.sharedStorageVolumeMode in ['Block', 'BlockPerNode']) || (has(self.sharedStorageClass) && size(self.sharedStorageClass) > 0)",message="sharedStorageClass is required for Block and BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.totalOutageGracePeriod) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="totalOutageGracePeriod requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.autonomousRebootRecoveryPeriod) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="autonomousRebootRecoveryPeriod requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.ioTimeout) || (duration(self.ioTimeout) >= duration('1s') && duration(self.ioTimeout) <= duration('10m'))",message="ioTimeout must be between 1s and 10m"
+// +kubebuilder:validation:XValidation:rule="!has(self.totalOutageGracePeriod) || (duration(self.totalOutageGracePeriod) >= duration('0s') && duration(self.totalOutageGracePeriod) <= duration('1h'))",message="totalOutageGracePeriod must be between 0s and 1h"
+// +kubebuilder:validation:XValidation:rule="!has(self.autonomousRebootRecoveryPeriod) || duration(self.autonomousRebootRecoveryPeriod) > duration('0s')",message="autonomousRebootRecoveryPeriod must be positive"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerCordonDelay) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="peerCordonDelay requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerOOSDelay) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="peerOOSDelay requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.bootUnitEnabled) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="bootUnitEnabled requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.bootUnitTimeout) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="bootUnitTimeout requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.watcherGroupSize) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="watcherGroupSize requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.watcherGroupLabels) || (has(self.sharedStorageVolumeMode) && self.sharedStorageVolumeMode == 'BlockPerNode')",message="watcherGroupLabels requires BlockPerNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerCordonDelay) || duration(self.peerCordonDelay) > duration('0s')",message="peerCordonDelay must be positive"
+// +kubebuilder:validation:XValidation:rule="!has(self.peerOOSDelay) || duration(self.peerOOSDelay) > duration('0s')",message="peerOOSDelay must be positive"
+// +kubebuilder:validation:XValidation:rule="!has(self.bootUnitTimeout) || duration(self.bootUnitTimeout) > duration('0s')",message="bootUnitTimeout must be positive"
+// +kubebuilder:validation:XValidation:rule="!has(self.bootUnitEnabled) || !self.bootUnitEnabled || has(self.bootUnitTimeout)",message="bootUnitTimeout is required when bootUnitEnabled is true"
 type StorageBasedRemediationConfigSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -84,21 +117,65 @@ type StorageBasedRemediationConfigSpec struct {
 	// +optional
 	WatchdogPath string `json:"watchdogPath,omitempty"`
 
-	// SharedStorageClass is the name of a StorageClass to use for creating shared storage.
-	// When specified, the controller will create a PVC using this StorageClass and mount it
-	// in the agent DaemonSet for cross-node coordination, slot assignment, and shared configuration data.
-	// The StorageClass must support ReadWriteMany (RWX) access mode.
+	// SharedStorageClass names the StorageClass for SBR storage.
+	// Filesystem and Block require ReadWriteMany (RWX) storage.
+	// BlockPerNode requires one ReadWriteMany (RWX) Block claim per node with read-only watchers.
+	// BlockPerNode provisions watchers that read existing per-node probes.
 	// +optional
 	SharedStorageClass string `json:"sharedStorageClass,omitempty"`
 
-	// SharedStorageVolumeMode selects the PVC volume mode for shared storage.
-	// "Filesystem" (default) mounts a filesystem-backed RWX volume.
-	// "Block" uses a raw block device RWX volume.
-	// Requires SharedStorageClass to be set when "Block" is specified.
+	// SharedStorageVolumeMode selects the SBR storage mode.
+	// Filesystem (default) uses an RWX filesystem. Block uses an RWX raw block device.
+	// BlockPerNode defines per-node RWX Block storage with read-only watchers. It is not a Kubernetes volumeMode value.
+	// Block and BlockPerNode require sharedStorageClass.
 	// This field is immutable after creation.
-	// +kubebuilder:validation:Enum=Filesystem;Block
+	// +kubebuilder:validation:Enum=Filesystem;Block;BlockPerNode
 	// +optional
 	SharedStorageVolumeMode *SharedStorageVolumeModeType `json:"sharedStorageVolumeMode,omitempty"`
+
+	// IOTimeout limits a storage I/O operation. The API default is 15s for BlockPerNode and 2s for existing modes.
+	// The watcher reads the actual timeout from the producer Pod. Existing modes retain their current timeout path.
+	// +optional
+	IOTimeout *metav1.Duration `json:"ioTimeout,omitempty"`
+
+	// TotalOutageGracePeriod defines the BlockPerNode outage grace period, with an effective default of 60s.
+	// Zero removes the additional wait after storage and API access fail. The effective value is immutable after creation.
+	// +optional
+	TotalOutageGracePeriod *metav1.Duration `json:"totalOutageGracePeriod,omitempty"`
+
+	// AutonomousRebootRecoveryPeriod defines the BlockPerNode recovery period, with an effective default of 5m.
+	// The duration must be positive. The effective value is immutable after creation.
+	// +optional
+	AutonomousRebootRecoveryPeriod *metav1.Duration `json:"autonomousRebootRecoveryPeriod,omitempty"`
+
+	// PeerCordonDelay defines the peer delay from CR creation before cordoning and accepting an unaccepted request.
+	// +optional
+	PeerCordonDelay *metav1.Duration `json:"peerCordonDelay,omitempty"`
+
+	// PeerOOSDelay defines how long a peer waits before adding OOS taint after node has been cordoned.
+	// +optional
+	PeerOOSDelay *metav1.Duration `json:"peerOOSDelay,omitempty"`
+
+	// BootUnitEnabled enables the optional host boot service. The effective default is false.
+	// +optional
+	BootUnitEnabled *bool `json:"bootUnitEnabled,omitempty"`
+
+	// BootUnitTimeout limits the boot service delay. Enabling the service requires an explicit positive timeout.
+	// A valid timeout has no effect while the service is disabled.
+	// +optional
+	BootUnitTimeout *metav1.Duration `json:"bootUnitTimeout,omitempty"`
+
+	// WatcherGroupSize limits targets per watcher group. The effective default is 16.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	WatcherGroupSize *int32 `json:"watcherGroupSize,omitempty"`
+
+	// WatcherGroupLabels adds distinct Node label keys to the region and zone grouping keys.
+	// +listType=set
+	// +kubebuilder:validation:items:MaxLength=317
+	// +kubebuilder:validation:items:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$`
+	// +optional
+	WatcherGroupLabels []string `json:"watcherGroupLabels,omitempty"`
 
 	// NodeSelector is a selector which must be true for the SBR agent pod to fit on a node.
 	// This allows users to control which nodes the SBR agent runs on by specifying node labels.
@@ -254,6 +331,103 @@ func (s *StorageBasedRemediationConfigSpec) IsBlockMode() bool {
 	return s.GetSharedStorageVolumeMode() == SharedStorageVolumeModeBlock
 }
 
+func (s *StorageBasedRemediationConfigSpec) IsBlockPerNodeMode() bool {
+	return s.GetSharedStorageVolumeMode() == SharedStorageVolumeModeBlockPerNode
+}
+
+// IsJournalEnabled reports whether the agent keeps node-local host state (the
+// /var/lib/medik8s/state journal) for this configuration. Today only
+// BlockPerNode uses it. Extending the journal to another volume mode — or
+// wiring a future CRD field — is a change to this getter alone: the controller
+// derives the agent flag and the state-directory mount from it, and the agent
+// itself holds no volume-mode logic.
+func (s *StorageBasedRemediationConfigSpec) IsJournalEnabled() bool {
+	return s.IsBlockPerNodeMode()
+}
+
+// IsBootUnitEnabled reports whether this configuration enables the host service.
+func (s *StorageBasedRemediationConfigSpec) IsBootUnitEnabled() bool {
+	return s.IsBlockPerNodeMode() && s.GetBootUnitEnabled()
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetIOTimeout() time.Duration {
+	if s.IOTimeout != nil {
+		return s.IOTimeout.Duration
+	}
+	if s.IsBlockPerNodeMode() {
+		return DefaultBlockPerNodeIOTimeout
+	}
+	return DefaultIOTimeout
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetTotalOutageGracePeriod() time.Duration {
+	if s.TotalOutageGracePeriod != nil {
+		return s.TotalOutageGracePeriod.Duration
+	}
+	if s.IsBlockPerNodeMode() {
+		return DefaultTotalOutageGracePeriod
+	}
+	return 0
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetAutonomousRebootRecoveryPeriod() time.Duration {
+	if s.AutonomousRebootRecoveryPeriod != nil {
+		return s.AutonomousRebootRecoveryPeriod.Duration
+	}
+	if s.IsBlockPerNodeMode() {
+		return DefaultAutonomousRebootRecoveryPeriod
+	}
+	return 0
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetPeerCordonDelay() time.Duration {
+	if s.PeerCordonDelay != nil {
+		return s.PeerCordonDelay.Duration
+	}
+	if s.IsBlockPerNodeMode() {
+		return DefaultPeerCordonDelay
+	}
+	return 0
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetPeerOOSDelay() time.Duration {
+	if s.PeerOOSDelay != nil {
+		return s.PeerOOSDelay.Duration
+	}
+	if s.IsBlockPerNodeMode() {
+		return DefaultPeerOOSDelay
+	}
+	return 0
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetBootUnitEnabled() bool {
+	if s.BootUnitEnabled != nil {
+		return *s.BootUnitEnabled
+	}
+	return DefaultBootUnitEnabled
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetBootUnitTimeout() time.Duration {
+	if s.BootUnitTimeout != nil {
+		return s.BootUnitTimeout.Duration
+	}
+	return 0
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetWatcherGroupSize() int32 {
+	if s.WatcherGroupSize != nil {
+		return *s.WatcherGroupSize
+	}
+	if s.IsBlockPerNodeMode() {
+		return DefaultWatcherGroupSize
+	}
+	return 0
+}
+
+func (s *StorageBasedRemediationConfigSpec) GetWatcherGroupLabels() []string {
+	return s.WatcherGroupLabels
+}
+
 // GetNodeSelector returns the node selector with default fallback to worker nodes only
 func (s *StorageBasedRemediationConfigSpec) GetNodeSelector() map[string]string {
 	if len(s.NodeSelector) > 0 {
@@ -305,11 +479,77 @@ func (s *StorageBasedRemediationConfigSpec) ValidateAll() error {
 		return fmt.Errorf("shared storage PVC validation failed: %w", err)
 	}
 
-	// Block mode requires a StorageClass to be specified
-	if s.SharedStorageVolumeMode != nil &&
-		*s.SharedStorageVolumeMode == SharedStorageVolumeModeBlock &&
-		s.SharedStorageClass == "" {
-		return fmt.Errorf("sharedStorageClass is required when sharedStorageVolumeMode is Block")
+	switch mode := s.GetSharedStorageVolumeMode(); mode {
+	case SharedStorageVolumeModeFilesystem:
+	case SharedStorageVolumeModeBlock, SharedStorageVolumeModeBlockPerNode:
+		if s.SharedStorageClass == "" {
+			return fmt.Errorf("sharedStorageClass is required when sharedStorageVolumeMode is %s", mode)
+		}
+	default:
+		return fmt.Errorf("sharedStorageVolumeMode %q is invalid", mode)
+	}
+	if s.IOTimeout != nil && (s.IOTimeout.Duration < time.Second || s.IOTimeout.Duration > 10*time.Minute) {
+		return fmt.Errorf("ioTimeout must be between 1s and 10m")
+	}
+	if s.TotalOutageGracePeriod != nil {
+		if !s.IsBlockPerNodeMode() {
+			return fmt.Errorf("totalOutageGracePeriod requires BlockPerNode")
+		}
+		if s.TotalOutageGracePeriod.Duration < 0 || s.TotalOutageGracePeriod.Duration > time.Hour {
+			return fmt.Errorf("totalOutageGracePeriod must be between 0s and 1h")
+		}
+	}
+	if s.AutonomousRebootRecoveryPeriod != nil {
+		if !s.IsBlockPerNodeMode() {
+			return fmt.Errorf("autonomousRebootRecoveryPeriod requires BlockPerNode")
+		}
+		if s.AutonomousRebootRecoveryPeriod.Duration <= 0 {
+			return fmt.Errorf("autonomousRebootRecoveryPeriod must be positive")
+		}
+	}
+
+	for _, field := range []struct {
+		name    string
+		present bool
+	}{
+		{"peerCordonDelay", s.PeerCordonDelay != nil},
+		{"peerOOSDelay", s.PeerOOSDelay != nil},
+		{"bootUnitEnabled", s.BootUnitEnabled != nil},
+		{"bootUnitTimeout", s.BootUnitTimeout != nil},
+		{"watcherGroupSize", s.WatcherGroupSize != nil},
+		{"watcherGroupLabels", s.WatcherGroupLabels != nil},
+	} {
+		if field.present && !s.IsBlockPerNodeMode() {
+			return fmt.Errorf("%s requires BlockPerNode", field.name)
+		}
+	}
+	for _, field := range []struct {
+		name  string
+		value *metav1.Duration
+	}{
+		{"peerCordonDelay", s.PeerCordonDelay},
+		{"peerOOSDelay", s.PeerOOSDelay},
+		{"bootUnitTimeout", s.BootUnitTimeout},
+	} {
+		if field.value != nil && field.value.Duration <= 0 {
+			return fmt.Errorf("%s must be positive", field.name)
+		}
+	}
+	if s.GetBootUnitEnabled() && s.BootUnitTimeout == nil {
+		return fmt.Errorf("bootUnitTimeout is required when bootUnitEnabled is true")
+	}
+	if s.WatcherGroupSize != nil && *s.WatcherGroupSize < 1 {
+		return fmt.Errorf("watcherGroupSize must be positive")
+	}
+	keys := make(map[string]struct{}, len(s.WatcherGroupLabels))
+	for _, key := range s.WatcherGroupLabels {
+		if errors := validation.IsQualifiedName(key); len(errors) > 0 {
+			return fmt.Errorf("watcherGroupLabels key %q is invalid: %s", key, strings.Join(errors, "; "))
+		}
+		if _, exists := keys[key]; exists {
+			return fmt.Errorf("watcherGroupLabels contains duplicate key %q", key)
+		}
+		keys[key] = struct{}{}
 	}
 
 	return nil
@@ -317,13 +557,22 @@ func (s *StorageBasedRemediationConfigSpec) ValidateAll() error {
 
 // StorageValidationStatus caches the result of the storage validation checks
 type StorageValidationStatus struct {
+	// ConcurrentReadable records one remote raw read for the bound StorageClass. It does not report current storage health.
+	// +optional
+	ConcurrentReadable *bool `json:"concurrentReadable,omitempty"`
+	// StorageClassName identifies the class used for remote read validation.
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
+	// StorageClassUID identifies the class object used for remote read validation.
+	// +optional
+	StorageClassUID types.UID `json:"storageClassUID,omitempty"`
 	// ConcurrentWriteable records whether every node was confirmed able to write to the real
 	// disk at the same time. nil means not checked yet.
 	// +optional
 	ConcurrentWriteable *bool `json:"concurrentWriteable,omitempty"`
 
-	// ProbedNodeCount is the node count when ConcurrentWriteable was last confirmed. If the node
-	// count grows past this, the check must run again.
+	// ProbedNodeCount is one after successful BlockPerNode read validation. In shared modes, it
+	// records the confirmed writer count. More shared writers require another write check.
 	// +optional
 	ProbedNodeCount int32 `json:"probedNodeCount,omitempty"`
 
@@ -352,6 +601,48 @@ type StorageBasedRemediationConfigStatus struct {
 	// check and the concurrent write check).
 	// +optional
 	StorageValidation *StorageValidationStatus `json:"storageValidation,omitempty"`
+	// Retirement preserves release and process checks recorded by earlier per-node controllers.
+	// +optional
+	Retirement *RetirementStatus `json:"retirement,omitempty"`
+}
+
+type RetirementStatus struct {
+	// +kubebuilder:validation:Enum=Retiring;Shutdown;Released
+	Phase             string                    `json:"phase"`
+	InventoryComplete bool                      `json:"inventoryComplete"`
+	ReleaseChecks     []RetirementReleaseCheck  `json:"releaseChecks,omitempty"`
+	ShutdownChecks    []RetirementShutdownCheck `json:"shutdownChecks,omitempty"`
+	// +kubebuilder:validation:MaxItems=64
+	OutstandingChecks []string `json:"outstandingChecks,omitempty"`
+}
+
+type RetirementReleaseCheck struct {
+	NodeName            string `json:"nodeName"`
+	NodeUID             string `json:"nodeUID"`
+	OwnershipGeneration string `json:"ownershipGeneration"`
+	Completed           bool   `json:"completed"`
+}
+
+type RetirementShutdownCheck struct {
+	PodNamespace  string `json:"podNamespace"`
+	PodName       string `json:"podName"`
+	PodUID        string `json:"podUID"`
+	NodeUID       string `json:"nodeUID"`
+	ContainerName string `json:"containerName"`
+	ContainerID   string `json:"containerID"`
+	// DisarmRequired is absent until executor integration establishes the requirement.
+	// +optional
+	DisarmRequired *bool `json:"disarmRequired,omitempty"`
+	// +optional
+	TerminationEvidence *RetirementTerminationEvidence `json:"terminationEvidence,omitempty"`
+	DisarmConfirmed     bool                           `json:"disarmConfirmed"`
+}
+
+type RetirementTerminationEvidence struct {
+	PodUID                string                          `json:"podUID"`
+	ContainerID           string                          `json:"containerID"`
+	SourceResourceVersion string                          `json:"sourceResourceVersion"`
+	State                 corev1.ContainerStateTerminated `json:"state"`
 }
 
 // +kubebuilder:object:root=true

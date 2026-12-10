@@ -2,6 +2,13 @@
 
 ## Overview
 
+When you use `BlockPerNode`, use exactly one `StorageBasedRemediationConfig` in the cluster.
+The controller deploys read-only watchers using the `sbr-watcher` service account.
+Each target needs an assigned agent Pod with a bound probe claim.
+The watcher needs no agent registration or saved storage report.
+Until the assignment and probe are available, the watcher preserves the Node storage condition.
+The shared-mode service account descriptions below apply to Filesystem and shared Block configurations.
+
 StorageBasedRemediationConfig is a **namespaced** Kubernetes custom resource that configures the Storage-Based Remediation (SBR) operator for high-availability clustering with automatic node remediation. The SBR operator provides watchdog-based fencing to ensure cluster integrity by automatically rebooting unresponsive nodes.
 
 ## Key Features
@@ -149,10 +156,150 @@ oc get pods -n openshift-operators | grep -E 'storage-based-remediation|sbr'
 - **Default**: None (shared storage disabled)
 - **Description**: StorageClass name for automatic shared storage provisioning
 - **Requirements**:
-  - StorageClass must support ReadWriteMany (RWX) access mode
-  - Storage backend must support POSIX file locking for coordination
+  - Filesystem and Block require ReadWriteMany (RWX) access mode.
+  - BlockPerNode defines one ReadWriteMany (RWX) Block claim per node with read-only watchers.
+  - Filesystem storage must support POSIX file locking for coordination.
+  - Raw Block storage must support direct I/O from participating nodes.
 - **Examples**: `"efs-sc"`, `"nfs-client"`, `"cephfs"`, `"glusterfs"`
-- **Behavior**: When specified, the controller automatically creates a PVC using this StorageClass and mounts it at `/dev/sbr` in each agent pod
+- **Behavior**: Implemented shared modes create a shared PVC from this StorageClass and provide it to the agents.
+  BlockPerNode agents use one claim per node. Assigned watchers mount those claims in read-only mode.
+
+#### Storage mode and duration API
+
+In BlockPerNode, the controller checks the selected StorageClass during initial setup.
+The class must exist and use a dynamic provisioner.
+The controller logs a warning for Immediate binding with nonempty `allowedTopologies` and accepts that combination.
+The controller reuses successful setup for the same class and checks again when the class identity changes.
+If the API cannot read the class, the controller logs the error and can continue with the saved setup result.
+If the API confirms that the class is absent, the controller waits before it creates agents or assigns probes to new nodes.
+It can still restrict the existing agent DaemonSet to the retained nodes during retirement.
+These checks do not establish backend capabilities.
+
+`StorageBasedRemediationConfig.spec.sharedStorageVolumeMode` accepts `Filesystem`, `Block`, and `BlockPerNode`.
+Omission selects Filesystem. Block and BlockPerNode require a nonempty `spec.sharedStorageClass`.
+BlockPerNode is an SBR mode. Its Kubernetes claims use `spec.volumeMode: Block`.
+
+The controller records each probe in `Node.metadata.annotations["sbr.medik8s.io/heartbeat-assignment"]`.
+The record identifies the Node, configuration, agent Pod, and claim by their Kubernetes UIDs.
+It includes the current watcher Pod UID when one eligible watcher is ready.
+The controller changes the assignment generation when it replaces the writer, claim, or watcher.
+The group label is `sbr.medik8s.io/heartbeat-group`. If the configuration uses that label as input, the controller preserves its value.
+The assignment gives the watcher permission to publish for that Node and probe.
+Each heartbeat contains a boot ID, a process incarnation, and submitted and completed sequence numbers.
+The process incarnation identifies one agent process.
+After each relevant Node change, the watcher waits more than one second before it starts a baseline read.
+Supported storage must make acknowledged durable writes visible within this interval.
+The first valid, on-time heartbeat starts the baseline and expiry interval, including when its completed number is zero.
+A saved agent or watcher report is optional.
+
+The first accepted heartbeat from another process discards the previous process's readings and pending reports.
+The new heartbeat starts a fresh baseline without an additional visibility wait.
+A change to either the boot ID or process incarnation identifies another process.
+A late heartbeat cannot change the accepted process or start its baseline.
+An assignment generation change also discards earlier readings.
+The same watcher can publish after fresh visibility, a baseline, and qualifying readings if it remains assigned.
+
+Valid reads without completed progress through the full expiry interval can report `HeartbeatTimeout`.
+Only an increase in completed sequence restarts that interval.
+New timestamps and submitted numbers do not restart it.
+Recovery requires three separate valid reads that increase the completed number after the baseline.
+Repeated values earn no increase, and one jump earns only one increase.
+Read errors, invalid data, late results, skipped polls, excessive gaps, and decreasing completed numbers discard the earlier readings.
+
+The watcher also retains the existing blocked-read failure path.
+After an accepted heartbeat, consecutive missed read deadlines can report `ProbeReadTimeout` at the configured failure threshold.
+The first deadline is the smaller of the probe interval and I/O timeout.
+A pending read counts one further miss per probe interval.
+The watcher requires current assignment, synchronized Node state, valid ordering, and current evidence before publication.
+Timeouts before the first accepted heartbeat cannot report failure.
+
+Watcher publication writes the storage condition and `sbr.medik8s.io/storage-order` together in one conditional Node status patch.
+The ordering record holds independent failure and completion producers and sequence numbers, plus the failure revision.
+Saved numbers limit publication and retries only, and only when the proposed producer matches the saved producer.
+They do not reject valid baseline or progress readings.
+Failure uses the submitted number. Recovery uses the completed number.
+Recovery must exceed a saved failure number from the same producer.
+A different producer can publish qualifying evidence with lower numbers.
+
+The watcher reads `sbr.medik8s.io/agent-storage-observation` to detect a newer local decision.
+It preserves that annotation exactly, including its absence.
+A new agent revision discards earlier watcher readings even when the storage condition remains `True`.
+A same-status watcher patch preserves the complete existing condition.
+The annotation's age does not establish whether the agent can reach the API.
+
+| JSON field under `spec` | Effective default | Valid values | Applicable modes |
+| --- | --- | --- | --- |
+| `ioTimeout` | BlockPerNode: `15s`. Shared modes: `2s`. | `1s` through `10m`, inclusive | All |
+| `totalOutageGracePeriod` | `60s` | `0s` through `1h`, inclusive | BlockPerNode |
+| `autonomousRebootRecoveryPeriod` | `5m` | Positive duration | BlockPerNode |
+| `peerCordonDelay` | `3s` | Positive duration, with no additional upper limit | BlockPerNode |
+| `peerOOSDelay` | `60s` | Positive duration, with no additional upper limit | BlockPerNode |
+| `bootUnitEnabled` | `false` | Boolean | BlockPerNode |
+| `bootUnitTimeout` | None | Positive duration. Required when the boot unit is enabled. | BlockPerNode |
+| `watcherGroupSize` | `16` | Integer of at least one | BlockPerNode |
+| `watcherGroupLabels` | Empty list | Distinct valid Kubernetes label keys | BlockPerNode |
+
+All fields in this table are optional. The API server does not store their effective defaults.
+The configuration getters read `spec` and return effective values without changing the object in process memory.
+Omitted BlockPerNode-only durations return zero in shared modes. Admission rejects explicit BlockPerNode-only values in shared modes.
+This rule includes `spec.bootUnitEnabled: false` and `spec.watcherGroupLabels: []`.
+Explicit `spec.totalOutageGracePeriod: 0s` removes only the additional wait after storage and API access fail.
+
+In BlockPerNode, `spec.ioTimeout` defines the deadline for the complete probe, including retries.
+Shared modes retain their existing per-operation timeout meaning.
+`spec.sbrTimeoutSeconds` retains its default of 30 and range of 10 through 300.
+The BlockPerNode evaluation and probe interval is one sixth of this timeout, with a minimum of one second.
+The default interval is five seconds.
+`spec.maxConsecutiveFailures` counts failed local evaluations in BlockPerNode. Its default remains seven and its range remains two through 32.
+
+A peer reads `spec.peerCordonDelay` from the configuration identified by the request's `status.configUID`.
+The peer measures this delay from the request's `metadata.creationTimestamp` before cordoning and accepting an unaccepted request.
+The peer measures `spec.peerOOSDelay` from `status.conditions[type=Accepted].lastTransitionTime` before applying OutOfService.
+These are separate delays. Neither delay defines the boot service timeout.
+
+The configuration webhook compares effective modes and parsed durations on updates.
+Omission and explicit Filesystem can replace each other.
+The webhook rejects changes to the effective mode, outage grace, recovery period, and both peer delays.
+Omission and an explicit effective default can replace each other.
+Equivalent strings, such as `60s` and `1m`, have the same duration.
+The webhook rejects removal of a nondefault immutable duration. It accepts valid `spec.ioTimeout` changes.
+
+Both boot-unit fields and both watcher fields are mutable.
+A disabled boot unit accepts a positive `spec.bootUnitTimeout`. The timeout has no effect while the unit is disabled.
+The host service uses its timeout to limit the delay before kubelet starts.
+Admission rejects zero and negative boot timeouts, including when the unit is disabled.
+Watcher groups use region and zone separately from custom label keys.
+Admission checks key syntax and duplicates. It does not require these labels on selected Nodes.
+The exact 253-character key-prefix limit and effective-value immutability require the installed and enabled configuration webhook.
+Runtime consumers must handle missing labels and apply mutable settings. API acceptance does not confirm that a host received a setting.
+
+An API example with the boot unit disabled follows. The StorageClass must support RWX Block claims.
+These settings do not provide a working BlockPerNode deployment.
+
+```yaml
+spec:
+  sharedStorageClass: rwx-block-storage
+  sharedStorageVolumeMode: BlockPerNode
+  peerCordonDelay: 3s
+  peerOOSDelay: 60s
+  bootUnitEnabled: false
+  watcherGroupSize: 16
+  watcherGroupLabels:
+    - example.com/rack
+```
+
+For an enabled example, set both boot-unit fields:
+
+```yaml
+spec:
+  bootUnitEnabled: true
+  bootUnitTimeout: 2m
+```
+
+The two-minute timeout is an example. The API has no boot timeout default.
+The BlockPerNode detect-only contract continues monitoring while it holds new remediation actions.
+A target completes a reboot that it already chose.
+The shared Filesystem and Block modes retain their existing behavior.
 
 #### `nodeSelector` (map[string]string, optional)
 - **Default**: Worker nodes only (`node-role.kubernetes.io/worker: ""`)
@@ -202,6 +349,40 @@ The operator reports status via a standard Kubernetes `conditions` array. Inspec
 ```bash
 kubectl get storagebasedremediationconfig <name> -n <namespace> -o yaml
 ```
+
+
+For BlockPerNode, `status.storageValidation.concurrentReadable` records one successful remote raw read for the selected StorageClass in this cluster.
+One watcher on another Node can establish this result with one probe.
+The optional `storageClassName` and `storageClassUID` fields bind the result to that class object.
+An absent Boolean means that the controller has no accepted result for the bound class.
+A false Boolean records a verified failed attempt before success.
+A failed attempt does not establish that the backend cannot support BlockPerNode.
+
+The controller retains true across watcher replacement, assignment changes, later failures, outages, and controller restart.
+A configuration generation change or a larger Node selection does not require another read.
+A known class name change or class UID change clears the earlier result.
+If you recreate the StorageClass with the same name, SBR updates any old UID in the agent DaemonSet's probe claim template.
+Kubernetes then replaces the agent Pods in a rolling update and creates new probe claims.
+A failed lookup for the same class name preserves the historical result.
+The controller logs current StorageClass lookup errors.
+An unbound legacy Boolean cannot certify a class.
+
+After success, `probedNodeCount` equals one.
+`lastProbeTime` records the accepted attempt completion time.
+Ordinary Pod Ready, PVC binding, and agent health cannot establish raw read success.
+A completed raw read can qualify even if heartbeat decoding then fails.
+The result does not report current heartbeat health, representative workload storage, or backend qualification.
+It grants no runtime permission and requires no storage qualification gate.
+
+The watcher publishes a complete raw read through `SBRStorageReadValidated` on its own Pod.
+The watcher checks the Pod UID before it writes the condition.
+The configuration controller grants the watcher permission to get Pods and patch Pod status in the configuration namespace.
+The condition does not change operational Pod Ready.
+Use matching operator and watcher images to publish and consume the result.
+
+Use the operator logs to diagnose StorageClass errors, probe claim failures, and device attachment.
+When the controller cannot confirm attachment, it logs matching volume failure Events for the current agent Pod.
+Use `SBRStorageUnhealthy` on the target Nodes to check current storage health.
 
 #### Condition Types
 
@@ -745,6 +926,48 @@ processes it.
 ---
 
 ## API Reference
+
+### Remediation status API
+
+`StorageBasedRemediation.spec` remains empty.
+The four BlockPerNode status fields are optional. Shared-mode requests do not require them.
+The API defines the following writer contract for later BlockPerNode controllers.
+
+| JSON field | Type | Writer and value |
+| --- | --- | --- |
+| `status.nodeUID` | string | The first reconciler writes the live target Node UID. Both reconcilers preserve it. |
+| `status.configUID` | string | The first reconciler writes the applicable configuration UID. Both reconcilers preserve it. |
+| `status.beforeBootID` | string | Only the target writes the original kernel boot ID. Every peer preserves it. |
+| `status.oosConfirmedAt` | timestamp | A peer writes the first recorded confirmation of this request's exact OutOfService taint. Later peers preserve it. |
+
+The three identity strings reject explicit empty values. They have no UUID format requirement.
+The CRD rejects replacement or removal after assignment for all four fields.
+Root CEL rules, which are schema expressions, also reject removal of the complete `status` object after assignment.
+The CRD applies these rules without a remediation webhook.
+
+| Type in `status.conditions` | Value | BlockPerNode reason and writer |
+| --- | --- | --- |
+| `Accepted` | `True` | The target writes `TargetConfirmedCordon` after confirming `Node.spec.unschedulable=true`. A peer writes `PeerConfirmedCordon` after confirming the request's `NoSchedule` taint. |
+| `FencingSucceeded` | `True` | The peer writes `OutOfServiceWaitCompleted`. |
+| `Succeeded` | `True` | The peer writes `OutOfServiceWaitCompleted`. |
+| `Ready` | `True` | The peer writes `OutOfServiceWaitCompleted`. |
+| `Processing` | `False` | The peer writes `OutOfServiceWaitCompleted`. |
+| `FencingInProgress` | `False` | The peer writes `OutOfServiceWaitCompleted`. |
+
+The peer cordon uses `Node.spec.taints` with `sbr.medik8s.io/peer-cordon=<CR UID>:NoSchedule`.
+The target and peers must preserve the first `Accepted=True` reason and `lastTransitionTime`.
+The generic condition helper retains its shared-mode behavior. BlockPerNode consumers must explicitly preserve an existing accepted condition.
+
+Peers measure the five-minute OutOfService wait from `status.oosConfirmedAt`.
+After the full wait, a peer checks the active request, original Node UID, and exact taint.
+It writes all five terminal conditions in one status update.
+These values report policy completion. They do not prove a reboot, workload removal, or volume detach.
+`LeadershipAcquired` retains its shared-mode meaning. It does not identify BlockPerNode acceptance or authorize a reboot.
+
+This API update does not implement these runtime actions or convert earlier BlockPerNode objects.
+Retire earlier feature objects with their matching implementation before installing this schema.
+The API server prunes removed fields unless the request requires strict field validation.
+The host journal retains its separate original boot ID. This API change does not change the journal at `/var/lib/medik8s/state/sbr.json`.
 
 For complete API documentation, see:
 - [StorageBasedRemediationConfig API Types](../api/v1alpha1/storagebasedremediationconfig_types.go)

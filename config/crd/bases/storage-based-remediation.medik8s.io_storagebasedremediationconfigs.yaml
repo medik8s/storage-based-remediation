@@ -41,6 +41,20 @@ spec:
             description: StorageBasedRemediationConfigSpec defines the desired state
               of StorageBasedRemediationConfig.
             properties:
+              autonomousRebootRecoveryPeriod:
+                description: |-
+                  AutonomousRebootRecoveryPeriod defines the BlockPerNode recovery period, with an effective default of 5m.
+                  The duration must be positive. The effective value is immutable after creation.
+                type: string
+              bootUnitEnabled:
+                description: BootUnitEnabled enables the optional host boot service.
+                  The effective default is false.
+                type: boolean
+              bootUnitTimeout:
+                description: |-
+                  BootUnitTimeout limits the boot service delay. Enabling the service requires an explicit positive timeout.
+                  A valid timeout has no effect while the service is disabled.
+                type: string
               detectOnlyMode:
                 description: |-
                   DetectOnlyMode when set to Enabled disables all remediation: the agent disarms the watchdog (no reboot)
@@ -49,6 +63,11 @@ spec:
                 enum:
                 - Disabled
                 - Enabled
+                type: string
+              ioTimeout:
+                description: |-
+                  IOTimeout limits a storage I/O operation. The API default is 15s for BlockPerNode and 2s for existing modes.
+                  The watcher reads the actual timeout from the producer Pod. Existing modes retain their current timeout path.
                 type: string
               maxConsecutiveFailures:
                 description: |-
@@ -72,6 +91,14 @@ spec:
                   If not specified, defaults to worker nodes only (node-role.kubernetes.io/worker: "").
                   The selector is merged with the default requirement for kubernetes.io/os=linux.
                 type: object
+              peerCordonDelay:
+                description: PeerCordonDelay defines the peer delay from CR creation
+                  before cordoning and accepting an unaccepted request.
+                type: string
+              peerOOSDelay:
+                description: PeerOOSDelay defines how long a peer waits before adding
+                  OOS taint after node has been cordoned.
+                type: string
               sbrTimeoutSeconds:
                 description: |-
                   SBRTimeoutSeconds configures the base timing for failure detection.
@@ -87,21 +114,27 @@ spec:
                 type: integer
               sharedStorageClass:
                 description: |-
-                  SharedStorageClass is the name of a StorageClass to use for creating shared storage.
-                  When specified, the controller will create a PVC using this StorageClass and mount it
-                  in the agent DaemonSet for cross-node coordination, slot assignment, and shared configuration data.
-                  The StorageClass must support ReadWriteMany (RWX) access mode.
+                  SharedStorageClass names the StorageClass for SBR storage.
+                  Filesystem and Block require ReadWriteMany (RWX) storage.
+                  BlockPerNode requires one ReadWriteMany (RWX) Block claim per node with read-only watchers.
+                  BlockPerNode provisions watchers that read existing per-node probes.
                 type: string
               sharedStorageVolumeMode:
                 description: |-
-                  SharedStorageVolumeMode selects the PVC volume mode for shared storage.
-                  "Filesystem" (default) mounts a filesystem-backed RWX volume.
-                  "Block" uses a raw block device RWX volume.
-                  Requires SharedStorageClass to be set when "Block" is specified.
+                  SharedStorageVolumeMode selects the SBR storage mode.
+                  Filesystem (default) uses an RWX filesystem. Block uses an RWX raw block device.
+                  BlockPerNode defines per-node RWX Block storage with read-only watchers. It is not a Kubernetes volumeMode value.
+                  Block and BlockPerNode require sharedStorageClass.
                   This field is immutable after creation.
                 enum:
                 - Filesystem
                 - Block
+                - BlockPerNode
+                type: string
+              totalOutageGracePeriod:
+                description: |-
+                  TotalOutageGracePeriod defines the BlockPerNode outage grace period, with an effective default of 60s.
+                  Zero removes the additional wait after storage and API access fail. The effective value is immutable after creation.
                 type: string
               watchdogPath:
                 default: /dev/watchdog
@@ -109,7 +142,70 @@ spec:
                   WatchdogPath is the path to the watchdog device on the host
                   If not specified, defaults to "/dev/watchdog"
                 type: string
+              watcherGroupLabels:
+                description: WatcherGroupLabels adds distinct Node label keys to the
+                  region and zone grouping keys.
+                items:
+                  maxLength: 317
+                  pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              watcherGroupSize:
+                description: WatcherGroupSize limits targets per watcher group. The
+                  effective default is 16.
+                format: int32
+                minimum: 1
+                type: integer
             type: object
+            x-kubernetes-validations:
+            - message: sharedStorageClass is required for Block and BlockPerNode
+              rule: '!has(self.sharedStorageVolumeMode) || !(self.sharedStorageVolumeMode
+                in [''Block'', ''BlockPerNode'']) || (has(self.sharedStorageClass)
+                && size(self.sharedStorageClass) > 0)'
+            - message: totalOutageGracePeriod requires BlockPerNode
+              rule: '!has(self.totalOutageGracePeriod) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: autonomousRebootRecoveryPeriod requires BlockPerNode
+              rule: '!has(self.autonomousRebootRecoveryPeriod) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: ioTimeout must be between 1s and 10m
+              rule: '!has(self.ioTimeout) || (duration(self.ioTimeout) >= duration(''1s'')
+                && duration(self.ioTimeout) <= duration(''10m''))'
+            - message: totalOutageGracePeriod must be between 0s and 1h
+              rule: '!has(self.totalOutageGracePeriod) || (duration(self.totalOutageGracePeriod)
+                >= duration(''0s'') && duration(self.totalOutageGracePeriod) <= duration(''1h''))'
+            - message: autonomousRebootRecoveryPeriod must be positive
+              rule: '!has(self.autonomousRebootRecoveryPeriod) || duration(self.autonomousRebootRecoveryPeriod)
+                > duration(''0s'')'
+            - message: peerCordonDelay requires BlockPerNode
+              rule: '!has(self.peerCordonDelay) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: peerOOSDelay requires BlockPerNode
+              rule: '!has(self.peerOOSDelay) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: bootUnitEnabled requires BlockPerNode
+              rule: '!has(self.bootUnitEnabled) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: bootUnitTimeout requires BlockPerNode
+              rule: '!has(self.bootUnitTimeout) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: watcherGroupSize requires BlockPerNode
+              rule: '!has(self.watcherGroupSize) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: watcherGroupLabels requires BlockPerNode
+              rule: '!has(self.watcherGroupLabels) || (has(self.sharedStorageVolumeMode)
+                && self.sharedStorageVolumeMode == ''BlockPerNode'')'
+            - message: peerCordonDelay must be positive
+              rule: '!has(self.peerCordonDelay) || duration(self.peerCordonDelay)
+                > duration(''0s'')'
+            - message: peerOOSDelay must be positive
+              rule: '!has(self.peerOOSDelay) || duration(self.peerOOSDelay) > duration(''0s'')'
+            - message: bootUnitTimeout must be positive
+              rule: '!has(self.bootUnitTimeout) || duration(self.bootUnitTimeout)
+                > duration(''0s'')'
+            - message: bootUnitTimeout is required when bootUnitEnabled is true
+              rule: '!has(self.bootUnitEnabled) || !self.bootUnitEnabled || has(self.bootUnitTimeout)'
           status:
             description: StorageBasedRemediationConfigStatus defines the observed
               state of StorageBasedRemediationConfig.
@@ -175,11 +271,136 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              retirement:
+                description: Retirement preserves release and process checks recorded
+                  by earlier per-node controllers.
+                properties:
+                  inventoryComplete:
+                    type: boolean
+                  outstandingChecks:
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                  phase:
+                    enum:
+                    - Retiring
+                    - Shutdown
+                    - Released
+                    type: string
+                  releaseChecks:
+                    items:
+                      properties:
+                        completed:
+                          type: boolean
+                        nodeName:
+                          type: string
+                        nodeUID:
+                          type: string
+                        ownershipGeneration:
+                          type: string
+                      required:
+                      - completed
+                      - nodeName
+                      - nodeUID
+                      - ownershipGeneration
+                      type: object
+                    type: array
+                  shutdownChecks:
+                    items:
+                      properties:
+                        containerID:
+                          type: string
+                        containerName:
+                          type: string
+                        disarmConfirmed:
+                          type: boolean
+                        disarmRequired:
+                          description: DisarmRequired is absent until executor integration
+                            establishes the requirement.
+                          type: boolean
+                        nodeUID:
+                          type: string
+                        podName:
+                          type: string
+                        podNamespace:
+                          type: string
+                        podUID:
+                          type: string
+                        terminationEvidence:
+                          properties:
+                            containerID:
+                              type: string
+                            podUID:
+                              type: string
+                            sourceResourceVersion:
+                              type: string
+                            state:
+                              description: ContainerStateTerminated is a terminated
+                                state of a container.
+                              properties:
+                                containerID:
+                                  description: Container's ID in the format '<type>://<container_id>'
+                                  type: string
+                                exitCode:
+                                  description: Exit status from the last termination
+                                    of the container
+                                  format: int32
+                                  type: integer
+                                finishedAt:
+                                  description: Time at which the container last terminated
+                                  format: date-time
+                                  type: string
+                                message:
+                                  description: Message regarding the last termination
+                                    of the container
+                                  type: string
+                                reason:
+                                  description: (brief) reason from the last termination
+                                    of the container
+                                  type: string
+                                signal:
+                                  description: Signal from the last termination of
+                                    the container
+                                  format: int32
+                                  type: integer
+                                startedAt:
+                                  description: Time at which previous execution of
+                                    the container started
+                                  format: date-time
+                                  type: string
+                              required:
+                              - exitCode
+                              type: object
+                          required:
+                          - containerID
+                          - podUID
+                          - sourceResourceVersion
+                          - state
+                          type: object
+                      required:
+                      - containerID
+                      - containerName
+                      - disarmConfirmed
+                      - nodeUID
+                      - podName
+                      - podNamespace
+                      - podUID
+                      type: object
+                    type: array
+                required:
+                - inventoryComplete
+                - phase
+                type: object
               storageValidation:
                 description: |-
                   StorageValidation caches the result of the storage validation checks (StorageClass RWX
                   check and the concurrent write check).
                 properties:
+                  concurrentReadable:
+                    description: ConcurrentReadable records one remote raw read for
+                      the bound StorageClass. It does not report current storage health.
+                    type: boolean
                   concurrentWriteable:
                     description: |-
                       ConcurrentWriteable records whether every node was confirmed able to write to the real
@@ -195,10 +416,18 @@ spec:
                     type: string
                   probedNodeCount:
                     description: |-
-                      ProbedNodeCount is the node count when ConcurrentWriteable was last confirmed. If the node
-                      count grows past this, the check must run again.
+                      ProbedNodeCount is one after successful BlockPerNode read validation. In shared modes, it
+                      records the confirmed writer count. More shared writers require another write check.
                     format: int32
                     type: integer
+                  storageClassName:
+                    description: StorageClassName identifies the class used for remote
+                      read validation.
+                    type: string
+                  storageClassUID:
+                    description: StorageClassUID identifies the class object used
+                      for remote read validation.
+                    type: string
                 type: object
             type: object
         type: object

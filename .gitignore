@@ -49,6 +49,7 @@ cluster/
 .cursorrules
 cspell.json
 .codex/
+graphify-out/
 
 # Generated manifests and test-specific configurations
 dist/
@@ -58,3 +59,4 @@ deploy/sbr-agent-daemonset-*.yaml
 catalog/
 catalog.Dockerfile
 .DS_Store
+AGENTS.override.md

@@ -154,7 +154,17 @@ spec:
 | Field | Default | Description |
 | ----- | ------- | ----------- |
 | `watchdogPath` | `/dev/watchdog` | Watchdog device path on nodes |
-| `sharedStorageClass` | None | StorageClass for shared storage coordination (RWX required); mounted at `/dev/sbr` |
+| `sharedStorageClass` | None | StorageClass for SBR storage. Block and BlockPerNode require a nonempty name. |
+| `sharedStorageVolumeMode` | `Filesystem` | SBR mode: Filesystem, Block, or BlockPerNode. The effective mode is immutable. |
+| `ioTimeout` | `2s`, or `15s` for BlockPerNode | Optional duration from `1s` through `10m`. API definition only. |
+| `totalOutageGracePeriod` | `60s` for BlockPerNode | Optional duration from `0s` through `1h`. BlockPerNode only. The effective value is immutable. |
+| `autonomousRebootRecoveryPeriod` | `5m` for BlockPerNode | Optional positive duration. BlockPerNode only. The effective value is immutable. |
+| `peerCordonDelay` | `3s` | BlockPerNode only. Positive duration from CR creation. The effective value is immutable. |
+| `peerOOSDelay` | `60s` | BlockPerNode only. Positive duration from the first `Accepted=True` transition. The effective value is immutable. |
+| `bootUnitEnabled` | `false` | BlockPerNode only. Enabling requires an explicit positive timeout. |
+| `bootUnitTimeout` | None | BlockPerNode only. Positive duration. It has no effect when the unit is disabled. |
+| `watcherGroupSize` | `16` | BlockPerNode only. Integer of at least one. |
+| `watcherGroupLabels` | Empty list | BlockPerNode only. Distinct valid Node label keys, in addition to region and zone. |
 | `nodeSelector` | Worker nodes | Label selector restricting which nodes run the agent |
 | `sbrTimeoutSeconds` | `30` | SBR detection timeout in seconds (10–300) |
 | `maxConsecutiveFailures` | `7` | Consecutive watchdog, SBR-device, local-heartbeat, or peer-heartbeat failures (2–32); also sets the local heartbeat progress deadline to this many heartbeat intervals |
@@ -162,6 +172,18 @@ spec:
 
 **Note**: The namespace is set via `metadata.namespace`. The agent image is managed automatically
 by the operator — do not set `spec.image` (the field does not exist in the CRD).
+
+BlockPerNode defines one RWX Block claim per node with read-only watchers. Its Kubernetes claims use `volumeMode: Block`.
+Filesystem and shared Block continue to require RWX storage.
+The controller puts the BlockPerNode probe and its effective `ioTimeout` in the agent Pod template.
+The per-node heartbeat writer is separate work.
+The API server does not store defaults for the new duration fields.
+Omitted BlockPerNode-only durations return zero in existing modes. Explicit values remain invalid in those modes.
+See the [API contract](sbr-config-user-guide.md#storage-mode-and-duration-api) for update rules and remediation status fields.
+Both peer delays are immutable. Both boot-unit fields and both watcher fields are mutable.
+Peers preserve each request's first acceptance and OOS confirmation times.
+Shared modes reject explicit values, including a false boot flag or an empty label list.
+API acceptance does not establish BlockPerNode runtime support.
 
 ---
 

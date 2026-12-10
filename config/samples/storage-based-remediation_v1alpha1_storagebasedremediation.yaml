@@ -8,3 +8,21 @@ metadata:
   name: worker-1
   namespace: default
 spec: {}
+
+# API contract example only. BlockPerNode controllers require separate implementation.
+# The first reconciler writes both UIDs. Only the target writes beforeBootID.
+# A peer writes the first OOS confirmation time. All writers preserve saved values.
+# status:
+#   nodeUID: "node-uid"
+#   configUID: "config-uid"
+#   beforeBootID: "original-boot-id"
+#   oosConfirmedAt: "2026-11-06T12:01:00Z"
+#   conditions:
+#     - type: Accepted
+#       status: "True"
+#       reason: TargetConfirmedCordon
+#       message: "The target confirmed Node.spec.unschedulable=true."
+#       lastTransitionTime: "2026-11-06T12:00:00Z"
+# A peer uses PeerConfirmedCordon after confirming the request's NoSchedule taint.
+# All consumers preserve the first Accepted reason and lastTransitionTime.
+# Policy success does not prove reboot, workload removal, or volume detach.

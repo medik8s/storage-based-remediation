@@ -7,7 +7,10 @@ resources:
 # SBR Agent RBAC - minimal permissions for agent operations
 - sbr_agent_service_account.yaml
 - sbr_agent_generated_role.yaml
+- sbr_watcher_generated_role.yaml
+- sbr_watcher_read_receipt_role.yaml
 - sbr_agent_role_binding.yaml
+- sbr_agent_privileged_scc_role.yaml
 
 # Required permissions for NHC
 - external_remediation_clusterrole.yaml
@@ -50,4 +53,3 @@ resources:
 - storagebasedremediationconfig_admin_role.yaml
 - storagebasedremediationconfig_editor_role.yaml
 - storagebasedremediationconfig_viewer_role.yaml
-

@@ -4,9 +4,12 @@ The SBR Operator includes a ValidatingAdmissionWebhook that performs validation 
 
 ## Features
 
-### Node Selector Overlap Prevention
+### Planned Node Selector Overlap Prevention
 
-The webhook prevents multiple StorageBasedRemediationConfigs from having overlapping node selectors, which could cause conflicts in slot assignment and SBD device management.
+Configuration overlap checks remain separate work. This API update does not implement them.
+The following examples describe proposed checks. The installed webhook does not enforce these overlap checks.
+The complete design requires checks across namespaces, with effective worker selectors and the Linux restriction.
+It also requires controller checks after concurrent creates and Node label changes.
 
 #### Why This Validation Is Important
 
@@ -18,28 +21,28 @@ In SBD (STONITH Block Device) coordination, each node must be assigned a unique 
 
 #### Validation Logic
 
-The webhook considers two node selectors as overlapping if they could potentially select the same set of nodes:
+The proposed checks must compare the effective node selections. These examples alone do not define that algorithm:
 
-1. **Empty selectors**: If either selector is empty (matches all nodes), there's overlap
+1. **Empty selectors**: An omitted or empty selector uses the effective worker selector.
 2. **Identical selectors**: Selectors with the same key-value pairs overlap
 3. **Compatible selectors**: Selectors that don't contradict each other may overlap
 4. **Contradictory selectors**: Selectors with different values for the same key don't overlap
 
 #### Examples
 
-**✅ Non-overlapping (allowed):**
+**Proposed non-overlapping example:**
 
 ```yaml
 # StorageBasedRemediationConfig 1
 nodeSelector:
-  node-role.kubernetes.io/worker: ""
+  example.com/pool: a
 
-# StorageBasedRemediationConfig 2  
+# StorageBasedRemediationConfig 2
 nodeSelector:
-  node-role.kubernetes.io/control-plane: ""
+  example.com/pool: b
 ```
 
-**❌ Overlapping (rejected):**
+**Proposed overlapping example:**
 
 ```yaml
 # StorageBasedRemediationConfig 1
@@ -51,11 +54,11 @@ nodeSelector:
   node-role.kubernetes.io/worker: ""
 ```
 
-**❌ Overlapping with empty selector (rejected):**
+**Proposed overlap with an omitted worker selector:**
 
 ```yaml
 # StorageBasedRemediationConfig 1
-nodeSelector: {}  # Empty = matches all nodes
+nodeSelector: {}  # The effective selector uses worker nodes.
 
 # StorageBasedRemediationConfig 2
 nodeSelector:
@@ -64,10 +67,39 @@ nodeSelector:
 
 ### Spec Validation
 
-The webhook also validates the StorageBasedRemediationConfig spec fields, ensuring:
-- Required fields are present (e.g., `watchdogPath`)
-- Field values are within valid ranges
-- Configuration consistency
+The CRD accepts Filesystem, Block, and BlockPerNode modes.
+Block and BlockPerNode require a nonempty `sharedStorageClass`.
+The CRD checks duration bounds. It limits outage, recovery, peer delay, boot-unit, and watcher fields to BlockPerNode.
+The config webhook applies matching typed checks and preserves StorageClass name checks.
+
+The webhook compares effective modes and duration values on updates.
+It permits omission and explicit Filesystem to replace each other.
+It rejects changes between distinct effective modes.
+It permits valid `ioTimeout` changes.
+It rejects changes to the effective outage grace, recovery period, and both peer delays.
+Omission and an explicit effective default can replace each other.
+Equivalent duration strings, such as `60s` and `1m`, are equal.
+
+The duration getters do not persist defaults or change the object.
+
+Both boot-unit fields and both watcher fields are mutable.
+Shared modes reject their presence, including `bootUnitEnabled: false` and an empty watcher label list.
+Both peer delays and the boot-unit timeout must be positive. The peer delays have no additional upper limit.
+Enabling the boot unit requires an explicit timeout. A disabled unit accepts a valid timeout without using it.
+Watcher group size must be at least one. Watcher label keys must be valid and distinct.
+The CRD set list rejects duplicate keys. The item pattern checks label-key syntax and bounds the name to 63 characters.
+The webhook also enforces the exact 253-character prefix limit.
+This prefix check requires the installed and enabled configuration webhook.
+The CRD alone permits some longer prefixes.
+The installed webhook uses `failurePolicy: Fail`.
+Default manager and bundle settings disable webhooks. This API change does not change those settings.
+Admission does not check whether selected Nodes have these labels.
+BlockPerNode defines the API only. The operator does not implement this mode or apply `ioTimeout` to running agents.
+See the [API contract](sbr-config-user-guide.md#storage-mode-and-duration-api) for defaults and bounds.
+
+The remediation CRD uses root CEL rules to protect `status.nodeUID`, `status.configUID`, `status.beforeBootID`, and `status.oosConfirmedAt`.
+The rules reject removal of these fields or their parent objects.
+The remediation resource does not use a webhook for these checks.
 
 ## Benefits of Admission-Time Validation
 

@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +57,8 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockdevice"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockformat"
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
+	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
@@ -66,6 +69,7 @@ import (
 
 // RBAC permissions for SBR Agent
 // The agent reads StorageBasedRemediationConfig, sets SBRStorageUnhealthy node condition for unhealthy peers, and reconciles StorageBasedRemediation CRs (created by NHC) for fencing.
+// The workload and volume reads are for the peer's cleanup window: after it confirms the OutOfService taint, a peer checks which Pods, volume attachments and SBR-owned DaemonSet Pods remain on the target. They are reads only — SBR never deletes workloads, volumes or attachments itself.
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediationconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediationconfigs/status,verbs=get
 // +kubebuilder:rbac:groups=storage-based-remediation.medik8s.io,resources=storagebasedremediations,verbs=get;list;watch;update;patch
@@ -74,6 +78,9 @@ import (
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes/status,verbs=get;patch;update
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes,verbs=get;list
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=volumeattachments,verbs=get;list
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list
 
 var (
 	watchdogPath   = flag.String(agent.FlagWatchdogPath, agent.DefaultWatchdogPath, "Path to the watchdog device")
@@ -105,10 +112,30 @@ var (
 		"Name of the StorageBasedRemediationConfig CR that owns this agent. "+
 			"Set by the controller via the DaemonSet pod spec. If empty, the agent falls back "+
 			"to discovering it by listing config objects in its namespace.")
+	journalEnabled = flag.Bool(agent.FlagJournalEnabled, false,
+		"Enable the node-local host-state journal. Set by the controller from the "+
+			"configuration's volume mode; when false, no journal is opened and every "+
+			"journal write becomes a no-op.")
+	bootUnitEnabled = flag.Bool(agent.FlagBootUnitEnabled, false,
+		"Install and gate the pre-kubelet self-cordon boot unit. Set by the controller "+
+			"from the configuration's boot enablement; when false, the agent writes nothing "+
+			"to the host's systemd or state directories for the unit.")
+	bootUnitTimeoutFlag = flag.Duration(agent.FlagBootUnitTimeout, 0,
+		"Positive boot-unit timeout. Required when boot-unit-enabled is true.")
+	autonomousRebootRecoveryPeriodFlag = flag.Duration(agent.FlagAutonomousRebootRecoveryPeriod, 5*time.Minute,
+		"How long this node's storage must stay healthy before the agent releases the boot "+
+			"unit's cordon when no remediation CR ever claimed the node. Set by the controller "+
+			"from the configuration; the default matches the API default.")
 
 	// I/O timeout configuration
-	ioTimeout = flag.Duration("io-timeout", 2*time.Second,
+	ioTimeout = flag.Duration(agent.FlagIOTimeout, agent.IoTimeout,
 		"Timeout for I/O operations (prevents indefinite hanging when storage becomes unresponsive)")
+
+	blockPerNode = flag.Bool(agent.FlagBlockPerNode, false,
+		"Use the private per-node probe runtime (BlockPerNode mode)")
+
+	watchdogTestOnly = flag.Bool(agent.FlagWatchdogTestOnly, false,
+		"Allow a non-watchdog test device; the production DaemonSet never sets this")
 
 	// Init mode: initialize block device superblock and exit
 	initMode = flag.Bool(agent.FlagInit, false,
@@ -125,6 +152,12 @@ const (
 	MaxNodeNameLength = 256
 	// DefaultNodeID is the placeholder node ID used when none is specified
 	DefaultNodeID = 1
+
+	// bootUnitSetupTimeout bounds the one-time boot-unit reconciliation at
+	// agent start. It covers a local file copy, a systemctl call through the
+	// host namespace, and one Node read — a minute is generous for all three,
+	// and the work must never hold up watchdog startup for longer.
+	bootUnitSetupTimeout = 60 * time.Second
 
 	// Retry configuration constants for SBR Agent operations
 	// MaxCriticalRetries is the maximum number of retry attempts for critical operations
@@ -189,10 +222,15 @@ const (
 	EventReasonSBRUnhealthySkipPetAPIError   = "SBRUnhealthySkipPetAPIError"   // Emitted when SBR unhealthy and remediation CR check failed (API error), skipping pet
 	EventReasonSBRUnhealthyDetectOnly        = "SBRUnhealthyDetectOnly"        // Emitted in detect-only mode when SBR becomes unhealthy (watchdog disarmed)
 	EventReasonSelfFenceAbortedNoRemediation = "SelfFenceAbortedNoRemediation" // Emitted when self-fence aborted because no StorageBasedRemediation CR exists
-	EventReasonWatchdogPetFailed             = "WatchdogPetFailed"             // Emitted when watchdog pet failures exceed threshold
-	EventReasonSBRWriteFailed                = "SBRWriteFailed"                // Emitted when SBR device write failures exceed threshold
-	EventReasonHeartbeatWriteFailed          = "HeartbeatWriteFailed"          // Emitted when heartbeat write failures exceed threshold
-	EventReasonFenceMessageDetected          = "FenceMessageDetected"          // Emitted when a fence message is read from the agent's own slot
+	// Emitted when trusted history shows the current outage's autonomous
+	// attempt is consumed (design §5.6); the watchdog keeps being fed.
+	EventReasonBudgetExhausted       = budget.ReasonBudgetExhausted
+	EventReasonWatchdogPetFailed     = "WatchdogPetFailed"     // Emitted when watchdog pet failures exceed threshold
+	EventReasonRebootDecisionResumed = "RebootDecisionResumed" // Emitted when a reboot decision from the current boot is resumed at agent start
+	EventReasonRejoinCordonHeld      = "RejoinCordonHeld"      // Emitted when the agent first observes this node held by the boot unit's keyed cordon
+	EventReasonSBRWriteFailed        = "SBRWriteFailed"        // Emitted when SBR device write failures exceed threshold
+	EventReasonHeartbeatWriteFailed  = "HeartbeatWriteFailed"  // Emitted when heartbeat write failures exceed threshold
+	EventReasonFenceMessageDetected  = "FenceMessageDetected"  // Emitted when a fence message is read from the agent's own slot
 )
 
 // metricsOnce ensures metrics are only registered once
@@ -264,6 +302,15 @@ var (
 		Help: "Total number of times the local kernel watchdog has been successfully petted",
 	})
 
+	// sbr_reboot_decisions_resumed_total: Total number of reboot decisions
+	// resumed at agent start because the recorded boot never changed. A rising
+	// value with no boot change means the host is not resetting: the decision
+	// is kept and watchdog petting is withheld, so the node needs attention.
+	rebootDecisionsResumedCounter = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sbr_reboot_decisions_resumed_total",
+		Help: "Total number of reboot decisions resumed after an agent restart in the same boot",
+	})
+
 	// sbr_peer_status: Current liveness status of each peer node
 	// This metric uses labels to track the status of each peer node in the cluster
 	peerStatusGaugeVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -276,6 +323,25 @@ var (
 	selfFencedCounter = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "sbr_self_fenced_total",
 		Help: "Total number of times the agent has initiated a self-fence",
+	})
+
+	// sbr_boot_unit_setup_failed_total: Times the pre-kubelet self-cordon unit
+	// could not be installed, verified or cleaned up on this node. A non-zero
+	// value means this node would boot without pre-kubelet self-cordon, which
+	// is degraded rejoin protection — the agent still fences normally.
+	bootUnitSetupFailed = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sbr_boot_unit_setup_failed_total",
+		Help: "Total number of failed attempts to reconcile the pre-kubelet self-cordon unit on this node",
+	})
+
+	// sbr_rejoin_cordon_held: 1 while this node is held by the boot unit's
+	// keyed cordon after a rejoin (SBRRejoinPending), 0 otherwise. A node
+	// held for long needs attention: with an active CR a peer releases it at
+	// CR cleanup, and without one this agent releases it after sustained
+	// healthy storage — a value stuck at 1 means neither happened.
+	rejoinCordonHeldGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "sbr_rejoin_cordon_held",
+		Help: "1 while this node is held by the boot unit's keyed cordon (SBRRejoinPending), 0 otherwise",
 	})
 )
 
@@ -537,6 +603,89 @@ type SBRAgent struct {
 	// detectOnlyMode when true disables remediation: watchdog is not armed, self-fence is never executed
 	detectOnlyMode bool
 
+	// journal is the node-local state file the pre-kubelet boot unit reads.
+	// It is nil when main could not open the state root; the record* helpers
+	// are then no-ops, because the journal is diagnostic and best effort and
+	// must never keep this agent from fencing.
+	journal *bootunit.Journal
+
+	// journalIOMutex guards journalLastIOOK and storageHealthySince, the
+	// storage-outcome state shared between the heartbeat loop (producer)
+	// and the rejoin-release logic (consumer). journalLastIOOK records only
+	// changes: the boot unit reads the newest entry, so recording every
+	// heartbeat would add a node-local write per interval and tell it
+	// nothing new. Nil means no outcome has been recorded yet in this
+	// process.
+	journalIOMutex  sync.Mutex
+	journalLastIOOK *bool
+
+	// storageHealthySince is when this process last transitioned to healthy
+	// storage (successful heartbeat writes). Zero means unhealthy or not yet
+	// observed: the rejoin-cordon release requires it to have stayed healthy
+	// for autonomousRebootRecoveryPeriod — the same evidence standard,
+	// inverted, that authorizes an autonomous reboot attempt. Guarded by
+	// journalIOMutex.
+	storageHealthySince time.Time
+
+	// autonomousRebootRecoveryPeriod is how long fresh storage evidence must
+	// stay healthy before the agent releases the boot unit's cordon when no
+	// remediation CR ever claimed the node. Set from the controller-derived
+	// flag; the default matches the API default.
+	autonomousRebootRecoveryPeriod time.Duration
+
+	// bootUnitEnabled reports whether the pre-kubelet boot unit is deployed
+	// for this agent's configuration (BlockPerNode today). It gates the
+	// rejoin-release loop: only a node with the unit can carry its keyed
+	// cordon.
+	bootUnitEnabled bool
+
+	// rejoinCordonHeld is the last state the release loop observed for the
+	// boot unit's keyed cordon, used to emit the held event exactly once per
+	// transition. Only the release loop touches it.
+	rejoinCordonHeld bool
+
+	// verdictWriteMutex serializes recordStorageVerdict's journal writes.
+	// Verdict transitions are decided under sbrHealthyMutex, so their call
+	// order is the true transition order; serializing the (bounded, best
+	// effort) writes preserves that order on disk, preventing a stalled
+	// older write from landing after a newer one and leaving the journal
+	// with a stale verdict. It is NOT held while sbrHealthyMutex is held:
+	// the disk I/O stays outside the health lock.
+	verdictWriteMutex sync.Mutex
+
+	// budgetLedger is the reset-budget authority (design §5.6): it refuses
+	// a second autonomous reboot attempt in the same outage and clears the
+	// outage only after sustained storage recovery. Nil outside BlockPerNode
+	// (no journal); charged under fenceExecMutex, observed from the
+	// heartbeat path — the ledger serializes itself.
+	budgetLedger *budget.Ledger
+
+	// budgetRefusalReported latches the once-per-outage BudgetExhausted
+	// report. The watchdog loop evaluates every tick, so an unlatched event
+	// would flood the API with identical warnings for as long as storage
+	// stays unhealthy. It re-arms when the budget permits again.
+	budgetRefusalReported atomic.Bool
+
+	// fenceExecMutex serializes executeSelfFencing: exactly one caller owns
+	// the decision check, the best-effort recordFenceDecision attempt and
+	// the reboot. Concurrent callers (the watchdog loop and the peer
+	// monitor's fence-message path) stand down instead of racing two
+	// incidents or two reboot sequences.
+	fenceExecMutex sync.Mutex
+
+	// nodeUID is this Node object's UID, read once at start-up. A reboot
+	// decision is bound to it so a replaced Node — whose workloads the cluster
+	// has already forgotten — cannot be cordoned on the strength of a decision
+	// made for its predecessor. It is cached rather than fetched when needed:
+	// the moment the decision is written is the moment the API may be
+	// unreachable.
+	nodeUID string
+
+	// fenceDecisionRecorded latches the journal write in the self-fence path.
+	// The path is entered once, but the latch makes that a property of the code
+	// rather than of the call graph.
+	fenceDecisionRecorded bool
+
 	// blockMode is true when the device has a valid superblock (RWX block volume).
 	// In block mode, heartbeat/fence I/O goes through OffsetDevice adapters and
 	// the node map is stored on the block device instead of a file.
@@ -782,8 +931,11 @@ func (s *SBRAgent) initMetrics() {
 		prometheus.MustRegister(agentHealthyGauge)
 		prometheus.MustRegister(sbrIOErrorsCounter)
 		prometheus.MustRegister(watchdogPetsCounter)
+		prometheus.MustRegister(rebootDecisionsResumedCounter)
 		prometheus.MustRegister(peerStatusGaugeVec)
 		prometheus.MustRegister(selfFencedCounter)
+		prometheus.MustRegister(bootUnitSetupFailed)
+		prometheus.MustRegister(rejoinCordonHeldGauge)
 	})
 
 	// Initialize agent healthy status to 1 (healthy by default)
@@ -1116,10 +1268,19 @@ func (s *SBRAgent) initializeNodeManagers(clusterName string, fileLockingEnabled
 }
 
 // setSBRHealthy safely updates the SBR health status
+// setSBRHealthy records the agent's storage verdict. On a transition — and
+// only then — the verdict is also written to the journal, where the boot
+// unit's arming tiers read it after an unclean shutdown: the published
+// verdict is the evidence that storage was actually unhealthy, not the
+// outcome of the last single write.
 func (s *SBRAgent) setSBRHealthy(healthy bool) {
 	s.sbrHealthyMutex.Lock()
-	defer s.sbrHealthyMutex.Unlock()
+	changed := s.sbrHealthy != healthy
 	s.sbrHealthy = healthy
+	s.sbrHealthyMutex.Unlock()
+	if changed {
+		s.recordStorageVerdict(healthy)
+	}
 }
 
 // isSBRHealthy safely reads the SBR health status
@@ -1482,6 +1643,18 @@ func (s *SBRAgent) StartWithContext(ctx context.Context) error {
 		"heartbeatInterval", s.heartbeatInterval,
 		"peerCheckInterval", s.peerCheckInterval)
 
+	// Record that an agent is alive in this boot before any loop starts. If
+	// this process dies without reaching Stop, the journal still says
+	// "running", which is what makes the next boot recognisable as an
+	// unclean shutdown.
+	s.recordRunning()
+
+	// A decision recorded in the boot we are still in never became a reboot:
+	// the agent died between the write and the reboot, or the reboot failed.
+	// Keep that decision and withhold watchdog petting so the armed watchdog
+	// completes it; dropping it would let the node keep running after peers
+	// may already have applied the OutOfService taint.
+	s.resumePendingRebootDecision()
 	// Start the freshness deadline with one missed-heartbeat window of startup grace.
 	s.recordHeartbeatSuccess()
 
@@ -1497,6 +1670,14 @@ func (s *SBRAgent) StartWithContext(ctx context.Context) error {
 	if s.heartbeatDevicePath != "" {
 		go s.heartbeatLoop()
 		go s.peerMonitorLoop()
+	}
+
+	// The rejoin-release loop: when the boot unit cordoned this node and no CR
+	// ever claimed it, this agent is the release actor (design §5.12). Gated
+	// on the boot-unit flag — only such a node can carry the unit's keyed
+	// cordon — and fully guarded by the key: everywhere else it is a no-op.
+	if s.bootUnitEnabled {
+		go s.rejoinReleaseLoop()
 	}
 
 	// In block mode, periodically re-read superblock to detect quiesce flag
@@ -1532,6 +1713,12 @@ func (s *SBRAgent) Stop() error {
 
 	// Signal all goroutines to stop
 	s.cancel()
+
+	// Record the orderly stop first, while the journal is still the agent's
+	// own business. A later failure to close a device is reported below, but
+	// it does not make the stop unplanned: this value exists to separate a
+	// shutdown the agent performed from a reset it never saw coming.
+	s.recordCleanShutdown()
 
 	// Stop node manager coordination
 	if s.nodeManagerStop != nil {
@@ -1597,17 +1784,36 @@ func (s *SBRAgent) watchdogLoop() {
 				return
 			}
 
+			// The reset budget (design §5.6 lines 562-563): when this
+			// outage's autonomous attempt is already spent, the node is
+			// deliberately kept alive — the agent reports BudgetExhausted
+			// once and keeps feeding the watchdog. The loop must NOT stop:
+			// stopping the feed would let the hardware watchdog reset the
+			// node anyway and make the budget pointless.
+			spent := s.autonomousBudgetSpent()
+			if spent {
+				s.reportBudgetExhaustedOnce()
+			} else {
+				s.budgetRefusalReported.Store(false)
+			}
+
 			// Check if we should trigger self-fence due to consecutive failures
-			if shouldFence, reason := s.shouldTriggerSelfFence(); shouldFence {
-				logger.Error(nil, "Triggering self-fence due to consecutive failures", "reason", reason)
-				s.executeSelfFencing(reason)
-				return
+			if !spent {
+				if shouldFence, reason := s.shouldTriggerSelfFence(); shouldFence {
+					logger.Error(nil, "Triggering self-fence due to consecutive failures", "reason", reason)
+					if s.executeSelfFencing(reason, bootunit.SourceAutonomous) {
+						// The fence committed to a reboot: stop feeding so it
+						// happens (software reboot, or the watchdog if that
+						// stalls — the designed fallback).
+						return
+					}
+				}
 			}
 
 			if s.isSBRHealthy() {
 				s.petWatchdogWhenHealthy()
 			} else {
-				s.handleWatchdogTickSBRUnhealthy()
+				s.handleWatchdogTickSBRUnhealthy(spent)
 			}
 		}
 	}
@@ -1630,9 +1836,40 @@ func (s *SBRAgent) petWatchdogWhenHealthy() {
 	}
 }
 
+// autonomousBudgetSpent reports whether the reset budget has already consumed
+// this outage's autonomous attempt (design §5.6). It is the cheap pre-check
+// that keeps the watchdog loop from re-evaluating — and re-reporting — a
+// fence the budget is going to refuse anyway.
+func (s *SBRAgent) autonomousBudgetSpent() bool {
+	return s.budgetLedger != nil && !s.budgetLedger.PermitsAutonomous()
+}
+
+// reportBudgetExhaustedOnce emits the BudgetExhausted warning at most once
+// per outage, so a node waiting out a long outage reports the condition
+// without flooding the API every watchdog tick.
+func (s *SBRAgent) reportBudgetExhaustedOnce() {
+	if !s.budgetRefusalReported.CompareAndSwap(false, true) {
+		return
+	}
+	if s.recorder == nil {
+		return
+	}
+	s.recorder.Event(s.recorderObject, corev1.EventTypeWarning, EventReasonBudgetExhausted,
+		fmt.Sprintf("Reset budget exhausted on (%s, %d): this outage's autonomous reboot is already spent; "+
+			"feeding the watchdog and waiting for storage to recover", s.nodeName, s.nodeID))
+}
+
 // handleWatchdogTickSBRUnhealthy handles one watchdog tick when SBR is unhealthy: detect-only event,
 // or remediation CR check and either skip pet (reboot) or pet (let NHC decide).
-func (s *SBRAgent) handleWatchdogTickSBRUnhealthy() {
+//
+// budgetSpent reports that the reset budget already refused this outage's
+// autonomous reboot. It changes exactly one decision — what to do when the
+// remediation state cannot be read. With a live budget that state is unknown
+// and the existing choice stands (skip the pet, reboot imminent). With a spent
+// budget the autonomous path is closed by design, so the node is kept alive: a
+// genuinely pending requested reboot is not lost by petting, because the peer's
+// requested-reboot path is never gated by this budget.
+func (s *SBRAgent) handleWatchdogTickSBRUnhealthy(budgetSpent bool) {
 	agentHealthyGauge.Set(0)
 	if s.detectOnlyMode {
 		s.recorder.Event(s.recorderObject, corev1.EventTypeWarning, EventReasonSBRUnhealthyDetectOnly,
@@ -1643,6 +1880,22 @@ func (s *SBRAgent) handleWatchdogTickSBRUnhealthy() {
 	}
 	remediationExists, checkErr := s.remediationExistsForThisNode()
 	if checkErr != nil {
+		if budgetSpent {
+			// The budget already said this node will not reboot itself again
+			// in this outage; an unreadable remediation state cannot override
+			// that. A requested reboot, if one is pending, arrives through the
+			// peer's fence path, which the budget does not gate.
+			logger.Error(checkErr, "SBR unhealthy and the remediation state is unknown, "+
+				"but the reset budget is spent; petting the watchdog",
+				"sbrDevicePath", s.heartbeatDevicePath)
+			if err := s.watchdog.Pet(); err != nil {
+				logger.Error(err, "Failed to pet watchdog while the reset budget is spent; retry next tick",
+					"watchdogPath", s.watchdog.Path())
+				return
+			}
+			watchdogPetsCounter.Inc()
+			return
+		}
 		s.recorder.Event(s.recorderObject, corev1.EventTypeWarning, EventReasonSBRUnhealthySkipPetAPIError,
 			fmt.Sprintf("SBR device unhealthy on (%s, %d); API check failed, skipping watchdog pet, reboot imminent", s.nodeName, s.nodeID))
 		logger.Error(checkErr, "Skipping watchdog pet - SBR unhealthy and could not verify remediation CR",
@@ -1680,9 +1933,21 @@ func (s *SBRAgent) heartbeatLoop() {
 			return
 		case <-ticker.C:
 			// Use retry mechanism for heartbeat operations
+			heartbeatStart := time.Now()
 			err := retry.Do(s.ctx, s.retryConfig, "write heartbeat to SBR", func() error {
 				return s.writeHeartbeatToSBR()
 			})
+			// The rejoin-release rule needs the same evidence the boot unit
+			// tiers use: this node's own durable storage access, sustained.
+			// Recorded FIRST, before the journal write: recordStorageOutcome
+			// is an instant memory update, while recordHeartbeatWrite does
+			// bounded journal I/O — a returned failure must invalidate the
+			// recovery clock before that I/O can delay it.
+			s.recordStorageOutcome(err == nil)
+			// Record the verdict, not every attempt: the boot unit needs the
+			// most recent one, and a healthy node must not write its journal
+			// once per heartbeat interval.
+			s.recordHeartbeatWrite(time.Since(heartbeatStart), err)
 
 			if err != nil {
 				failureCount := s.incrementFailureCount("heartbeat")
@@ -2282,12 +2547,54 @@ func (s *SBRAgent) setSelfFenceDetected(detected bool) {
 
 // executeSelfFencing performs the self-fencing action based on the configured method
 // The systemctl-reboot method uses multiple aggressive techniques based on destructive testing
-// that showed direct reboot commands are more effective than panic() in containerized environments
-func (s *SBRAgent) executeSelfFencing(reason string) {
+// that showed direct reboot commands are more effective than panic() in containerized environments.
+// source records who decided the reboot — the agent's own failure handling
+// (bootunit.SourceAutonomous) or a remediation requested through a fence
+// message from a peer (bootunit.SourceRequested) — and is written into the
+// journal with the reboot decision.
+//
+// It reports whether this call committed to a reboot. Callers that stop
+// feeding the watchdog afterwards must check the result: a refused fence
+// (detect-only, another fence already in progress, or the reset budget) has
+// NOT concluded the host's fate, and stopping the feed would let the
+// hardware watchdog reset the node anyway — which is exactly what the reset
+// budget exists to prevent (design §5.6).
+func (s *SBRAgent) executeSelfFencing(reason, source string) bool {
 	if s.detectOnlyMode {
 		logger.Info("Detect-only mode: skipping self-fence", "reason", reason, "nodeName", s.nodeName)
-		return
+		return false
 	}
+	// Exactly one caller owns the fence: the decision check, the journal
+	// attempt and the reboot. A second concurrent caller (the watchdog loop
+	// and the peer monitor can both reach this) stands down — the owner is
+	// already rebooting the host, which is the outcome the second caller
+	// wanted. The latch on fenceDecisionRecorded alone cannot guarantee
+	// this: two callers can both observe it unset and both record
+	// conflicting incidents before either reboots.
+	if !s.fenceExecMutex.TryLock() {
+		logger.Info("Self-fence already in progress; this caller stands down",
+			"reason", reason, "nodeName", s.nodeName)
+		return false
+	}
+	defer s.fenceExecMutex.Unlock()
+
+	// The reset budget (design §5.6 lines 562-563): an autonomous attempt is
+	// refused when trusted history shows this outage's attempt is already
+	// consumed. The refusal must leave everything untouched — no
+	// self-fence-detected latch, no decision recorded — so the watchdog
+	// keeps being fed while storage may still recover and clear the epoch.
+	// Requested reboots are never gated here: NHC limits those. They are
+	// still recorded below, without consuming the allowance.
+	if source == bootunit.SourceAutonomous && s.budgetLedger != nil && !s.budgetLedger.PermitsAutonomous() {
+		s.recorder.Event(s.recorderObject, corev1.EventTypeWarning, EventReasonBudgetExhausted,
+			fmt.Sprintf("Self-fence refused on (%s, %d): %s; this outage's autonomous attempt is "+
+				"already consumed, feeding the watchdog",
+				s.nodeName, s.nodeID, s.budgetLedger.Exhausted()))
+		logger.Info("Self-fence refused: reset budget exhausted for the current outage; feeding the watchdog",
+			"reason", reason, "nodeName", s.nodeName, "report", s.budgetLedger.Exhausted())
+		return false
+	}
+
 	s.recorder.Event(s.recorderObject, corev1.EventTypeWarning, EventReasonSelfFenceInitiated,
 		fmt.Sprintf("Self-fencing initiated on (%s, %d): %s", s.nodeName, s.nodeID, reason))
 	logger.Error(nil, "Self-fencing initiated",
@@ -2304,6 +2611,43 @@ func (s *SBRAgent) executeSelfFencing(reason string) {
 	// Mark self-fence as detected to stop watchdog petting
 	s.setSelfFenceDetected(true)
 
+	// Record the reboot decision and the arming state durably before asking
+	// the host to reboot. From here the boot unit protects the returning node
+	// even if everything this process does next fails.
+	//
+	// With reboot method "none" nothing reboots, so there is no boot to
+	// protect and no decision to record: writing one would leave an armed
+	// state behind for the next unrelated restart, which nothing would release.
+	if s.rebootMethod != RebootMethodNone && !s.fenceDecisionRecorded {
+		s.fenceDecisionRecorded = true
+		// One identity for the whole commitment: the arming decision, the
+		// journal record and the budget charge all name the same incident,
+		// so a restart reconcile cannot charge the same decision twice
+		// (design §5.7: the attempt ID is the decision's ID).
+		incidentID := ""
+		if id, err := bootunit.NewIncidentID(); err != nil {
+			logger.Error(err, "Cannot generate an incident ID for the reboot decision")
+		} else {
+			incidentID = id
+		}
+		// Charge the budget first: the charge is what the refusal above
+		// consumed, and it must land even if the decision write below
+		// fails — both writes are best-effort by design (§5.6 line 650).
+		if s.budgetLedger != nil {
+			epochID, err := budget.NewLocalEpochID()
+			if err != nil {
+				logger.Error(err, "Cannot assign an outage epoch ID; charging with the decision ID")
+			}
+			if epochID == "" {
+				// A unique-enough fallback: the charge still opens an
+				// epoch, which is what the budget needs.
+				epochID = "local-" + incidentID
+			}
+			s.chargeBudget(sourceToBudgetKind(source), incidentID, epochID)
+		}
+		s.recordFenceDecision(source, reason, incidentID)
+	}
+
 	// Give some time for the log message to be written
 	time.Sleep(100 * time.Millisecond)
 
@@ -2314,7 +2658,7 @@ func (s *SBRAgent) executeSelfFencing(reason string) {
 			"nodeID", s.nodeID,
 			"nodeName", s.nodeName)
 		// Do nothing - self-fencing is disabled for testing purposes
-		return
+		return true
 
 	case "systemctl-reboot":
 		logger.Error(nil, "Attempting aggressive systemctl reboot for self-fencing",
@@ -2339,7 +2683,7 @@ func (s *SBRAgent) executeSelfFencing(reason string) {
 			} else {
 				logger.Error(nil, "Reboot command executed", "method", i+1, "command", cmd)
 				// Command succeeded, no need to try others
-				return
+				return true
 			}
 		}
 
@@ -2427,8 +2771,11 @@ func (s *SBRAgent) readOwnSlotForFenceMessage() error {
 				fmt.Sprintf("Fence message detected in own slot (%s, %d) from %d, reason: %s",
 					s.nodeName, s.nodeID, fenceMsg.Header.NodeID, sbdprotocol.GetFenceReasonName(fenceMsg.Reason)))
 
-			// Execute self-fencing immediately
-			s.executeSelfFencing(reason)
+			// Execute self-fencing immediately. A fence message from a peer
+			// is a requested remediation: record the decision with the
+			// requested source so the release protocol can tell it from an
+			// autonomous one.
+			s.executeSelfFencing(reason, bootunit.SourceRequested)
 		} else if fenceMsg.TargetNodeID == s.nodeID {
 			if !previousFenceMessage {
 				previousFenceMessage = true
@@ -2738,8 +3085,34 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 	return blockformat.InitDevice(dev, deviceSize, ioBuffer, zeroBuffer, log)
 }
 
+// openNodeJournal opens the single node-local journal used by the agent and
+// the pre-kubelet boot unit. A nil journal is a deliberate no-op for modes
+// that do not write node-local state.
+func openNodeJournal(logger logr.Logger) *bootunit.Journal {
+	if !*journalEnabled {
+		logger.Info("Node-local journal is not enabled; shutdown state, storage outcomes and reboot decisions are not recorded",
+			"path", bootunit.HostStateRoot)
+		return nil
+	}
+	if err := bootunit.EnsureStateRoot(); err != nil {
+		logger.Error(err, "Cannot secure the node-local state directory; the journal will likely be unavailable",
+			"path", bootunit.HostStateRoot)
+	}
+	journal, err := bootunit.NewJournal("")
+	if err != nil {
+		logger.Error(err, "Cannot open the node-local journal; shutdown state and storage health will not be recorded",
+			"path", bootunit.HostStateRoot)
+		return nil
+	}
+	return journal
+}
+
 func main() {
 	flag.Parse()
+	if *bootUnitEnabled && *bootUnitTimeoutFlag <= 0 {
+		fmt.Fprintln(os.Stderr, "boot-unit-enabled requires a positive boot-unit-timeout")
+		os.Exit(1)
+	}
 	MaxConsecutiveFailures = *maxConsecutiveFailuresFlag
 
 	// Initialize structured logger first
@@ -2848,13 +3221,52 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := validateSBRDevice(*sbrDevice); err != nil {
-		logger.Error(err, "SBR device validation failed", "sbrDevice", *sbrDevice)
-		os.Exit(1)
+	// BlockPerNode selects its startup path before storage preflight: the peer
+	// manager must start without waiting for the probe device, and OpenProbe
+	// classifies and retries an absent device itself.
+	if !*blockPerNode {
+		if err := validateSBRDevice(*sbrDevice); err != nil {
+			logger.Error(err, "SBR device validation failed", "sbrDevice", *sbrDevice)
+			os.Exit(1)
+		}
 	}
 
 	// Run pre-flight checks before creating the agent
 	// Pass detectOnlyMode to skip watchdog check when not needed
+	if *blockPerNode {
+		// The BlockPerNode path starts the API/peer manager before it opens
+		// the private probe. A probe failure must not cancel peer work.
+		blockCtx, blockCancel := context.WithCancel(context.Background())
+		blockSignals := make(chan os.Signal, 1)
+		signal.Notify(blockSignals, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-blockSignals
+			blockCancel()
+		}()
+		err := runBlockPerNodeMode(
+			blockCtx,
+			nil,
+			*sbrDevice,
+			*watchdogPath,
+			nodeNameValue,
+			*sbrConfigNameFlag,
+			os.Getenv("POD_NAMESPACE"),
+			nodeIDValue,
+			*sbrUpdateInterval,
+			*ioTimeout,
+			*maxConsecutiveFailuresFlag,
+			*detectOnlyMode,
+			logger,
+		)
+		blockCancel()
+		signal.Stop(blockSignals)
+		if err != nil {
+			logger.Error(err, "BlockPerNode agent failed")
+			os.Exit(1)
+		}
+		logger.Info("BlockPerNode agent shutdown complete")
+		return
+	}
 	if err := runPreflightChecks(*watchdogPath, *sbrDevice, nodeNameValue, nodeIDValue, *detectOnlyMode); err != nil {
 		logger.Error(err, "Pre-flight checks failed")
 		os.Exit(1)
@@ -2882,6 +3294,40 @@ func main() {
 		}
 		logger.Info("Kubernetes clients initialized successfully for fencing operations")
 	}
+
+	// The journal is opened once and shared with every later user. See
+	// openNodeJournal for the volume-mode and state-root contract.
+	journal := openNodeJournal(logger)
+
+	// nodeUID binds a future reboot decision to this Node object. It is filled
+	// in by setupBootUnit as soon as it has read the object; an empty value
+	// only costs that binding, which the journal reader tolerates.
+	var nodeUID string
+
+	// Reconcile the pre-kubelet self-cordon unit before the agent takes over.
+	// It is best effort: a failure degrades rejoin protection and is reported,
+	// but it must never keep this agent from fencing. The boot files come from
+	// the agent image and are already available at this point, so a degraded
+	// result is a wiring fault worth surfacing, not a transient startup race.
+	// The controller enables the unit from the API flag; a disabled unit means
+	// no host writes at all for it.
+	{
+		bootUnitCtx, cancel := context.WithTimeout(context.Background(), bootUnitSetupTimeout)
+		var bootErr error
+		nodeUID, bootErr = maybeSetupBootUnit(bootUnitCtx, k8sClient, nodeNameValue, journal, *detectOnlyMode, *bootUnitEnabled, *bootUnitTimeoutFlag)
+		cancel()
+		if bootErr != nil {
+			logger.Error(bootErr, "Boot unit wiring degraded: this node would boot without pre-kubelet self-cordon",
+				"nodeName", nodeNameValue)
+			bootUnitSetupFailed.Inc()
+		}
+	}
+
+	// The boot unit is optional and disabled by default, and when it is off it
+	// reports no UID. The reset budget still needs the binding — otherwise an
+	// epoch charged by a replaced Node would keep limiting the new one — so the
+	// UID falls back to a direct Node read.
+	nodeUID = startupNodeUID(context.Background(), k8sClient, nodeNameValue, nodeUID)
 
 	// Create SBR agent (hash mapping is always enabled)
 	var wd mocks.WatchdogInterface
@@ -2958,6 +3404,20 @@ func main() {
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	// Hand the agent the journal opened above. A nil journal stays nil: every
+	// write through it is a no-op by design.
+	sbrAgent.journal = journal
+	// nodeUID is set first: the recovered budget is bound to the Node object
+	// before it can affect permits, so an epoch charged by a replaced Node
+	// cannot block this one.
+	sbrAgent.nodeUID = nodeUID
+	// The reset budget runs on the journal: no journal (non-BlockPerNode)
+	// means no budget, and loadBudgetLedger already reports how it recovered.
+	sbrAgent.budgetLedger = sbrAgent.loadBudgetLedger()
+	sbrAgent.bootUnitEnabled = *bootUnitEnabled
+	sbrAgent.autonomousRebootRecoveryPeriod = *autonomousRebootRecoveryPeriodFlag
+
 	if err := sbrAgent.RunUntilShutdown(sigChan); err != nil {
 		logger.Error(err, "Failed to run SBR agent or error during shutdown")
 		os.Exit(1)
