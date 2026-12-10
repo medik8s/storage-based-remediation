@@ -55,7 +55,14 @@ func run() error {
 	ctx := ctrl.SetupSignalHandler()
 	nodes := watcher.NewNodeState()
 	go nodes.Synchronize(ctx, kube)
-	r := watcher.Runtime{PodUID: podUID, Assignment: assignment, Nodes: nodes, Client: c, Log: ctrl.Log.WithName("watcher")}
+	r := watcher.Runtime{
+		PodKey:     client.ObjectKey{Namespace: os.Getenv(blockpernode.PodNamespaceEnv), Name: os.Getenv(blockpernode.PodNameEnv)},
+		PodUID:     podUID,
+		Assignment: assignment,
+		Nodes:      nodes,
+		Client:     c,
+		Log:        ctrl.Log.WithName("watcher"),
+	}
 	r.Run(ctx)
 	<-ctx.Done()
 	return nil

@@ -30,6 +30,9 @@ func reconcileWatcherFixture(t *testing.T, r *StorageBasedRemediationConfigRecon
 	if _, err := r.reconcileBlockPerNode(ctx, config, "image"); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWatcherWithoutProducerPodDoesNotAssignProbe(t *testing.T) {
@@ -164,7 +167,7 @@ func TestWatcherCleanupReleasesOnlyWatcherResources(t *testing.T) {
 				if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := r.cleanupWatcherConfiguration(ctx, config, deleting); err != nil {
+				if _, err := r.cleanupWatcherConfiguration(ctx, config, deleting, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -226,7 +229,7 @@ func TestWatcherCleanupPreservesLegacyAgentAndRecords(t *testing.T) {
 				if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := r.cleanupWatcherConfiguration(ctx, config, true); err != nil {
+				if _, err := r.cleanupWatcherConfiguration(ctx, config, true, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -446,7 +449,7 @@ func TestWatcherCleanupPreservesForeignResourcesAndAdministratorLabel(t *testing
 		t.Fatal(err)
 	}
 	// Foreign permissions can prevent completion. They must remain unchanged.
-	_, _ = r.cleanupWatcherConfiguration(ctx, config, true)
+	_, _ = r.cleanupWatcherConfiguration(ctx, config, true, nil)
 	if err := r.Get(ctx, client.ObjectKeyFromObject(&node), &node); err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +487,7 @@ func TestDeselectReleasesOnlyTheNodeWhoseObligationsClear(t *testing.T) {
 		if err := r.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.cleanupWatcherConfiguration(ctx, config, false); err != nil {
+		if _, err := r.cleanupWatcherConfiguration(ctx, config, false, nil); err != nil {
 			t.Fatal(err)
 		}
 		for _, entry := range []struct {

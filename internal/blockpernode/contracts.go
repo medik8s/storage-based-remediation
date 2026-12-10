@@ -18,6 +18,8 @@ const (
 	OwnerAnnotation       = "sbr.medik8s.io/configuration-owner"
 	AssignmentAnnotation  = "sbr.medik8s.io/heartbeat-assignment"
 	PodUIDEnv             = "SBR_POD_UID"
+	PodNameEnv            = "SBR_POD_NAME"
+	PodNamespaceEnv       = "SBR_POD_NAMESPACE"
 	GroupAnnotation       = "sbr.medik8s.io/heartbeat-group"
 	ConfigurationUIDLabel = "sbr.medik8s.io/configuration-uid"
 	TargetsEnv            = "SBR_WATCHER_TARGETS"
@@ -109,10 +111,12 @@ func ParseTiming(values map[string]string) (*ProbeTiming, error) {
 
 // ProbeMapping identifies the future agent Pod and its PVC at the device path assigned to the watcher.
 type ProbeMapping struct {
-	AgentPodUID types.UID `json:"agentPodUID"`
-	ClaimName   string    `json:"claimName"`
-	ClaimUID    types.UID `json:"claimUID"`
-	DevicePath  string    `json:"devicePath"`
+	AgentPodUID      types.UID `json:"agentPodUID"`
+	ClaimName        string    `json:"claimName"`
+	ClaimUID         types.UID `json:"claimUID"`
+	DevicePath       string    `json:"devicePath"`
+	StorageClassName string    `json:"storageClassName,omitempty"`
+	StorageClassUID  types.UID `json:"storageClassUID,omitempty"`
 }
 
 func DevicePath(index int) string { return fmt.Sprintf("%s-%d", ProbeDevice, index) }

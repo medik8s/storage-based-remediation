@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -23,7 +25,7 @@ import (
 
 // cleanupWatcherConfiguration revokes publication before removing any watcher workload.
 // Earlier controllers shared the configuration finalizer with the agent and peer.
-func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ctx context.Context, config *api.StorageBasedRemediationConfig, deleting bool) (ctrl.Result, error) {
+func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ctx context.Context, config *api.StorageBasedRemediationConfig, deleting bool, storageBlocked func() bool) (ctrl.Result, error) {
 	retry := ctrl.Result{RequeueAfter: 30 * time.Second}
 	live := &api.StorageBasedRemediationConfig{}
 	if err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(config), live); err != nil {
@@ -46,6 +48,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 	pending := deleting && retirement != nil && retirement.Phase != blockpernode.Released
 	inventoryPending := retirementInventoryPending(retirement)
 	retiringGroups, activeGroups := map[string]bool{}, map[string]bool{}
+	var retained []corev1.Node
 	var retiring []*corev1.Node
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -56,6 +59,7 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		group := node.Annotations[blockpernode.GroupAnnotation]
 		if selected[node.UID] && owner.Phase == blockpernode.Active && !nodeRetirementPending(retirement, owner) {
 			activeGroups[group] = true
+			retained = append(retained, *node)
 			continue
 		}
 		phase := blockpernode.Retiring
@@ -89,6 +93,12 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		group := d.Labels[watcherGroupLabel]
 		if group == "" || !ownedBy(d, config.UID) {
 			continue
+		}
+		if !deleting && retiringGroups[group] && activeGroups[group] && d.DeletionTimestamp.IsZero() && storageBlocked != nil && storageBlocked() {
+			if pruneErr := r.pruneRetiredWatcherProbes(ctx, config, d, retiring); pruneErr != nil {
+				placementErr := r.restrictRetiringAgentPlacements(ctx, config, retained)
+				return retry, errors.Join(pruneErr, placementErr)
+			}
 		}
 		if !deleting {
 			unknownWatcherTargets = !collectWatcherReferences(&d.Spec.Template.Spec, config.UID, group, watcherTargets) || unknownWatcherTargets
@@ -184,6 +194,94 @@ func (r *StorageBasedRemediationConfigReconciler) cleanupWatcherConfiguration(ct
 		return retry, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// Keep unassigned target entries so retained probe indices and device paths do not change.
+// Actual old Pod references still prevent ownership release during the Deployment rollout.
+func (r *StorageBasedRemediationConfigReconciler) pruneRetiredWatcherProbes(ctx context.Context, config *api.StorageBasedRemediationConfig, deployment *appsv1.Deployment, retiring []*corev1.Node) error {
+	spec := &deployment.Spec.Template.Spec
+	assignment, valid := watcherPodAssignment(spec, "")
+	if !valid || assignment.ConfigUID != config.UID || assignment.Group != deployment.Labels[watcherGroupLabel] {
+		return fmt.Errorf("cannot prune malformed watcher assignment in Deployment %s", deployment.Name)
+	}
+	containerIndex, envIndex := -1, -1
+	for i := range spec.Containers {
+		if spec.Containers[i].Name != watcherAccountName {
+			continue
+		}
+		if containerIndex != -1 {
+			return fmt.Errorf("ambiguous watcher container in Deployment %s", deployment.Name)
+		}
+		containerIndex = i
+		for j, env := range spec.Containers[i].Env {
+			if env.Name == blockpernode.TargetsEnv {
+				if envIndex != -1 || env.ValueFrom != nil {
+					return fmt.Errorf("ambiguous watcher assignment in Deployment %s", deployment.Name)
+				}
+				envIndex = j
+			}
+		}
+	}
+	container := &spec.Containers[containerIndex]
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(container.Env[envIndex].Value), &metadata); err != nil {
+		return err
+	}
+	var targets []map[string]json.RawMessage
+	if err := json.Unmarshal(metadata["targets"], &targets); err != nil {
+		return err
+	}
+	removed := map[string]string{}
+	changed := false
+	for i, target := range assignment.Targets {
+		index := slices.IndexFunc(retiring, func(node *corev1.Node) bool { return node.UID == target.UID })
+		if index == -1 {
+			continue
+		}
+		node := retiring[index]
+		owner, err := blockpernode.DecodeOwner(node.Annotations[blockpernode.OwnerAnnotation])
+		if err != nil || target.Name != node.Name || target.OwnershipGeneration != owner.OwnershipGeneration {
+			return fmt.Errorf("retiring target identity does not match Deployment %s", deployment.Name)
+		}
+		if target.Probe != nil {
+			removed[fmt.Sprintf("probe-%d", i)] = target.Probe.DevicePath
+		}
+		changed = changed || targets[i]["probe"] != nil || targets[i]["timing"] != nil
+		delete(targets[i], "probe")
+		delete(targets[i], "timing")
+	}
+	if !changed {
+		return nil
+	}
+	for _, containers := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
+		for _, current := range containers {
+			for _, mount := range current.VolumeMounts {
+				if _, found := removed[mount.Name]; found {
+					return fmt.Errorf("retired probe volume %s has another mount", mount.Name)
+				}
+			}
+			for _, device := range current.VolumeDevices {
+				if path, found := removed[device.Name]; found && (current.Name != watcherAccountName || device.DevicePath != path) {
+					return fmt.Errorf("retired probe volume %s has another device reference", device.Name)
+				}
+			}
+		}
+	}
+	metadata["targets"], _ = json.Marshal(targets)
+	encoded, _ := json.Marshal(metadata)
+	container.Env[envIndex].Value = string(encoded)
+	container.VolumeDevices = slices.DeleteFunc(container.VolumeDevices, func(device corev1.VolumeDevice) bool {
+		_, found := removed[device.Name]
+		return found
+	})
+	spec.Volumes = slices.DeleteFunc(spec.Volumes, func(volume corev1.Volume) bool {
+		_, found := removed[volume.Name]
+		return found
+	})
+	if _, valid := watcherPodAssignment(spec, ""); !valid {
+		return fmt.Errorf("pruned watcher assignment is invalid in Deployment %s", deployment.Name)
+	}
+	return r.Update(ctx, deployment)
 }
 
 func retirementInventoryPending(retirement *api.RetirementStatus) bool {

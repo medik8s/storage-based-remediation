@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,7 @@ type probeDevice interface {
 
 type Runtime struct {
 	Assignment blockpernode.WatcherTargets
+	PodKey     client.ObjectKey
 	PodUID     types.UID
 	Nodes      *NodeState
 	Client     client.Client
@@ -33,6 +35,13 @@ type Runtime struct {
 }
 
 func (r *Runtime) Run(ctx context.Context) {
+	var receipts *readReceipts
+	if r.PodKey.Name != "" && r.PodKey.Namespace != "" {
+		receipts = &readReceipts{pending: make(chan readReceipt, 2)}
+		publishCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go r.publishReadReceipts(publishCtx, receipts.pending)
+	}
 	var workers sync.WaitGroup
 	for _, target := range r.Assignment.Targets {
 		if target.Probe == nil || target.Timing == nil {
@@ -44,7 +53,7 @@ func (r *Runtime) Run(ctx context.Context) {
 			continue
 		}
 		workers.Add(1)
-		go func() { defer workers.Done(); r.runTarget(ctx, target) }()
+		go func() { defer workers.Done(); r.runTarget(ctx, target, receipts) }()
 	}
 	workers.Wait()
 }
@@ -112,7 +121,7 @@ func (r *Runtime) readOnce(ctx context.Context, path string, result chan<- readR
 	result <- readResult{frame: frame, err: err, completed: time.Now()}
 }
 
-func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarget) {
+func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarget, receipts *readReceipts) {
 	timing := *target.Timing
 	ticker := time.NewTicker(timing.ProbeInterval.Duration)
 	defer ticker.Stop()
@@ -207,6 +216,10 @@ func (r *Runtime) runTarget(ctx context.Context, target blockpernode.WatcherTarg
 		result = nil
 		timer.Stop()
 		deadline = nil
+		if receipts != nil && !sample.openFailed {
+			readSucceeded := sample.err == nil || errors.Is(sample.err, blockpernode.ErrHeartbeatDecode)
+			receipts.record(r.Assignment.ConfigUID, target, sample.completed, readSucceeded)
+		}
 		if sample.completed.After(nextMissAt) {
 			// A result queued exactly at a deadline meets that deadline.
 			recordMisses(sample.completed.Add(-time.Nanosecond))

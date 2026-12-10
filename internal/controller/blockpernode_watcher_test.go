@@ -45,6 +45,15 @@ func watcherReconciler(objects ...client.Object) *StorageBasedRemediationConfigR
 	_ = storagev1.AddToScheme(scheme)
 	_ = rbacv1.AddToScheme(scheme)
 	_ = api.AddToScheme(scheme)
+	hasClass := false
+	for _, object := range objects {
+		if class, ok := object.(*storagev1.StorageClass); ok && class.Name == "rwx" {
+			hasClass = true
+		}
+	}
+	if !hasClass {
+		objects = append(objects, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "rwx", UID: "rwx-class-uid"}, Provisioner: "csi.test"})
+	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&corev1.Event{}, "involvedObject.uid", func(o client.Object) []string { return []string{string(o.(*corev1.Event).InvolvedObject.UID)} }).WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} }).WithStatusSubresource(&api.StorageBasedRemediationConfig{}, &corev1.Node{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{}).WithObjects(objects...).Build()
 	return &StorageBasedRemediationConfigReconciler{Client: c, Scheme: scheme, isOpenShift: ptr.To(false)}
 }

@@ -849,14 +849,10 @@ func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context,
 	}
 
 	if sbrConfig.Spec.IsBlockPerNodeMode() {
-		if err := sbrConfig.Spec.ValidateAll(); err != nil {
-			return ctrl.Result{}, err
-		}
-		agentImage, err := r.getAgentImage(logger)
-		if err != nil {
-			return ctrl.Result{RequeueAfter: InitialStorageBasedRemediationConfigRetryDelay}, err
-		}
-		return r.reconcileBlockPerNode(ctx, &sbrConfig, agentImage)
+		return r.reconcileBlockPerNode(ctx, &sbrConfig, "")
+	}
+	if err := r.clearConcurrentReadable(ctx, &sbrConfig); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Add finalizer if not present
@@ -1078,7 +1074,7 @@ func (r *StorageBasedRemediationConfigReconciler) handleDeletion(
 		if !controllerutil.ContainsFinalizer(sbrConfig, StorageBasedRemediationConfigFinalizerName) {
 			return ctrl.Result{}, nil
 		}
-		return r.cleanupWatcherConfiguration(ctx, sbrConfig, true)
+		return r.cleanupWatcherConfiguration(ctx, sbrConfig, true, nil)
 	}
 	logger.Info("Starting StorageBasedRemediationConfig cleanup")
 

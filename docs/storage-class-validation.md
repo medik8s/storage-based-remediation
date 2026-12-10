@@ -10,6 +10,42 @@ SBR requires shared storage that can be accessed by multiple nodes simultaneousl
 
 ## How It Works
 
+BlockPerNode uses separate storage checks.
+During initial setup, the controller rejects a missing class and `kubernetes.io/no-provisioner`.
+It saves the class identity after the setup checks pass and reuses that result for the same class.
+The controller still reads the class to detect changes to its identity.
+It logs lookup errors and can continue with a saved result if the API cannot read the class.
+A confirmed missing class prevents new producers and assignments.
+The controller can still restrict agent placement during retirement, even if it cannot remove the retired probe from the watcher Deployment.
+The controller does not apply the shared-mode provisioner rejection list to BlockPerNode.
+
+The controller logs a warning for Immediate binding with nonempty `allowedTopologies`.
+An omitted binding mode means Immediate.
+The controller accepts this combination and preserves the StorageClass.
+Empty topology data do not prove that the backend has no placement limits.
+
+The controller uses `concurrentReadable` for one-time remote raw-read validation of the selected class.
+The class name and UID identify the class object used for validation.
+One successful read suffices.
+Later watcher changes and storage failures do not remove that historical success.
+A known class identity change requires new validation.
+If the agent DaemonSet's probe claim template contains the old UID, the controller sets it to the new UID.
+Kubernetes then replaces the agent Pods in a rolling update and creates new probe claims.
+A failed lookup alone does not prove a class identity change.
+
+Pod Ready, PVC binding, and agent health do not establish this raw read.
+The watcher publishes its result through `SBRStorageReadValidated` on its own Pod.
+A namespaced binding grants the watcher permission to get Pods and patch Pod status in the configuration namespace.
+No backend qualification prerequisite applies.
+The report does not authorize runtime actions or establish representative workload storage.
+
+API tests check stored templates, watcher receipts, the status result, and log messages.
+They run no scheduler, kubelet, or storage driver.
+They cannot prove actual provisioning, attachment, direct I/O, remote reads, or write visibility.
+Driver and platform tests remain separate work.
+
+The following provisioner and shared-writer checks apply to Filesystem and shared Block modes.
+
 The SBR controller validates storage classes in two ways:
 
 ### 1. Known Provisioner Detection
@@ -38,6 +74,12 @@ The controller maintains a list of known RWX-compatible provisioners:
 For unknown provisioners, the controller creates a temporary PVC with `ReadWriteMany` access mode to test compatibility. The test PVC is automatically cleaned up regardless of the test outcome.
 
 ## Configuration
+
+For BlockPerNode, set `sharedStorageVolumeMode: BlockPerNode` and a nonempty `sharedStorageClass`.
+Each new agent Pod requests its own RWX Block claim through the existing ephemeral volume template.
+The claim requests `10Mi`.
+The controller creates no shared claim or shared initializer for this mode.
+The administrator selects a class and topology that represent the affected workloads.
 
 No additional configuration is required. The validation happens automatically when you specify a `sharedStorageClass` in your StorageBasedRemediationConfig:
 

@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
@@ -556,13 +557,22 @@ func (s *StorageBasedRemediationConfigSpec) ValidateAll() error {
 
 // StorageValidationStatus caches the result of the storage validation checks
 type StorageValidationStatus struct {
+	// ConcurrentReadable records one remote raw read for the bound StorageClass. It does not report current storage health.
+	// +optional
+	ConcurrentReadable *bool `json:"concurrentReadable,omitempty"`
+	// StorageClassName identifies the class used for remote read validation.
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
+	// StorageClassUID identifies the class object used for remote read validation.
+	// +optional
+	StorageClassUID types.UID `json:"storageClassUID,omitempty"`
 	// ConcurrentWriteable records whether every node was confirmed able to write to the real
 	// disk at the same time. nil means not checked yet.
 	// +optional
 	ConcurrentWriteable *bool `json:"concurrentWriteable,omitempty"`
 
-	// ProbedNodeCount is the node count when ConcurrentWriteable was last confirmed. If the node
-	// count grows past this, the check must run again.
+	// ProbedNodeCount is one after successful BlockPerNode read validation. In shared modes, it
+	// records the confirmed writer count. More shared writers require another write check.
 	// +optional
 	ProbedNodeCount int32 `json:"probedNodeCount,omitempty"`
 

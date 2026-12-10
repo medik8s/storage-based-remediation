@@ -390,6 +390,7 @@ func (f *operatorCacheFixture) seedWorkload(unlabeled bool) *cacheWorkload {
 	config.UID, config.Generation = "", 0
 	config.Spec.NodeSelector = map[string]string{"selected": "true"}
 	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.Namespace}}, config)
+	f.create(&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: config.Spec.SharedStorageClass}, Provisioner: "csi.test"})
 	f.seedBinding(config)
 	target, host := watcherNode("target"), watcherNode("host")
 	target.UID, host.UID = "", ""
