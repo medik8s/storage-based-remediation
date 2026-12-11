@@ -360,6 +360,31 @@ func (r *SBRRemediationReconciler) confirmOutOfService(
 		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 	}
 
+	// The exact taint must still be live on the bound Node at the moment of
+	// the save: the writer may have confirmed it from an already-stale read,
+	// including the no-write case, where an external removal after the
+	// writer's Node read leaves the taint absent while the writer reports
+	// success. A bounded live read decides; an absent taint starts no window.
+	verifyCtx, cancel := context.WithTimeout(ctx, cleanupFollowUpReadTimeout)
+	node, liveErr := r.liveNode(verifyCtx, nodeName)
+	cancel()
+	switch {
+	case liveErr != nil && errors.Is(liveErr, errCannotAct):
+		logger.Info("Holding the cleanup", "reason", liveErr.Error())
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	case liveErr != nil:
+		return ctrl.Result{}, fmt.Errorf("verify the OOS confirmation on Node %q: %w", nodeName, liveErr)
+	case node.UID != remediation.Status.NodeUID:
+		logger.Info("Holding the cleanup", "reason",
+			fmt.Sprintf("request is bound to Node UID %q, live Node UID %q",
+				remediation.Status.NodeUID, node.UID))
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	case !hasExactOutOfServiceTaint(node):
+		logger.Info("Holding the cleanup", "reason",
+			"the exact taint disappeared before the confirmation was saved")
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	}
+
 	// The saved time quotes the moment of confirmation: time the writer spent
 	// reading, checking, and retrying stays outside the observation window.
 	confirmedAt := time.Now()
