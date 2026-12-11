@@ -89,6 +89,14 @@ const (
 	// the configuration; the default matches the API default (5 minutes).
 	FlagAutonomousRebootRecoveryPeriod = "autonomous-reboot-recovery-period"
 
+	// FlagTotalOutageGracePeriod specifies how long the combined
+	// storage-plus-API outage must persist - storage unhealthy AND the API
+	// unreachable together - before the BlockPerNode agent may commit an
+	// autonomous reset (design 5.6). The controller derives it from the
+	// configuration's totalOutageGracePeriod; the default matches the API
+	// default (60 seconds).
+	FlagTotalOutageGracePeriod = "total-outage-grace-period"
+
 	// FlagBlockPerNode selects the private per-node probe runtime. It is not
 	// valid for shared Filesystem or shared Block configurations.
 	FlagBlockPerNode = "block-per-node"

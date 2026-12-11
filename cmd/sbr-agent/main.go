@@ -126,6 +126,10 @@ var (
 		"How long this node's storage must stay healthy before the agent releases the boot "+
 			"unit's cordon when no remediation CR ever claimed the node. Set by the controller "+
 			"from the configuration; the default matches the API default.")
+	totalOutageGracePeriodFlag = flag.Duration(agent.FlagTotalOutageGracePeriod, v1alpha1.DefaultTotalOutageGracePeriod,
+		"How long the combined storage-plus-API outage must persist before the BlockPerNode "+
+			"agent may commit an autonomous reset. Set by the controller from the configuration; "+
+			"the default matches the API default.")
 
 	// I/O timeout configuration
 	ioTimeout = flag.Duration(agent.FlagIOTimeout, agent.IoTimeout,
@@ -231,6 +235,17 @@ const (
 	EventReasonSBRWriteFailed        = "SBRWriteFailed"        // Emitted when SBR device write failures exceed threshold
 	EventReasonHeartbeatWriteFailed  = "HeartbeatWriteFailed"  // Emitted when heartbeat write failures exceed threshold
 	EventReasonFenceMessageDetected  = "FenceMessageDetected"  // Emitted when a fence message is read from the agent's own slot
+
+	// The API reachability classification during a storage outage. One
+	// event per state change, never per evaluation.
+	// Unreachable: transport-level failure while storage is unhealthy.
+	// Degraded: credential, certificate, configuration or authorization
+	// failure - never outage evidence. IdentityMismatch: the own Node is
+	// absent or was replaced. Recovered closes a reported classification.
+	EventReasonAPIOutageUnreachable = "APIUnreachableDuringStorageOutage"
+	EventReasonAPIOutageDegraded    = "APIOutageDegraded"
+	EventReasonAPIIdentityMismatch  = "APIOutageIdentityMismatch"
+	EventReasonAPIOutageRecovered   = "APIOutageRecovered"
 )
 
 // metricsOnce ensures metrics are only registered once
@@ -3256,6 +3271,7 @@ func main() {
 			*ioTimeout,
 			*maxConsecutiveFailuresFlag,
 			*detectOnlyMode,
+			rebootMethodValue,
 			logger,
 		)
 		blockCancel()

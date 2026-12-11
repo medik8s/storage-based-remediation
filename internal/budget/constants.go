@@ -47,6 +47,10 @@ const (
 	// epoch's autonomous attempt is already consumed: the agent keeps
 	// feeding the watchdog and does not reboot (design §5.6 line 563).
 	ReasonBudgetExhausted = "BudgetExhausted"
+	// ReasonReportDetectOnly is reported when a reset would be permitted by
+	// the budget but the configuration disabled it (detect-only mode, or a
+	// none reboot method).
+	ReasonReportDetectOnly = "ResetDisabled"
 
 	// ReasonHistoryUnknown is reported when the budget history could not be
 	// read: an attempt remains permitted after the fresh §5.6 checks, and

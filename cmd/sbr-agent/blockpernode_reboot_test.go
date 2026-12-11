@@ -1,0 +1,404 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/nodestate/nodestatetest"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
+	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
+)
+
+// bpnJournal opens a real journal over a temp state dir, like openNodeJournal.
+func bpnJournal(t *testing.T) *bootunit.Journal {
+	t.Helper()
+	j, err := bootunit.NewJournal(nodestatetest.TempStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func bpnRebootScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	return scheme
+}
+
+const (
+	bpnTestNodeName  = "node"
+	bpnTestNodeUID   = "node-uid"
+	bpnTestConfigUID = "config-uid"
+)
+
+func bpnTestConfig(namespace string) *v1alpha1.StorageBasedRemediationConfig {
+	return &v1alpha1.StorageBasedRemediationConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: namespace, UID: bpnTestConfigUID},
+	}
+}
+
+// Without a journal (openNodeJournal failed) there is no reset machinery: the
+// manager is nil and the committed flag stays false.
+func TestStartBlockPerNodeRebootManagerWithoutJournal(t *testing.T) {
+	manager, committed := startBlockPerNodeRebootManager(
+		context.Background(), nil, nil, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+
+	if manager != nil {
+		t.Fatal("a nil journal must not produce a reboot manager")
+	}
+	if committed() {
+		t.Fatal("committed must start false")
+	}
+}
+
+// A decision recorded in the still-running boot latches the manager, sets the
+// shared committed flag (the condition writer relies on it) and reports the
+// incident: the counter increments and a RebootDecisionResumed Warning event
+// lands on the SBR configuration object with both namespaces set.
+func TestStartBlockPerNodeRebootManagerResumesAndReports(t *testing.T) {
+	scheme := bpnRebootScheme(t)
+	config := bpnTestConfig("ns")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: bpnTestNodeName, UID: bpnTestNodeUID}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, node).Build()
+
+	journal := bpnJournal(t)
+	beforeCounter := testReadCounter(t, rebootDecisionsResumedCounter)
+	realReporter := bpnConfigEventReporter(c, "cfg", "ns", logr.Discard())
+
+	if err := journal.WriteArmingState(context.Background(), &bootunit.ArmingState{
+		Version: 1, Phase: bootunit.PhaseArmed, NodeUID: bpnTestNodeUID,
+		IncidentID: "incident-707", BeforeBootID: currentHostBootID(),
+		Source: bootunit.SourceAutonomous,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stopFeed int
+	// The shared flag is what the process exit path consults: it must flip
+	// with the resume so a committed decision keeps the watchdog armed.
+	var rebootCommitted atomic.Bool
+	manager, committed := startBlockPerNodeRebootManager(
+		context.Background(), journal, c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, func() { stopFeed++ },
+		&rebootCommitted, realReporter, logr.Discard())
+	if manager == nil {
+		t.Fatal("a journal must produce a reboot manager")
+	}
+	if !manager.Committed() || !committed() || !rebootCommitted.Load() {
+		t.Fatal("a same-boot decision must latch the manager and the committed flag")
+	}
+	if stopFeed != 1 {
+		t.Fatalf("stopFeeding called %d times, want exactly one", stopFeed)
+	}
+	// The counter must actually grow, and the Event must land on
+	// the configuration object with both namespaces set (the real reporter,
+	// not an injected callback).
+	deadline := time.Now().Add(2 * time.Second)
+	var event *corev1.Event
+	for event == nil && time.Now().Before(deadline) {
+		events := &corev1.EventList{}
+		if err := c.List(context.Background(), events); err != nil {
+			t.Fatal(err)
+		}
+		for i := range events.Items {
+			if events.Items[i].Reason == EventReasonRebootDecisionResumed {
+				event = &events.Items[i]
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if event == nil {
+		t.Fatal("the resumed event did not reach the configuration object")
+	}
+	if event.Namespace != "ns" || event.InvolvedObject.Namespace != "ns" ||
+		event.InvolvedObject.Kind != "StorageBasedRemediationConfig" ||
+		event.InvolvedObject.Name != "cfg" || event.Type != corev1.EventTypeWarning {
+		t.Fatalf("event = %+v, want a Warning on the config object with matching namespaces", event)
+	}
+	if !strings.Contains(event.Message, "incident-707") {
+		t.Fatalf("event message = %q, want the incident ID", event.Message)
+	}
+	if delta := testReadCounter(t, rebootDecisionsResumedCounter) - beforeCounter; delta != 1 {
+		t.Fatalf("resumed-decisions counter delta = %g, want 1", delta)
+	}
+}
+
+// testReadCounter reads a prometheus counter through its Collect path.
+func testReadCounter(t *testing.T, counter prometheus.Counter) float64 {
+	t.Helper()
+	var metric dto.Metric
+	if err := counter.Write(&metric); err != nil {
+		t.Fatal(err)
+	}
+	return metric.GetCounter().GetValue()
+}
+
+// The API-outage seam stays nil until the reachability classification lands:
+// storage loss alone never selects a reset and the manager never commits.
+func TestBlockPerNodeRebootLoopNeedsAPIOutageToReset(t *testing.T) {
+	journal := bpnJournal(t)
+	nodeUID, configUID := bpnTestNodeUID, bpnTestConfigUID
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: nodeUID, ConfigUID: configUID,
+		BootID:     func() string { return readBootID().String() },
+		Log:        logr.Discard(),
+		DetectOnly: false, Now: time.Now,
+	}
+	commitMu := sync.Mutex{}
+	commitCount := 0
+	manager.OnCommitted = func() { commitMu.Lock(); commitCount++; commitMu.Unlock() }
+
+	status := func() blockpernode.ProbeStatus {
+		// Storage is unhealthy and stays unhealthy.
+		return blockpernode.ProbeStatus{Failures: 1 << 20}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+
+	if manager.Committed() || commitCount != 0 {
+		t.Fatal("storage loss alone must never select a reset while the API seam is absent")
+	}
+}
+
+// The outage provider performs no reachability request while storage is
+// healthy: a healthy probe must never cost an API probe (no continuous
+// API checks). Storage loss alone, with the provider reporting API loss, still
+// selects no reset from a nil-provider seam; the point here is the provider
+// invocation policy.
+func TestBlockPerNodeRebootLoopProbesAPIOnlyWhenStorageUnhealthy(t *testing.T) {
+	journal := bpnJournal(t)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	var unhealthyEvaluations int
+	provider := blockPerNodeAPIOutage(func(storageUnhealthy bool) (bool, bool) {
+		if storageUnhealthy {
+			unhealthyEvaluations++
+		}
+		return false, false
+	})
+	unhealthy := false
+	status := func() blockpernode.ProbeStatus {
+		if unhealthy {
+			return blockpernode.ProbeStatus{Failures: 1 << 20}
+		}
+		return blockpernode.ProbeStatus{Healthy: true}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+	// Healthy storage: no evaluation with API-loss inputs ever runs.
+	time.Sleep(60 * time.Millisecond)
+	if unhealthyEvaluations != 0 {
+		t.Fatalf("API-loss evaluations with healthy storage = %d, want 0", unhealthyEvaluations)
+	}
+	// Storage turns unhealthy: the evaluations run.
+	unhealthy = true
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	if unhealthyEvaluations == 0 {
+		t.Fatal("the provider never saw an unhealthy storage verdict")
+	}
+	if manager.Committed() {
+		t.Fatal("a provider reporting no API loss must never commit a reset")
+	}
+}
+
+// A rejoin release without a verified enrollment binding retries the
+// enrollment instead of acting on missing identity: once the enrollment
+// returns a UID, the release proceeds under that binding.
+func TestBlockPerNodeRejoinLoopRetriesEnrollment(t *testing.T) {
+	scheme := bpnRebootScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&corev1.Node{}).Build()
+	releaser := &blockpernode.RejoinReleaser{
+		Client: c, NodeName: bpnTestNodeName, NodeUID: "",
+		RecoveryPeriod: 5 * time.Minute,
+		HealthyFor:     func() (time.Duration, bool) { return 10 * time.Minute, true },
+		Log:            logr.Discard(),
+	}
+	enrollCalls := 0
+	enroll := func() string {
+		enrollCalls++
+		return "enrolled-uid"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runBlockPerNodeRejoinLoop(ctx, releaser, enroll, 10*time.Millisecond, logr.Discard())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for releaser.NodeUID == "" && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if releaser.NodeUID != "enrolled-uid" {
+		t.Fatalf("release identity = %q; the loop must adopt the enrollment binding", releaser.NodeUID)
+	}
+	if enrollCalls == 0 {
+		t.Fatal("the loop never retried the enrollment")
+	}
+}
+
+// The decision loop must commit the protected reset once the provider
+// reports both API-loss inputs: storage unhealthy, the API unavailable
+// through the grace window, and a budget that permits one attempt. The
+// commitment lands in the real journal (durable arming record) and latches.
+func TestBlockPerNodeRebootLoopCommitsOnCombinedOutage(t *testing.T) {
+	journal := bpnJournal(t)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	commitMu := sync.Mutex{}
+	commitCount := 0
+	manager.OnCommitted = func() { commitMu.Lock(); commitCount++; commitMu.Unlock() }
+	// Load supplies the ledger the decision table consults and defaults the
+	// incident and epoch providers, exactly as the wiring's startup does.
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The provider's contract is honored by the loop test above: it runs
+	// only while storage is unhealthy. Here it reports the matured inputs.
+	provider := blockPerNodeAPIOutage(func(bool) (bool, bool) { return true, true })
+	status := func() blockpernode.ProbeStatus {
+		return blockpernode.ProbeStatus{Failures: 1 << 20}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		commitMu.Lock()
+		committed := manager.Committed() && commitCount == 1
+		commitMu.Unlock()
+		if committed {
+			// The decision must be durable in the journal, with the verified
+			// host boot ID the resume path compares.
+			arming, err := journal.ReadArmingState(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if arming == nil || arming.Phase != bootunit.PhaseArmed ||
+				arming.NodeUID != bpnTestNodeUID || arming.BeforeBootID == "" {
+				t.Fatalf("journal arming = %+v; the commitment is not durable", arming)
+			}
+			if decision := manager.Decide(true, true, true); decision != blockpernode.DecisionNoop {
+				t.Fatalf("decision after commitment = %s, want Noop", decision)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the loop never committed the combined-outage reset")
+}
+
+// Storage that recovers while the API evaluation is in flight must stop the
+// commitment: the loop rechecks storage after the evaluation and never lets
+// a decision ride the pre-check sample.
+func TestBlockPerNodeRebootLoopRechecksStorageAfterAPIEvaluation(t *testing.T) {
+	journal := bpnJournal(t)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	if err := manager.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Storage is unhealthy on the first sample; the provider's invocation is
+	// what "happens during" the evaluation, and it flips storage to healthy
+	// before the evaluation returns matured inputs.
+	var storageUnhealthy atomic.Bool
+	storageUnhealthy.Store(true)
+	status := func() blockpernode.ProbeStatus {
+		if storageUnhealthy.Load() {
+			return blockpernode.ProbeStatus{Failures: 1 << 20}
+		}
+		return blockpernode.ProbeStatus{Healthy: true}
+	}
+	provider := blockPerNodeAPIOutage(func(bool) (bool, bool) {
+		storageUnhealthy.Store(false) // storage recovers during the check
+		return true, true             // ... while the API stays unreachable
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
+		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+
+	time.Sleep(150 * time.Millisecond)
+	if manager.Committed() {
+		t.Fatal("the loop committed a reset on a storage sample taken before the API evaluation")
+	}
+}
+
+// The arming gate is wired only when the boot unit is enabled: with the
+// unit disabled there is no next-boot protection to demand, and a failed
+// flag write must never veto a reset the decision table permitted.
+func TestStartBlockPerNodeRebootManagerGateOnlyWithBootUnit(t *testing.T) {
+	scheme := bpnRebootScheme(t)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: bpnTestNodeName, UID: bpnTestNodeUID}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	oldEnabled := *bootUnitEnabled
+	defer func() { *bootUnitEnabled = oldEnabled }()
+
+	*bootUnitEnabled = false
+	manager, _ := startBlockPerNodeRebootManager(
+		context.Background(), bpnJournal(t), c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+	if manager == nil || manager.CreateFlag != nil {
+		t.Fatal("with the boot unit disabled the arming gate must not be wired")
+	}
+
+	*bootUnitEnabled = true
+	manager, _ = startBlockPerNodeRebootManager(
+		context.Background(), bpnJournal(t), c, bpnTestNodeName, "cfg", "ns",
+		false, RebootMethodSystemctlReboot, nil, &atomic.Bool{}, nil, logr.Discard())
+	if manager == nil || manager.CreateFlag == nil {
+		t.Fatal("with the boot unit enabled the arming gate must be wired")
+	}
+}
