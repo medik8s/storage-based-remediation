@@ -89,13 +89,18 @@ var _ = Describe("BlockPerNode bounded cleanup: lifecycle and watches", func() {
 				acceptedAgo: time.Second, oosDelay: time.Millisecond,
 				confirmedAgo: 2 * time.Second, cordoned: true, tainted: true,
 			})
-			harness := startCleanupManager(fixture, true)
+			// The blocking filter is installed before the manager starts, so
+			// the first reconcile the informer schedules already blocks on
+			// the Pod list and cannot publish an early result through the
+			// unfiltered transport.
+			harness := startCleanupManager(fixture, true, func(transport *cleanupTransport) {
+				transport.cleanupAddFilter(cleanupBlockRequest("GET", "/api/v1/pods"))
+			})
 			defer harness.Stop()
 
 			// A Node annotation change schedules the request through the
 			// Node watch, and the observation blocks on the Pod list. The
 			// ownership record and the assignment stay untouched.
-			harness.transport.cleanupAddFilter(cleanupBlockRequest("GET", "/api/v1/pods"))
 			node := envClaimLiveNode(fixture.node.Name)
 			node.Annotations["test.medik8s.io/trigger"] = "1"
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
@@ -146,6 +151,7 @@ var _ = Describe("BlockPerNode bounded cleanup: lifecycle and watches", func() {
 				confirmedAgo: 4 * time.Minute, terminal: ReasonOutOfServiceWaitCompleted,
 				cordoned: true, tainted: true,
 			})
+			started := time.Now()
 			harness := startCleanupManager(fixture, true)
 			defer harness.Stop()
 			recorded := envClaimLiveRequest(fixture.request)
@@ -158,10 +164,16 @@ var _ = Describe("BlockPerNode bounded cleanup: lifecycle and watches", func() {
 			node.Spec.Unschedulable = false
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 
+			// The repair must arrive before the periodic retry becomes due:
+			// the initial terminal reconcile schedules its own recheck one
+			// cordonRepairRecheck after the manager started, so a repair
+			// observed before that deadline came from the Node watch.
 			Eventually(func() bool {
 				return envClaimLiveNode(fixture.node.Name).Spec.Unschedulable
-			}, 20*time.Second, 200*time.Millisecond).Should(BeTrue(),
+			}, 8*time.Second, 200*time.Millisecond).Should(BeTrue(),
 				"a Node event still causes permitted restriction repair")
+			Expect(time.Since(started)).To(BeNumerically("<", cordonRepairRecheck),
+				"the Node watch scheduled the repair, not the periodic retry")
 
 			preserved := envClaimLiveRequest(fixture.request)
 			succeeded := preserved.GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded)

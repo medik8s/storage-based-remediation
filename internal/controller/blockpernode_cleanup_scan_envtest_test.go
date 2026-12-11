@@ -69,12 +69,24 @@ var _ = Describe("BlockPerNode bounded cleanup: live workload observation", func
 				To(BeNumerically(">", 0), "the attachment check never depends on the Pod check")
 		})
 
-		It("counts a terminating Pod and a terminating attachment as present", func() {
+		It("counts a terminating Pod as present", func() {
 			fixture := cleanupSetup(cleanupOptions{
 				acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 			})
 			pod := cleanupPod(fixture, "terminating-workload")
 			cleanupTerminating(pod)
+
+			_, err := cleanupPass(cleanupPeer(fixture), fixture)
+
+			Expect(err).NotTo(HaveOccurred())
+			cleanupRequireNoTerminal(fixture,
+				"a deleting Pod is not completed cleanup")
+		})
+
+		It("counts a terminating attachment as present", func() {
+			fixture := cleanupSetup(cleanupOptions{
+				acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
+			})
 			attachment := cleanupVolumeAttachment(fixture, envClaimName("va"), envClaimName("pv"))
 			cleanupTerminating(attachment)
 
@@ -82,7 +94,7 @@ var _ = Describe("BlockPerNode bounded cleanup: live workload observation", func
 
 			Expect(err).NotTo(HaveOccurred())
 			cleanupRequireNoTerminal(fixture,
-				"a deletion timestamp is not completed cleanup")
+				"a deleting attachment is not completed cleanup")
 		})
 	})
 

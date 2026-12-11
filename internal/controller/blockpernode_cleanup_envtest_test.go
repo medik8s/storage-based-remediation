@@ -305,6 +305,18 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 			Expect(err).To(HaveOccurred())
 			cleanupRequireNoResult(fixture)
 
+			// The taint of the first PATCH is live before the retry runs,
+			// with its owner, and the request still has no confirmation
+			// time: the retry must confirm the committed state, never
+			// produce it.
+			persisted := envClaimLiveNode(fixture.node.Name)
+			Expect(cleanupExactTaint(persisted)).NotTo(BeNil(),
+				"the lost-response PATCH committed before the retry")
+			Expect(envClaimOwnerRecord(persisted).OOSOwnerUID).
+				To(Equal(envClaimLiveRequest(fixture.request).UID))
+			Expect(envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt).To(BeNil(),
+				"no timer started from the lost response")
+
 			// The live Node already carries the taint: the fresh pass
 			// confirms it by reading, writes nothing new, and saves the time.
 			livePeer, _ := cleanupControlledReconciler(fixture, &cleanupTransport{})
@@ -501,11 +513,17 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 				NotTo(ContainElement(SBRRemediationFinalizer),
 					"the mutation raced the publication, not the first read")
 
-			// The fresh pass sees the lost finalizer and holds: the gate,
-			// not the captured decision, decides.
+			// The fresh pass sees the lost finalizer and recovers it first,
+			// exactly as the claim path does: without the finalizer the
+			// cleanup gate would hold the request forever, and a later
+			// deletion would release nothing. No result is written.
 			result, err := cleanupPass(peer, fixture)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0),
+				"the recovery requeues before the cleanup runs")
+			Expect(envClaimLiveRequest(fixture.request).Finalizers).
+				To(ContainElement(SBRRemediationFinalizer),
+					"an accepted peer request recovers its lost finalizer")
 			cleanupRequireNoTerminal(fixture)
 		})
 	})
@@ -528,6 +546,8 @@ var _ = Describe("BlockPerNode bounded cleanup: the delayed OOS peer path", func
 			// The expired window skips every workload read.
 			Expect(transport.cleanupCount("GET", "/api/v1/pods")).
 				To(BeZero(), "an expired window reads no workloads")
+			Expect(transport.cleanupCount("GET", "/apis/storage.k8s.io/v1/volumeattachments")).
+				To(BeZero(), "an expired window reads no attachments")
 			Expect(envClaimLiveRequest(fixture.request).Status.OOSConfirmedAt.Time).
 				To(Equal(stored.Time), "the saved time never moves")
 		})

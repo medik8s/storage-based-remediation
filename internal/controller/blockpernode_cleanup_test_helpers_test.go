@@ -198,16 +198,6 @@ func cleanupSeedTerminal(request *medik8sv1alpha1.StorageBasedRemediation, reaso
 	}
 }
 
-// cleanupSetConfirmed seeds the confirmation time when the fixture needs it
-// only later, for example after a deletion was observed.
-func cleanupSetConfirmed(fixture *cleanupFixture, confirmedAgo time.Duration) {
-	live := envClaimLiveRequest(fixture.request)
-	if live.Status.OOSConfirmedAt == nil {
-		live.Status.OOSConfirmedAt = &metav1.Time{Time: time.Now().Add(-confirmedAgo)}
-		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
-	}
-}
-
 // cleanupPeer builds a peer reconciler for the fixture, the same way the
 // claim specs build theirs.
 func cleanupPeer(fixture *cleanupFixture) *SBRRemediationReconciler {
@@ -758,8 +748,11 @@ func cleanupLoseResponse(method, pathContains string) cleanupFilter {
 }
 
 // cleanupStallPodListAfter lets the matching request through, then rewrites
-// the list to one item and an unshifting continuation token, so the next
-// page repeats the same token: the scan sees a page it cannot finish.
+// the list to one item and an unshifting continuation token: the next page
+// repeats the same token, and the repeated token itself is answered through
+// a synthetic successful page, so the scanner abandons the read on its own
+// repeated-token guard, through two accepted pages - never on an API error
+// that would end the list for a different reason.
 func cleanupStallPodList(nodeName string) cleanupFilter {
 	const stuckToken = "cleanup-stuck-token"
 	page := func(request *http.Request, base http.RoundTripper, token string) (*http.Response, error, bool) {
@@ -793,9 +786,22 @@ func cleanupStallPodList(nodeName string) cleanupFilter {
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
 		}, nil, true
 	}
+	repeated := func() (*http.Response, error, bool) {
+		// A synthetic successful page that carries the same token again:
+		// the repeated-token guard must abandon the list here.
+		list := &corev1.PodList{}
+		list.Continue = stuckToken
+		rewritten, err := json.Marshal(list)
+		Expect(err).NotTo(HaveOccurred())
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(string(rewritten))),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}, nil, true
+	}
 	return func(request *http.Request, base http.RoundTripper) (*http.Response, error, bool) {
 		if strings.Contains(request.URL.RawQuery, "continue="+stuckToken) {
-			return page(request, base, stuckToken)
+			return repeated()
 		}
 		return page(request, base, stuckToken)
 	}
@@ -818,10 +824,14 @@ type cleanupManager struct {
 // startCleanupManager starts an isolated manager for the fixture: the cache
 // is restricted to the fixture namespace, the listener ports are disabled,
 // and the reconciler wires the BlockPerNode watches and the reporting
-// worker. The Drive helper still calls Reconcile directly, which the queue
-// never sees. Every manager uses a unique controller name: the
-// controller-runtime name registry is process-wide.
-func startCleanupManager(fixture *cleanupFixture, controlled bool) *cleanupManager {
+// worker. Decorators configure the controlled transport before the manager
+// starts, so the first reconcile the informer schedules cannot slip past a
+// filter the spec installs. The Drive helper still calls Reconcile directly,
+// which the queue never sees. Every manager uses a unique controller name:
+// the controller-runtime name registry is process-wide.
+func startCleanupManager(
+	fixture *cleanupFixture, controlled bool, decorate ...func(*cleanupTransport),
+) *cleanupManager {
 	cleanupManagerCount.Add(1)
 	options := ctrl.Options{
 		Scheme:  k8sClient.Scheme(),
@@ -837,6 +847,9 @@ func startCleanupManager(fixture *cleanupFixture, controlled bool) *cleanupManag
 	var nodeClient kubernetes.Interface
 	if controlled {
 		harness.transport = &cleanupTransport{}
+		for _, decorateTransport := range decorate {
+			decorateTransport(harness.transport)
+		}
 		wrapped := harness.transport.cleanupConfig()
 		clientset, err := kubernetes.NewForConfig(wrapped)
 		Expect(err).NotTo(HaveOccurred())
@@ -921,11 +934,14 @@ func (m *cleanupManager) Stop() {
 }
 
 // cleanupEventRecorder returns a recorder whose Events the API server
-// stores, on a clientset the spec may control.
-func cleanupEventRecorder(clientset *kubernetes.Clientset) record.EventRecorder {
+// stores, on a clientset the spec may control, together with the shutdown
+// of the recorder's broadcaster: the harness stops it after the reporting
+// worker stops, so no spec leaks a sink watcher.
+func cleanupEventRecorder(clientset *kubernetes.Clientset) (record.EventRecorder, func()) {
 	broadcaster := record.NewBroadcaster()
 	broadcaster.StartRecordingToSink(&cleanupEventSink{clientset: clientset})
-	return broadcaster.NewRecorder(k8sClient.Scheme(), corev1.EventSource{Component: "cleanup-test"})
+	recorder := broadcaster.NewRecorder(k8sClient.Scheme(), corev1.EventSource{Component: "cleanup-test"})
+	return recorder, broadcaster.Shutdown
 }
 
 // cleanupEventSink adapts the typed Event client to the recorder's sink, in
@@ -1000,36 +1016,41 @@ func cleanupWatchRequest(fixture *cleanupFixture, body func()) []medik8sv1alpha1
 }
 
 // cleanupRequireAtomicResult checks the five-condition contract in the
-// watched version stream: the first observed version with a terminal result
-// contains all five values, and no observed version carries a partial set.
+// watched version stream: the first observed version with any terminal
+// condition contains all five values, and no observed version carries a
+// partial set - whichever condition the publication wrote first.
 func cleanupRequireAtomicResult(updates []medik8sv1alpha1.StorageBasedRemediation, reason string) {
 	observedResults := 0
 	for _, update := range updates {
-		succeeded := update.GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded)
-		if succeeded == nil {
+		terminal := []struct {
+			conditionType medik8sv1alpha1.SBRRemediationConditionType
+			status        metav1.ConditionStatus
+		}{
+			{medik8sv1alpha1.SBRRemediationConditionFencingSucceeded, metav1.ConditionTrue},
+			{medik8sv1alpha1.SBRRemediationConditionSucceeded, metav1.ConditionTrue},
+			{medik8sv1alpha1.SBRRemediationConditionReady, metav1.ConditionTrue},
+			{medik8sv1alpha1.SBRRemediationConditionProcessing, metav1.ConditionFalse},
+			{medik8sv1alpha1.SBRRemediationConditionFencingInProgress, metav1.ConditionFalse},
+		}
+		present := 0
+		for _, entry := range terminal {
+			if update.GetCondition(entry.conditionType) != nil {
+				present++
+			}
+		}
+		if present == 0 {
 			continue
 		}
 		observedResults++
 		// From the first version that reports a result, all five conditions
-		// must be present with the reason.
-		Expect(update.GetCondition(medik8sv1alpha1.SBRRemediationConditionFencingSucceeded).Status).
-			To(Equal(metav1.ConditionTrue))
-		Expect(update.GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded).Status).
-			To(Equal(metav1.ConditionTrue))
-		Expect(update.GetCondition(medik8sv1alpha1.SBRRemediationConditionReady).Status).
-			To(Equal(metav1.ConditionTrue))
-		Expect(update.GetCondition(medik8sv1alpha1.SBRRemediationConditionProcessing).Status).
-			To(Equal(metav1.ConditionFalse))
-		Expect(update.GetCondition(medik8sv1alpha1.SBRRemediationConditionFencingInProgress).Status).
-			To(Equal(metav1.ConditionFalse))
-		for _, conditionType := range []medik8sv1alpha1.SBRRemediationConditionType{
-			medik8sv1alpha1.SBRRemediationConditionFencingSucceeded,
-			medik8sv1alpha1.SBRRemediationConditionSucceeded,
-			medik8sv1alpha1.SBRRemediationConditionReady,
-			medik8sv1alpha1.SBRRemediationConditionProcessing,
-			medik8sv1alpha1.SBRRemediationConditionFencingInProgress,
-		} {
-			Expect(update.GetCondition(conditionType).Reason).To(Equal(reason))
+		// must be present, with the reason and the expected status.
+		Expect(present).To(Equal(len(terminal)),
+			"the terminal result is one update: no partial set may appear")
+		for _, entry := range terminal {
+			condition := update.GetCondition(entry.conditionType)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(entry.status))
+			Expect(condition.Reason).To(Equal(reason))
 		}
 	}
 	Expect(observedResults).To(BeNumerically(">", 0), "a terminal result must have been observed")

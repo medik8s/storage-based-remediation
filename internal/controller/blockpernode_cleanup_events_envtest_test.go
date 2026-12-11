@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -33,19 +35,26 @@ import (
 // changes the policy result.
 var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", func() {
 	// eventsHarness builds a peer whose findings reports a real reporting
-	// worker delivers over a real recorder. Every API operation of the peer,
+	// worker delivers over a real recorder, and whose stop also shuts the
+	// recorder's broadcaster down. Every API operation of the peer,
 	// including the Event sink, runs through the controlled transport.
 	eventsHarness := func(fixture *cleanupFixture, decorate ...func(*cleanupTransport)) (
-		*SBRRemediationReconciler, *cleanupTransport, func(),
+		*SBRRemediationReconciler, func(),
 	) {
 		transport := &cleanupTransport{}
 		peer, clientset := cleanupControlledReconciler(fixture, transport)
-		peer.Recorder = cleanupEventRecorder(clientset)
+		recorder, shutdownRecorder := cleanupEventRecorder(clientset)
+		peer.Recorder = recorder
 		for _, decorateTransport := range decorate {
 			decorateTransport(transport)
 		}
-		stop := startCleanupReportingWorker(peer)
-		return peer, transport, stop
+		stopWorker := startCleanupReportingWorker(peer)
+		return peer, func() {
+			// The worker stops first, so its last delivery attempt ends
+			// before the recorder stops accepting Events.
+			stopWorker()
+			shutdownRecorder()
+		}
 	}
 
 	reasonsOf := func(fixture *cleanupFixture) map[string]int {
@@ -82,7 +91,7 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 		Expect(k8sClient.Update(ctx, node)).To(Succeed())
 		before := envClaimLiveNode(fixture.node.Name)
 
-		peer, _, stopWorker := eventsHarness(fixture)
+		peer, stopWorker := eventsHarness(fixture)
 		defer stopWorker()
 
 		result, err := cleanupPass(peer, fixture)
@@ -102,7 +111,7 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 		fixture := cleanupSetup(cleanupOptions{
 			acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 		})
-		peer, _, stopWorker := eventsHarness(fixture,
+		peer, stopWorker := eventsHarness(fixture,
 			func(transport *cleanupTransport) {
 				transport.cleanupAddFilter(cleanupFailWith("GET", "/api/v1/pods", 403))
 			})
@@ -127,7 +136,7 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 			acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 		})
 		cleanupPod(fixture, "reported-workload")
-		peer, _, stopWorker := eventsHarness(fixture,
+		peer, stopWorker := eventsHarness(fixture,
 			func(transport *cleanupTransport) {
 				transport.cleanupAddFilter(
 					cleanupFailWith("GET", "/apis/storage.k8s.io/v1/volumeattachments", 403))
@@ -155,7 +164,7 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 			acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 		})
 		cleanupPod(fixture, "partially-seen-workload")
-		peer, _, stopWorker := eventsHarness(fixture,
+		peer, stopWorker := eventsHarness(fixture,
 			func(transport *cleanupTransport) {
 				transport.cleanupAddFilter(cleanupStallPodList(fixture.node.Name))
 			})
@@ -177,9 +186,13 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 			acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 		})
 		// The reservation succeeds, but the Event sink rejects every write.
-		peer, _, stopWorker := eventsHarness(fixture,
-			func(transport *cleanupTransport) {
-				transport.cleanupAddFilter(cleanupFailWith("POST", "/events", 500))
+		// The transport is captured through the decorator, so the spec can
+		// wait for the rejected delivery attempt itself.
+		var transport *cleanupTransport
+		peer, stopWorker := eventsHarness(fixture,
+			func(t *cleanupTransport) {
+				transport = t
+				t.cleanupAddFilter(cleanupFailWith("POST", "/events", 500))
 			})
 		defer stopWorker()
 
@@ -187,6 +200,15 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 		_, err := cleanupPass(peer, fixture)
 		Expect(err).NotTo(HaveOccurred())
 		cleanupRequireNoTerminal(fixture, "a remaining workload keeps the request open")
+
+		// Wait for the rejected Event POST: the reporting worker reserves
+		// the hash first and delivers second, so this proves the release is
+		// tested after an actual sink rejection, without an ordering race
+		// against the finalizer update below.
+		Eventually(func() int {
+			return transport.cleanupCount("POST", "/events")
+		}, 10*time.Second, 200*time.Millisecond).Should(BeNumerically(">=", 1),
+			"the Event POST reached the rejecting sink")
 
 		// The deletion decision and the release never wait for Event
 		// delivery. The reporting worker can patch the request metadata at
@@ -223,7 +245,7 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 			acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 		})
 		cleanupPod(fixture, "stable-workload")
-		peer, _, stopWorker := eventsHarness(fixture)
+		peer, stopWorker := eventsHarness(fixture)
 		defer stopWorker()
 
 		_, err := cleanupPass(peer, fixture)
@@ -234,7 +256,7 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 
 		// The same findings through a replacement peer: the reserved hash
 		// suppresses the duplicate report.
-		replacement, _, stopSecond := eventsHarness(fixture)
+		replacement, stopSecond := eventsHarness(fixture)
 		defer stopSecond()
 		_, err = cleanupPass(replacement, fixture)
 		Expect(err).NotTo(HaveOccurred())
@@ -249,18 +271,31 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 		fixture := cleanupSetup(cleanupOptions{
 			acceptedAgo: time.Second, oosDelay: time.Millisecond, confirmedAgo: 2 * time.Second,
 		})
-		peer, _, stopWorker := eventsHarness(fixture,
+		// The reservation PATCH parks until its own operation deadline ends
+		// it, and signals both ends of its lifecycle, so the spec asserts
+		// that the reporting timeout - not the manager shutdown - is what
+		// dropped the reservation.
+		patchStarted := make(chan struct{}, 1)
+		patchEnded := make(chan error, 1)
+		peer, stopWorker := eventsHarness(fixture,
 			func(transport *cleanupTransport) {
-				// The reporting metadata operation waits past its own
-				// deadline; the worker drops the report.
 				transport.cleanupAddFilter(func(
 					request *http.Request, _ http.RoundTripper,
 				) (*http.Response, error, bool) {
 					if request.Method == http.MethodPatch &&
 						strings.Contains(request.URL.Path, "/storagebasedremediations/") &&
 						!strings.HasSuffix(request.URL.Path, "/status") {
+						select {
+						case patchStarted <- struct{}{}:
+						default:
+						}
 						<-request.Context().Done()
-						return nil, request.Context().Err(), true
+						err := request.Context().Err()
+						select {
+						case patchEnded <- err:
+						default:
+						}
+						return nil, err, true
 					}
 					return nil, nil, false
 				})
@@ -273,6 +308,29 @@ var _ = Describe("BlockPerNode bounded cleanup: optional change-only Events", fu
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		cleanupRequireNoTerminal(fixture)
+		Eventually(func() bool {
+			select {
+			case <-patchStarted:
+				return true
+			default:
+				return false
+			}
+		}, 5*time.Second, 100*time.Millisecond).Should(BeTrue(),
+			"the reservation PATCH started")
+
+		var ended error
+		Eventually(func() error {
+			select {
+			case ended = <-patchEnded:
+				return nil
+			default:
+				return errors.New("the reservation PATCH has not ended yet")
+			}
+		}, cleanupReportOperationTimeout+5*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(ended).To(Equal(context.DeadlineExceeded),
+			"the reporting operation timeout ends the reservation, not the manager stop")
+
+		// The dropped report stores no hash and emits no Events.
 		Consistently(func() int {
 			return len(cleanupStoredEvents(fixture))
 		}, 2*time.Second, 200*time.Millisecond).Should(BeZero(),
