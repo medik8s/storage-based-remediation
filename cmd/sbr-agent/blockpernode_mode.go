@@ -334,7 +334,7 @@ func runBlockPerNodeMode(
 		// own streak tracking, so a failure and recovery lying between two
 		// evaluations cannot keep a stale health window.
 		go runBlockPerNodeRebootLoop(ctx, rebootManager, apiOutage,
-			probe.Status, maxFailures, interval, *autonomousRebootRecoveryPeriodFlag,
+			probe.Status, maxFailures, interval, timeout, *autonomousRebootRecoveryPeriodFlag,
 			configEvent, log)
 		// The rejoin release retries the enrollment when the startup binding
 		// is missing (for example the API was unreachable at agent start):
@@ -745,7 +745,7 @@ func runBlockPerNodeRebootLoop(
 	apiOutage blockPerNodeAPIOutage,
 	status func() blockpernode.ProbeStatus,
 	maxFailures int,
-	interval time.Duration,
+	interval, probeTimeout time.Duration,
 	recoveryPeriod time.Duration,
 	configEvent func(eventType, reason, message string),
 	log logr.Logger,
@@ -761,8 +761,14 @@ func runBlockPerNodeRebootLoop(
 		storageUnhealthy := probeStatus.Failures >= maxFailures
 		// The budget epoch clears only from the probe's own streak: a
 		// recovery interrupts the window at the transition, never between
-		// two evaluations.
-		if manager != nil && probeStatus.Healthy && !probeStatus.HealthySince.IsZero() {
+		// two evaluations. The observation standard applies here as well,
+		// not only inside the probe: the window advances on a claimed
+		// healthy run only while results stay fresh at the decision point
+		// (SAF-04: failed or expired probes and gaps in fresh observations
+		// restart the timer), so a status whose healthy run predates an
+		// unobserved gap cannot credit time nobody observed.
+		if manager != nil && probeStatus.Healthy && !probeStatus.HealthySince.IsZero() &&
+			time.Since(probeStatus.LastAttemptAt) <= probeTimeout+interval {
 			manager.ObserveHealthySince(probeStatus.HealthySince, time.Now(), recoveryPeriod)
 		}
 		var apiUnavailable, combinedOutage bool

@@ -192,7 +192,7 @@ func TestBlockPerNodeRebootLoopNeedsAPIOutageToReset(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
-		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+		1, 10*time.Millisecond, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
 	time.Sleep(80 * time.Millisecond)
 	cancel()
 
@@ -229,7 +229,7 @@ func TestBlockPerNodeRebootLoopProbesAPIOnlyWhenStorageUnhealthy(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
-		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+		1, 10*time.Millisecond, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
 	// Healthy storage: no evaluation with API-loss inputs ever runs.
 	time.Sleep(60 * time.Millisecond)
 	if unhealthyEvaluations != 0 {
@@ -310,7 +310,7 @@ func TestBlockPerNodeRebootLoopCommitsOnCombinedOutage(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
-		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+		1, 10*time.Millisecond, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -369,7 +369,7 @@ func TestBlockPerNodeRebootLoopRechecksStorageAfterAPIEvaluation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go runBlockPerNodeRebootLoop(ctx, manager, provider, status,
-		1, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
+		1, 10*time.Millisecond, 10*time.Millisecond, 5*time.Minute, nil, logr.Discard())
 
 	time.Sleep(150 * time.Millisecond)
 	if manager.Committed() {
@@ -469,7 +469,7 @@ func TestBlockPerNodeRebootLoopDoesNotCreditTimeTheProbeNeverAnswered(t *testing
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
-			1, 10*time.Millisecond, period, nil, logr.Discard())
+			1, 10*time.Millisecond, 500*time.Millisecond, period, nil, logr.Discard())
 		time.Sleep(80 * time.Millisecond)
 		cancel()
 
@@ -492,7 +492,7 @@ func TestBlockPerNodeRebootLoopDoesNotCreditTimeTheProbeNeverAnswered(t *testing
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
-			1, 10*time.Millisecond, period, nil, logr.Discard())
+			1, 10*time.Millisecond, 500*time.Millisecond, period, nil, logr.Discard())
 		time.Sleep(80 * time.Millisecond)
 		cancel()
 
