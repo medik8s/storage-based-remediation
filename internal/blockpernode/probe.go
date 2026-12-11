@@ -284,7 +284,7 @@ func (p *Probe) recordSuccess(frame sbdprotocol.PerNodeHeartbeat) {
 	stale := !p.lastResult.IsZero() && now.Sub(p.lastResult) > p.Timeout+p.Interval
 
 	if !p.healthy || p.healthySince.IsZero() || stale {
-		p.healthySince = time.Now()
+		p.healthySince = now
 	}
 	p.lastResult = now
 
