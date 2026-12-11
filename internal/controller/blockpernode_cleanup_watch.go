@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
@@ -49,6 +50,8 @@ type cleanupScanRegistry struct {
 type cleanupScanEntry struct {
 	key       types.NamespacedName
 	configUID types.UID
+	nodeName  string
+	nodeUID   types.UID
 	cancel    context.CancelFunc
 }
 
@@ -56,13 +59,18 @@ func newCleanupScanRegistry() *cleanupScanRegistry {
 	return &cleanupScanRegistry{entries: map[types.UID]cleanupScanEntry{}}
 }
 
-// register records the scan and returns how to remove it.
+// register records the scan and returns how to remove it. The scan also
+// names its bound Node identity, so a Node event that invalidated that
+// identity can cancel it.
 func (r *cleanupScanRegistry) register(
-	crUID types.UID, key types.NamespacedName, configUID types.UID, cancel context.CancelFunc,
+	crUID types.UID, key types.NamespacedName, configUID types.UID,
+	nodeName string, nodeUID types.UID, cancel context.CancelFunc,
 ) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.entries[crUID] = cleanupScanEntry{key: key, configUID: configUID, cancel: cancel}
+	r.entries[crUID] = cleanupScanEntry{
+		key: key, configUID: configUID, nodeName: nodeName, nodeUID: nodeUID, cancel: cancel,
+	}
 }
 
 // unregister removes the scan entry. It is a no-op when the scan already
@@ -101,6 +109,35 @@ func (r *cleanupScanRegistry) cancelForConfig(configUID types.UID) {
 	}
 }
 
+// cancelInvalidatedNode cancels every scan whose bound Node identity no
+// longer matches the Node that produced the event. A liveUID of empty means
+// the Node is gone, so every scan bound to its name is invalidated; a
+// non-empty liveUID keeps the scans bound to that identity and cancels the
+// scans of a replaced Node under the same name.
+func (r *cleanupScanRegistry) cancelInvalidatedNode(nodeName string, liveUID types.UID) {
+	if nodeName == "" {
+		return
+	}
+	r.mu.Lock()
+	var cancels []context.CancelFunc
+	for uid, entry := range r.entries {
+		if entry.nodeName != nodeName {
+			continue
+		}
+		if liveUID != "" && entry.nodeUID == liveUID {
+			continue
+		}
+		cancels = append(cancels, entry.cancel)
+		delete(r.entries, uid)
+	}
+	r.mu.Unlock()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
+		}
+	}
+}
+
 // setupBlockPerNodeCleanupWatches adds the BlockPerNode-only watch wiring:
 // remediation CRs through a handler that also cancels affected scans, the
 // configurations that bound them, and the Nodes that carry them. Watch
@@ -111,13 +148,18 @@ func (r *SBRRemediationReconciler) setupBlockPerNodeCleanupWatches(
 	mgr ctrl.Manager, blder *builder.Builder,
 ) error {
 	// The bound-request indexes let the configuration and Node handlers
-	// select reconciliation keys from the manager's cache alone.
+	// select reconciliation keys from the manager's cache alone: the Node
+	// handler looks up requests by their saved Node UID and by the name of
+	// the Node they target.
 	for field, extract := range map[string]func(*medik8sv1alpha1.StorageBasedRemediation) []string{
 		"status.configUID": func(sbr *medik8sv1alpha1.StorageBasedRemediation) []string {
 			return []string{string(sbr.Status.ConfigUID)}
 		},
 		"status.nodeUID": func(sbr *medik8sv1alpha1.StorageBasedRemediation) []string {
 			return []string{string(sbr.Status.NodeUID)}
+		},
+		"targetNodeName": func(sbr *medik8sv1alpha1.StorageBasedRemediation) []string {
+			return []string{targetNodeName(sbr)}
 		},
 	} {
 		if err := mgr.GetFieldIndexer().IndexField(context.Background(),
@@ -139,20 +181,29 @@ func (r *SBRRemediationReconciler) setupBlockPerNodeCleanupWatches(
 		handler.EnqueueRequestsFromMapFunc(r.mapConfigEvent), builder.WithPredicates(configPermitsCleanupChange{}))
 
 	// The target Nodes: enqueue the requests that name the Node or are bound
-	// to its UID. The reconcile re-checks everything live before it acts.
-	blder.Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeEvent))
+	// to its UID, and cancel the scans whose bound Node identity the event
+	// invalidated: a deleted Node, or a replacement with a new UID under the
+	// same name, ends every scan bound to the old identity.
+	blder.Watches(&corev1.Node{}, r.cleanupNodeHandler())
 	return nil
 }
 
 // cleanupRequestHandler enqueues the request that changed, and cancels the
 // scan that the change invalidated. The reporting annotation alone cancels
-// nothing: it cannot change cleanup eligibility.
+// nothing and enqueues nothing: it cannot change cleanup eligibility, and a
+// report reservation would otherwise re-run a full scan on every peer for
+// the cost of an annotation write.
 func (r *SBRRemediationReconciler) cleanupRequestHandler() handler.EventHandler {
 	return handler.Funcs{
 		CreateFunc: func(_ context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			enqueueRequest(q, e.Object)
 		},
 		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldRequest, okOld := e.ObjectOld.(*medik8sv1alpha1.StorageBasedRemediation)
+			newRequest, okNew := e.ObjectNew.(*medik8sv1alpha1.StorageBasedRemediation)
+			if okOld && okNew && cleanupReportingOnlyChange(oldRequest, newRequest) {
+				return
+			}
 			enqueueRequest(q, e.ObjectNew)
 			r.cancelScanOnChange(e.ObjectOld, e.ObjectNew)
 			log.FromContext(ctx).V(1).Info("BlockPerNode request event", "request", nameOf(e.ObjectNew))
@@ -167,6 +218,30 @@ func (r *SBRRemediationReconciler) cleanupRequestHandler() handler.EventHandler 
 			enqueueRequest(q, e.Object)
 		},
 	}
+}
+
+// cleanupReportingOnlyChange reports whether an update changed nothing but
+// the reporting annotation: such an update cannot change cleanup
+// eligibility, so it must not enqueue another peer reconciliation.
+func cleanupReportingOnlyChange(oldRequest, newRequest *medik8sv1alpha1.StorageBasedRemediation) bool {
+	if oldRequest.UID != newRequest.UID {
+		return false
+	}
+	annotations := func(request *medik8sv1alpha1.StorageBasedRemediation) map[string]string {
+		copied := map[string]string{}
+		for key, value := range request.Annotations {
+			if key != cleanupFindingsHashAnnotation {
+				copied[key] = value
+			}
+		}
+		return copied
+	}
+	return equality.Semantic.DeepEqual(oldRequest.Spec, newRequest.Spec) &&
+		equality.Semantic.DeepEqual(oldRequest.Status, newRequest.Status) &&
+		equality.Semantic.DeepEqual(oldRequest.Labels, newRequest.Labels) &&
+		equality.Semantic.DeepEqual(annotations(oldRequest), annotations(newRequest)) &&
+		equality.Semantic.DeepEqual(oldRequest.Finalizers, newRequest.Finalizers) &&
+		oldRequest.DeletionTimestamp.Equal(newRequest.DeletionTimestamp)
 }
 
 func enqueueRequest(q workqueue.TypedRateLimitingInterface[reconcile.Request], object client.Object) {
@@ -267,12 +342,23 @@ func equalTimes(a, b *metav1.Time) bool {
 
 // configPermitsCleanupChange passes configuration events that can change
 // whether this policy may act: entering detect-only mode, starting deletion,
-// or leaving BlockPerNode mode.
+// or leaving BlockPerNode mode. Status-only updates pass nothing: they
+// cannot change cleanup eligibility, and cancelling bound scans for them
+// only takes away their chance to finish early.
 type configPermitsCleanupChange struct{}
 
-func (configPermitsCleanupChange) Create(_ event.CreateEvent) bool   { return false }
-func (configPermitsCleanupChange) Delete(_ event.DeleteEvent) bool   { return true }
-func (configPermitsCleanupChange) Update(e event.UpdateEvent) bool   { return true }
+func (configPermitsCleanupChange) Create(_ event.CreateEvent) bool { return false }
+func (configPermitsCleanupChange) Delete(_ event.DeleteEvent) bool { return true }
+func (configPermitsCleanupChange) Update(e event.UpdateEvent) bool {
+	oldConfig, okOld := e.ObjectOld.(*medik8sv1alpha1.StorageBasedRemediationConfig)
+	newConfig, okNew := e.ObjectNew.(*medik8sv1alpha1.StorageBasedRemediationConfig)
+	if !okOld || !okNew {
+		return true
+	}
+	return oldConfig.Spec.IsBlockPerNodeMode() != newConfig.Spec.IsBlockPerNodeMode() ||
+		oldConfig.Spec.GetDetectOnlyMode() != newConfig.Spec.GetDetectOnlyMode() ||
+		!oldConfig.DeletionTimestamp.Equal(newConfig.DeletionTimestamp)
+}
 func (configPermitsCleanupChange) Generic(_ event.GenericEvent) bool { return false }
 
 // mapConfigEvent cancels the scans bound to a configuration that no longer
@@ -301,29 +387,98 @@ func (r *SBRRemediationReconciler) mapConfigEvent(
 	return requests
 }
 
+// cleanupNodeHandler routes Node events to the requests that name the Node
+// or are bound to its UID, and cancels the scans whose bound Node identity
+// the event invalidated. A Node event for an unchanged identity never
+// cancels a scan; the reconcile that the event schedules re-checks
+// everything live.
+func (r *SBRRemediationReconciler) cleanupNodeHandler() handler.EventHandler {
+	enqueue := func(
+		ctx context.Context, object client.Object,
+		q workqueue.TypedRateLimitingInterface[reconcile.Request],
+	) {
+		for _, request := range r.mapNodeEvent(ctx, object) {
+			q.Add(request)
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			// A Node appeared under a name that older scans may still be
+			// bound to with another UID: those scans observe a replaced
+			// Node and are cancelled.
+			if node, ok := e.Object.(*corev1.Node); ok {
+				r.cleanupScans.cancelInvalidatedNode(node.Name, node.UID)
+			}
+			enqueue(ctx, e.Object, q)
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if oldNode, okOld := e.ObjectOld.(*corev1.Node); okOld {
+				if newNode, okNew := e.ObjectNew.(*corev1.Node); okNew && newNode.UID != oldNode.UID {
+					// The name carries a new identity: only scans bound to
+					// the live UID may continue.
+					r.cleanupScans.cancelInvalidatedNode(oldNode.Name, newNode.UID)
+				}
+			}
+			enqueue(ctx, e.ObjectNew, q)
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if node, ok := e.Object.(*corev1.Node); ok {
+				// The Node is gone: every scan bound to its name is
+				// invalidated, whatever UID each one captured.
+				r.cleanupScans.cancelInvalidatedNode(node.Name, "")
+			}
+			enqueue(ctx, e.Object, q)
+		},
+		GenericFunc: func(ctx context.Context, e event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, e.Object, q)
+		},
+	}
+}
+
 // mapNodeEvent enqueues the requests whose target name or saved Node UID
-// selects the Node that changed. The cached list only selects reconciliation
-// keys; the reconcile reads the live Node before it decides anything.
+// selects the Node that changed. The indexed cache lookups select the
+// reconciliation keys; the reconcile reads the live Node before it decides
+// anything. A request that names the Node but is bound to another UID holds
+// on its own gates, so its events are not scheduled here.
 func (r *SBRRemediationReconciler) mapNodeEvent(
 	ctx context.Context, object client.Object,
 ) []reconcile.Request {
 	node, ok := object.(*corev1.Node)
-	if !ok {
+	if !ok || node.Name == "" {
 		return nil
 	}
-	var requests medik8sv1alpha1.StorageBasedRemediationList
-	if err := r.List(ctx, &requests); err != nil {
-		log.FromContext(ctx).Error(err, "BlockPerNode Node event: cannot list requests")
-		return nil
-	}
-	mapped := make([]reconcile.Request, 0, len(requests.Items))
-	for i := range requests.Items {
-		sbr := &requests.Items[i]
-		if targetNodeName(sbr) == node.Name || (node.UID != "" && sbr.Status.NodeUID == node.UID) {
-			mapped = append(mapped, reconcile.Request{NamespacedName: types.NamespacedName{
-				Namespace: sbr.Namespace, Name: sbr.Name,
-			}})
+	keyed := map[types.NamespacedName]reconcile.Request{}
+	if node.UID != "" {
+		// Every request bound to the Node identity, including requests that
+		// target the Node under another name.
+		var bound medik8sv1alpha1.StorageBasedRemediationList
+		if err := r.List(ctx, &bound, client.MatchingFields{"status.nodeUID": string(node.UID)}); err != nil {
+			log.FromContext(ctx).Error(err, "BlockPerNode Node event: cannot list UID-bound requests")
+			return nil
 		}
+		for i := range bound.Items {
+			key := types.NamespacedName{Namespace: bound.Items[i].Namespace, Name: bound.Items[i].Name}
+			keyed[key] = reconcile.Request{NamespacedName: key}
+		}
+	}
+	// Every request that targets the Node by name and is not bound to
+	// another Node identity.
+	var named medik8sv1alpha1.StorageBasedRemediationList
+	if err := r.List(ctx, &named, client.MatchingFields{"targetNodeName": node.Name}); err != nil {
+		log.FromContext(ctx).Error(err, "BlockPerNode Node event: cannot list name-bound requests")
+		return nil
+	}
+	for i := range named.Items {
+		sbr := &named.Items[i]
+		if sbr.Status.NodeUID != "" && sbr.Status.NodeUID != node.UID {
+			continue
+		}
+		key := types.NamespacedName{Namespace: sbr.Namespace, Name: sbr.Name}
+		keyed[key] = reconcile.Request{NamespacedName: key}
+	}
+	mapped := make([]reconcile.Request, 0, len(keyed))
+	for _, request := range keyed {
+		mapped = append(mapped, request)
 	}
 	return mapped
 }

@@ -204,7 +204,11 @@ func (r *SBRRemediationReconciler) submitTaintConflictReport(
 		key:             client.ObjectKeyFromObject(remediation),
 		crUID:           remediation.UID,
 		resourceVersion: remediation.ResourceVersion,
-		hash:            hashCleanupFindings("conflict", string(remediation.UID), nodeName),
+		// The hash names the phase the conflict was observed in, so a
+		// conflict that returns in another phase is reported again instead
+		// of being suppressed by the reservation of an earlier phase.
+		hash: hashCleanupFindings("conflict", cleanupConflictPhase(remediation),
+			string(remediation.UID), nodeName),
 		events: []cleanupReportEvent{{
 			eventType: "Warning",
 			reason:    ReasonOutOfServiceTaintConflict,
@@ -213,13 +217,28 @@ func (r *SBRRemediationReconciler) submitTaintConflictReport(
 	})
 }
 
+// cleanupConflictPhase names the cleanup phase a conflict report describes.
+func cleanupConflictPhase(remediation *medik8sv1alpha1.StorageBasedRemediation) string {
+	switch {
+	case cleanupTerminalRecorded(remediation):
+		return "completed"
+	case remediation.Status.OOSConfirmedAt != nil:
+		return "observing"
+	default:
+		return "unconfirmed"
+	}
+}
+
 // cleanupConflictMessage states the exact-taint value conflict. The sentence
-// about the cleanup window is selected from the saved confirmation state:
-// the restoration paths also report conflicts while a saved window exists.
+// it selects from the saved state never presents a finished observation as
+// a running one.
 func cleanupConflictMessage(remediation *medik8sv1alpha1.StorageBasedRemediation, nodeName string) string {
 	window := "No cleanup observation window has started."
-	if remediation.Status.OOSConfirmedAt != nil {
+	switch cleanupConflictPhase(remediation) {
+	case "observing":
 		window = "The saved observation window continues unchanged."
+	case "completed":
+		window = "The cleanup already completed; SBR preserves the saved confirmation time."
 	}
 	return fmt.Sprintf(
 		"Node %s carries a taint with the OutOfService key and effect but another value. "+
@@ -253,18 +272,10 @@ func (f *cleanupFindings) report(remediation *medik8sv1alpha1.StorageBasedRemedi
 	if established := len(f.pods) + len(f.attachments); established > 0 {
 		var parts []string
 		if count := len(f.pods); count > 0 {
-			wording := fmt.Sprintf("%d Pod(s)", count)
-			if f.incompletePods {
-				wording = "at least " + wording
-			}
-			parts = append(parts, wording)
+			parts = append(parts, cleanupCountWording(f, "Pod", count))
 		}
 		if count := len(f.attachments); count > 0 {
-			wording := fmt.Sprintf("%d VolumeAttachment(s)", count)
-			if f.incompleteAttachments {
-				wording = "at least " + wording
-			}
-			parts = append(parts, wording)
+			parts = append(parts, cleanupCountWording(f, "VolumeAttachment", count))
 		}
 		events = append(events, cleanupReportEvent{
 			eventType: "Normal",
@@ -305,6 +316,21 @@ func (f *cleanupFindings) report(remediation *medik8sv1alpha1.StorageBasedRemedi
 
 func podsKey(uids []string) string {
 	return "pods:" + strings.Join(uids, ",")
+}
+
+// cleanupCountWording states one observed count. An unfinished list makes
+// the count a lower bound, and an identity check that could not complete
+// makes it a candidate count: the recorded objects may still be the managed
+// agent or its probe, so they are never presented as established workloads.
+func cleanupCountWording(f *cleanupFindings, kind string, count int) string {
+	switch {
+	case f.incompleteExclusions:
+		return fmt.Sprintf("up to %d %s(s), which may include the managed agent or probe", count, kind)
+	case kind == "Pod" && f.incompletePods, kind == "VolumeAttachment" && f.incompleteAttachments:
+		return fmt.Sprintf("at least %d %s(s)", count, kind)
+	default:
+		return fmt.Sprintf("%d %s(s)", count, kind)
+	}
 }
 
 func attachmentsKey(uids []string) string {

@@ -115,7 +115,8 @@ func (r *SBRRemediationReconciler) runCleanupScan(
 	scanCtx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
 	r.cleanupScans.register(remediation.UID, client.ObjectKeyFromObject(remediation),
-		remediation.Status.ConfigUID, cancel)
+		remediation.Status.ConfigUID, targetNodeName(remediation), remediation.Status.NodeUID,
+		cancel)
 	defer r.cleanupScans.unregister(remediation.UID)
 
 	findings := newCleanupFindings()
@@ -137,8 +138,10 @@ func (r *SBRRemediationReconciler) runCleanupScan(
 		findings.incompleteNode = true
 	case err != nil && errors.Is(err, errCannotAct):
 		// A live check rejected the request. Only a started deletion
-		// preempts the plan's release path; any other hold requeues.
-		fresh, readErr := r.liveCleanupRequest(ctx, remediation)
+		// preempts the plan's release path; any other hold requeues. The
+		// follow-up read runs under its own short deadline, so a stalled
+		// API cannot hold the reconcile worker after the cancellation.
+		fresh, readErr := r.followUpLiveRequest(ctx, remediation)
 		if readErr == nil && !fresh.DeletionTimestamp.IsZero() {
 			return cleanupScanOutcome{findings: findings, deleting: true}, nil
 		}
@@ -220,15 +223,35 @@ func (r *SBRRemediationReconciler) runCleanupScan(
 		}
 	}
 
-	// A cancelled or expired scan reads the live request again with the
-	// parent context: an observed deletion preempts every later step.
+	// A cancelled or expired scan reads the live request again under its own
+	// short deadline: an observed deletion preempts every later step. Any
+	// other outcome of a cancelled scan is incomplete - including reads that
+	// had finished before the cancellation - so observations from a scan the
+	// window or the policy ended mid-flight never count as complete early
+	// evidence. The pre-scan gate applies the same rule.
 	if scanCtx.Err() != nil {
-		fresh, err := r.liveCleanupRequest(ctx, remediation)
-		if err == nil && !fresh.DeletionTimestamp.IsZero() {
+		fresh, err := r.followUpLiveRequest(ctx, remediation)
+		switch {
+		case err != nil:
+			return cleanupScanOutcome{}, err
+		case !fresh.DeletionTimestamp.IsZero():
 			return cleanupScanOutcome{findings: findings, deleting: true}, nil
+		default:
+			findings.incompleteNode = true
 		}
 	}
 	return cleanupScanOutcome{findings: findings}, nil
+}
+
+// followUpLiveRequest reads the live request with its own short deadline, so
+// a stalled API response cannot hold the reconcile worker after the scan's
+// shared context ended.
+func (r *SBRRemediationReconciler) followUpLiveRequest(
+	ctx context.Context, expected *medik8sv1alpha1.StorageBasedRemediation,
+) (*medik8sv1alpha1.StorageBasedRemediation, error) {
+	readCtx, cancel := context.WithTimeout(ctx, cleanupFollowUpReadTimeout)
+	defer cancel()
+	return r.liveCleanupRequest(readCtx, expected)
 }
 
 // group carries one goroutine's result to the coordinating scan.

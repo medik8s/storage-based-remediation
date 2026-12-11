@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -901,7 +902,14 @@ func (r *SBRRemediationReconciler) SetupWithManager(mgr ctrl.Manager, suffix str
 		// BlockPerNode only: the request watches also cancel affected
 		// cleanup scans, the bound configurations and the target Nodes are
 		// watched, and the optional reporting worker runs for the
-		// manager's lifetime.
+		// manager's lifetime. The bounded cleanup scans run inside
+		// reconciles, so more workers keep one request's blocked
+		// observation from delaying another request's deletion and
+		// release. The workqueue still processes one request key at a
+		// time.
+		blder = blder.WithOptions(controller.Options{
+			MaxConcurrentReconciles: cleanupMaxConcurrentReconciles,
+		})
 		if err := r.setupBlockPerNodeCleanupWatches(mgr, blder); err != nil {
 			logger.Error(err, "Failed to setup BlockPerNode cleanup watches")
 			return err

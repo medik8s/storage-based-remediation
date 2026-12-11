@@ -402,8 +402,20 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 	// OutOfService confirmation and the bounded workload observation. The
 	// dispatch runs before the assignment resolution, and it never checks
 	// NHC origin. An accepted request without saved bindings stays pending
-	// here: the claim path below supplies them before acceptance.
+	// here: the claim path below supplies them before acceptance. A peer
+	// request that lost its SBR finalizer recovers it before the cleanup:
+	// without it, the cleanup gate would hold the request forever, and a
+	// later deletion would release nothing. The recovery repeats the claim
+	// path's own write.
 	if shouldCleanupAsPeer(remediation, r.ownNodeName) {
+		if !hasFinalizer(remediation) {
+			patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			controllerutil.AddFinalizer(remediation, SBRRemediationFinalizer)
+			if err := r.Patch(ctx, remediation, patch); err != nil {
+				return requeueOnConflict(err)
+			}
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return r.cleanupBlockPerNode(ctx, remediation)
 	}
 

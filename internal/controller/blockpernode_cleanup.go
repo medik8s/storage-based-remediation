@@ -48,6 +48,21 @@ const (
 	// configurable: a peer replacement must not extend it.
 	cleanupObservationWindow = 3 * time.Minute
 
+	// cleanupFollowUpReadTimeout bounds the live request reads that run after
+	// a scan or a Node write already ended its own context: without it, a
+	// stalled read there would hold the reconcile worker with no deadline of
+	// its own.
+	cleanupFollowUpReadTimeout = 10 * time.Second
+
+	// cleanupMaxConcurrentReconciles is the worker count of the BlockPerNode
+	// remediation controller. The bounded workload observation runs inside a
+	// reconcile and can hold one worker for the remaining observation window,
+	// so several workers keep one request's blocked scan from delaying the
+	// deletion and release of an unrelated request. The workqueue still
+	// processes one request key at a time, so per-request ordering never
+	// changes.
+	cleanupMaxConcurrentReconciles = 4
+
 	// ReasonWorkloadCleanupObserved completes the cleanup phase early: one
 	// complete scan observed no relevant Pods or VolumeAttachments before
 	// the deadline.
@@ -155,20 +170,28 @@ func (r *SBRRemediationReconciler) cleanupBlockPerNode(
 		return ctrl.Result{}, err
 	}
 	if !active {
-		logger.Info("Holding the cleanup", "reason", "a newer request exists for the Node")
+		logger.Info("Holding the cleanup", "reason",
+			"an older request for the Node is still active, including one that is deleting")
 		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 	}
 
 	// Cordon repair keeps its existing assignment gate and stays a separate
-	// action: its rejection or failure never holds the OOS policy.
+	// action: its rejection or failure never holds the OOS policy. A repair
+	// that did not run still schedules its own recheck, so a long peer OOS
+	// delay never becomes the only retry for a missing cordon.
+	repairPending := false
 	if err := r.repairCordonForCleanup(ctx, remediation, node); err != nil {
 		logger.Info("Cordon repair did not run", "reason", err.Error())
+		repairPending = true
 	}
 
 	// Phase one: confirm the exact taint and save the first confirmed time.
 	if remediation.Status.OOSConfirmedAt == nil {
 		result, err := r.confirmOutOfService(ctx, remediation, config, nodeName)
 		if err != nil || result.RequeueAfter > 0 {
+			if repairPending && result.RequeueAfter > cordonRepairRecheck {
+				result.RequeueAfter = cordonRepairRecheck
+			}
 			return result, err
 		}
 		// The save refreshed the in-hand copy. Read it back once more: every
@@ -322,9 +345,23 @@ func (r *SBRRemediationReconciler) confirmOutOfService(
 	}
 
 	// The writer confirmed the exact taint, also when another actor already
-	// carried it. The saved time quotes the moment of confirmation: time the
-	// writer spent reading, checking, and retrying stays outside the
-	// observation window.
+	// carried it. Confirm the addition did not outlive its request: a release
+	// on another peer that found nothing owned changes no Node state, so an
+	// addition that was in flight while the deletion finished can still
+	// commit afterwards. An orphaned addition is released again, and no
+	// confirmation time appears.
+	orphaned, err := r.verifyOOSAddition(ctx, facts)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if orphaned {
+		logger.Info("Holding the cleanup", "reason",
+			"the request ended while its taint was confirmed")
+		return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
+	}
+
+	// The saved time quotes the moment of confirmation: time the writer spent
+	// reading, checking, and retrying stays outside the observation window.
 	confirmedAt := time.Now()
 	if err := r.saveOOSConfirmation(ctx, remediation, qualifying, confirmedAt); err != nil {
 		return requeueOnConflict(err)
@@ -497,6 +534,53 @@ func (r *SBRRemediationReconciler) liveCleanupRequest(
 	return live, nil
 }
 
+// verifyOOSAddition runs after a committed OOS taint addition. It closes the
+// cross-peer race between an addition and a release: a release of a request
+// that owns no restriction changes no Node state, so an addition that was in
+// flight while the deletion finished can still commit afterwards, and the
+// taint would outlive the request that owned it. Re-reading the request live
+// detects that case, and the compensating release removes the restriction
+// again. A request that still exists and is not deleting is safe: every
+// later release finds the recorded owner and removes the restriction itself.
+// The read is bounded, so it cannot stall the reconcile worker.
+func (r *SBRRemediationReconciler) verifyOOSAddition(
+	ctx context.Context, facts oosEligibilityFacts,
+) (orphaned bool, err error) {
+	logger := logf.FromContext(ctx).WithValues("request", facts.key)
+
+	readCtx, cancel := context.WithTimeout(ctx, cleanupFollowUpReadTimeout)
+	current := &medik8sv1alpha1.StorageBasedRemediation{}
+	err = r.apiReader.Get(readCtx, facts.key, current)
+	cancel()
+	switch {
+	case apierrors.IsNotFound(err):
+		// The deletion finished, so nothing will release the committed
+		// taint: undo it before it orphans.
+	case err != nil:
+		return false, fmt.Errorf("verify the OOS addition of %s: %w", facts.key, err)
+	case current.UID != facts.crUID:
+		// The request was replaced under its name: the replacement will
+		// never release an owner that is not its own UID.
+	case !current.DeletionTimestamp.IsZero():
+		// The deletion has not finished: the release path still runs, finds
+		// the recorded owner, and removes the restriction itself.
+		return false, nil
+	default:
+		// The request lives on: the taint stays under its owner.
+		return false, nil
+	}
+	if releaseErr := r.nodeWriter.Release(ctx, facts.nodeName, facts.nodeUID, facts.crUID,
+		func(context.Context, *corev1.Node, noderestrictions.Record) error {
+			return nil
+		}); releaseErr != nil {
+		logger.Error(releaseErr, "A committed OOS taint of a deleted request could not be released again",
+			"node", facts.nodeName)
+	}
+	logger.Info("A committed OOS taint was released again: its request no longer exists",
+		"node", facts.nodeName)
+	return true, nil
+}
+
 // repairCordonForCleanup runs the existing cordon repair with its existing
 // gates: the Node must carry an active assignment, and the writer re-checks
 // canAct live. Its outcome never decides the OOS policy.
@@ -563,6 +647,14 @@ func (r *SBRRemediationReconciler) maintainCleanupResult(
 				return ctrl.Result{}, fmt.Errorf("restore OutOfService on Node %q: %w",
 					targetNodeName(remediation), err)
 			}
+		} else if orphaned, err := r.verifyOOSAddition(ctx, facts); err != nil {
+			return ctrl.Result{}, err
+		} else if orphaned {
+			// The restored taint was released again: the request ended while
+			// the write was in flight. Maintenance itself needs no other
+			// action, and the next pass of a gone request holds quietly.
+			logger.Info("A restored OOS taint was released again: its request no longer exists",
+				"node", targetNodeName(remediation))
 		}
 	}
 	if err := r.repairCordonForCleanup(ctx, remediation, node); err != nil {
@@ -646,6 +738,17 @@ func (r *SBRRemediationReconciler) publishCleanupResult(
 			default:
 				return ctrl.Result{}, fmt.Errorf("restore OutOfService on Node %q: %w", node.Name, err)
 			}
+		}
+		// The restoration committed: confirm it again did not outlive the
+		// request, exactly like the confirmation phase does.
+		orphaned, err := r.verifyOOSAddition(ctx, restorationFacts)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if orphaned {
+			logger.Info("Holding the terminal result", "reason",
+				"the request ended while its taint was restored")
+			return ctrl.Result{RequeueAfter: pendingRequestRecheck}, nil
 		}
 	}
 
