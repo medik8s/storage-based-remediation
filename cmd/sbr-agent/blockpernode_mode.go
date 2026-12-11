@@ -766,10 +766,14 @@ func runBlockPerNodeRebootLoop(
 		// healthy run only while results stay fresh at the decision point
 		// (SAF-04: failed or expired probes and gaps in fresh observations
 		// restart the timer), so a status whose healthy run predates an
-		// unobserved gap cannot credit time nobody observed.
+		// unobserved gap cannot credit time nobody observed. One clock
+		// sample covers the freshness bound and the elapsed time, so a
+		// pause that begins after the sample stays outside the measured
+		// interval.
+		loopNow := time.Now()
 		if manager != nil && probeStatus.Healthy && !probeStatus.HealthySince.IsZero() &&
-			time.Since(probeStatus.LastAttemptAt) <= probeTimeout+interval {
-			manager.ObserveHealthySince(probeStatus.HealthySince, time.Now(), recoveryPeriod)
+			loopNow.Sub(probeStatus.LastAttemptAt) <= probeTimeout+interval {
+			manager.ObserveHealthySince(probeStatus.HealthySince, loopNow, recoveryPeriod)
 		}
 		var apiUnavailable, combinedOutage bool
 		if apiOutage != nil {
