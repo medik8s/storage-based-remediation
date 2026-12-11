@@ -204,11 +204,11 @@ func (r *SBRRemediationReconciler) submitTaintConflictReport(
 		key:             client.ObjectKeyFromObject(remediation),
 		crUID:           remediation.UID,
 		resourceVersion: remediation.ResourceVersion,
-		hash: hashCleanupFindings("conflict", string(remediation.UID), nodeName),
+		hash:            hashCleanupFindings("conflict", string(remediation.UID), nodeName),
 		events: []cleanupReportEvent{{
 			eventType: "Warning",
 			reason:    ReasonOutOfServiceTaintConflict,
-			message: cleanupConflictMessage(remediation, nodeName),
+			message:   cleanupConflictMessage(remediation, nodeName),
 		}},
 	})
 }

@@ -138,12 +138,12 @@ var _ = Describe("BlockPerNode bounded cleanup: live workload observation", func
 		}
 
 		for name, breakLink := range map[string]func(*cleanupFixture) *cleanupProbeChain{
-			"a Pod owned by another DaemonSet":          breakPodOwnership,
-			"a Pod without the configuration label":     breakPodLabel,
-			"a claim owned by another Pod":              breakClaimOwnership,
-			"a volume bound to another claim":           breakVolumeLink,
-			"an attachment from another driver":         breakAttachmentAttacher,
-			"an attachment naming another volume":       breakAttachmentVolume,
+			"a Pod owned by another DaemonSet":      breakPodOwnership,
+			"a Pod without the configuration label": breakPodLabel,
+			"a claim owned by another Pod":          breakClaimOwnership,
+			"a volume bound to another claim":       breakVolumeLink,
+			"an attachment from another driver":     breakAttachmentAttacher,
+			"an attachment naming another volume":   breakAttachmentVolume,
 		} {
 			breakLink := breakLink
 			It("keeps counting after "+name, func() {

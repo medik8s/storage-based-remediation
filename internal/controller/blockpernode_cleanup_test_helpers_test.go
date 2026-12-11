@@ -506,8 +506,6 @@ func cleanupCreateProbeChain(
 	return chain
 }
 
-
-
 // cleanupSecondRequest seeds another accepted, bound request for the same
 // target Node, in its own namespace, created after the fixture's request.
 func cleanupSecondRequest(fixture *cleanupFixture, acceptedAgo time.Duration) *medik8sv1alpha1.StorageBasedRemediation {

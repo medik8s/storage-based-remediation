@@ -69,8 +69,7 @@ var _ = Describe("BlockPerNode bounded cleanup: lifecycle and watches", func() {
 			// the deadline reason: the hold never restarts the window.
 			Eventually(func() string {
 				live := envClaimLiveRequest(fixture.request)
-				if condition := live.GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded);
-					condition != nil {
+				if condition := live.GetCondition(medik8sv1alpha1.SBRRemediationConditionSucceeded); condition != nil {
 					return condition.Reason
 				}
 				return ""

@@ -47,9 +47,9 @@ type cleanupScanRegistry struct {
 
 // cleanupScanEntry is one registered scan.
 type cleanupScanEntry struct {
-	key      types.NamespacedName
+	key       types.NamespacedName
 	configUID types.UID
-	cancel   context.CancelFunc
+	cancel    context.CancelFunc
 }
 
 func newCleanupScanRegistry() *cleanupScanRegistry {
@@ -270,9 +270,9 @@ func equalTimes(a, b *metav1.Time) bool {
 // or leaving BlockPerNode mode.
 type configPermitsCleanupChange struct{}
 
-func (configPermitsCleanupChange) Create(_ event.CreateEvent) bool  { return false }
-func (configPermitsCleanupChange) Delete(_ event.DeleteEvent) bool  { return true }
-func (configPermitsCleanupChange) Update(e event.UpdateEvent) bool  { return true }
+func (configPermitsCleanupChange) Create(_ event.CreateEvent) bool   { return false }
+func (configPermitsCleanupChange) Delete(_ event.DeleteEvent) bool   { return true }
+func (configPermitsCleanupChange) Update(e event.UpdateEvent) bool   { return true }
 func (configPermitsCleanupChange) Generic(_ event.GenericEvent) bool { return false }
 
 // mapConfigEvent cancels the scans bound to a configuration that no longer

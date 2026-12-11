@@ -192,10 +192,10 @@ var _ = Describe("BlockPerNode bounded cleanup: shared modes and manifests", fun
 
 			stored := envClaimLiveRequest(request)
 			methods := map[medik8sv1alpha1.SBRRemediationConditionType]metav1.ConditionStatus{
-				medik8sv1alpha1.SBRRemediationConditionFencingSucceeded: metav1.ConditionTrue,
-				medik8sv1alpha1.SBRRemediationConditionSucceeded:        metav1.ConditionTrue,
-				medik8sv1alpha1.SBRRemediationConditionReady:            metav1.ConditionTrue,
-				medik8sv1alpha1.SBRRemediationConditionProcessing:       metav1.ConditionFalse,
+				medik8sv1alpha1.SBRRemediationConditionFencingSucceeded:  metav1.ConditionTrue,
+				medik8sv1alpha1.SBRRemediationConditionSucceeded:         metav1.ConditionTrue,
+				medik8sv1alpha1.SBRRemediationConditionReady:             metav1.ConditionTrue,
+				medik8sv1alpha1.SBRRemediationConditionProcessing:        metav1.ConditionFalse,
 				medik8sv1alpha1.SBRRemediationConditionFencingInProgress: metav1.ConditionFalse,
 			}
 			for conditionType, status := range methods {
