@@ -74,6 +74,10 @@ type Ledger struct {
 	// otherwise a journal left holding a cleared epoch's charge would
 	// re-impose it after a restart.
 	dirty atomic.Bool
+
+	// lastLocalCharge is the latest charge made by this process.
+	// It keeps Go's monotonic reading and is never persisted.
+	lastLocalCharge time.Time
 }
 
 // NewLedger builds the process-local ledger over a recovered state. A nil
@@ -169,6 +173,7 @@ func (l *Ledger) Charge(a Attempt, now time.Time) error {
 
 	next.Attempts = append(next.Attempts, a)
 	if a.Counted {
+		l.lastLocalCharge = now
 		next.CurrentEpoch.AutonomousCharged = true
 	}
 	// A charging ledger is the authority over its own history from here
@@ -192,14 +197,25 @@ func (l *Ledger) Charge(a Attempt, now time.Time) error {
 // ObserveHealthySince applies the recovery rule (design §5.6 line 654): the
 // epoch clears only once storage has been healthy for the whole recovery
 // period, and that period is measured from the later of the healthy-since
-// instant and the epoch's own last charge. A clock that started before the
-// charge says nothing about recovery after it, so measuring from it would let
-// one charge be cleared by evidence that predates it.
+// instant and this process's own last autonomous charge. A clock that started
+// before the charge says nothing about recovery after it, so measuring from it
+// would let one charge be cleared by evidence that predates it.
+//
+// The clamp deliberately ignores the epoch's persisted LastChargeAt. That
+// field is a wall-clock value any charge writes, so a requested reboot would
+// push the window out — the ticket's rule is that a requested reboot neither
+// consumes nor restores the autonomous allowance — and a clock jump could put
+// it anywhere. A charge made by an earlier process leaves no clamp at all,
+// which is safe because healthySince is this process's own evidence and
+// therefore cannot predate its start.
 //
 // The clamp and the clear run under a single lock, in one call: a caller that
 // read the charge time separately and then observed could have a concurrent
 // Charge land in between and see its brand-new epoch cleared by the older
 // timestamp.
+//
+// IMPORTANT: healthySince must come from time.Now() in this process. The
+// window relies on its monotonic reading.
 func (l *Ledger) ObserveHealthySince(healthySince, now time.Time, recoveryPeriod time.Duration) {
 	l.mu.Lock()
 	cur := l.state.Load()
@@ -213,10 +229,13 @@ func (l *Ledger) ObserveHealthySince(healthySince, now time.Time, recoveryPeriod
 		}
 		return
 	}
+	// Measure from this process's last charge:
+	// its monotonic clock ignores wall-clock jumps.
 	start := healthySince
-	if last := cur.CurrentEpoch.LastChargeAt; last.After(start) {
-		start = last
+	if l.lastLocalCharge.After(start) {
+		start = l.lastLocalCharge
 	}
+
 	if recoveryPeriod <= 0 || now.Sub(start) < recoveryPeriod {
 		l.mu.Unlock()
 		return

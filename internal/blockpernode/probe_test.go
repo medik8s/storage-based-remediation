@@ -374,3 +374,140 @@ func TestProbeHealthySinceTracksStreakTransitions(t *testing.T) {
 		t.Fatalf("recovery must start a new streak: first=%v second=%v", first, second)
 	}
 }
+
+// slowProbeDevice answers every operation, but each one takes longer than the
+// probe interval. That is healthy storage, only slow: the design allows an I/O
+// timeout longer than the interval, so a tick landing on an operation that is
+// still running is ordinary, not evidence of a failure.
+type slowProbeDevice struct {
+	mu    sync.Mutex
+	frame sbdprotocol.PerNodeHeartbeat
+	delay time.Duration
+}
+
+func (d *slowProbeDevice) WriteFrame(h sbdprotocol.PerNodeHeartbeat) error {
+	time.Sleep(d.delay)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.frame = h
+	return nil
+}
+
+func (d *slowProbeDevice) Read() (sbdprotocol.PerNodeHeartbeat, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.frame, nil
+}
+
+func (d *slowProbeDevice) Close() error { return nil }
+
+// RHWA-2076: the recovery period has to be reachable. A probe that answers
+// slower than one interval is healthy storage, so the start of its healthy
+// run must stay where it is. If every overlapping tick reset it, the five
+// minutes would never complete and the node would never get its autonomous
+// attempt back.
+func TestSlowButAnsweringProbeKeepsItsHealthyStart(t *testing.T) {
+	device := &slowProbeDevice{delay: 25 * time.Millisecond}
+	p, err := NewProbe(device, 10*time.Millisecond, 500*time.Millisecond, 3, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var first time.Time
+	for {
+		status := p.Status()
+		if status.Healthy && !status.HealthySince.IsZero() {
+			first = status.HealthySince
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slow probe never became healthy: %+v", status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Several more operations, each still slower than the interval.
+	time.Sleep(200 * time.Millisecond)
+
+	status := p.Status()
+	if !status.Healthy || status.Failures != 0 {
+		t.Fatalf("a slow but answering probe must stay healthy: %+v", status)
+	}
+	if !status.HealthySince.Equal(first) {
+		t.Fatalf("the healthy run restarted: first=%v now=%v", first, status.HealthySince)
+	}
+}
+
+// RHWA-2076: a result that lands after a gap longer than a probe can take is
+// not a continuation of the earlier healthy run. Nothing observed the storage
+// in between, so the run restarts from this result instead of crediting the
+// unobserved time. The gap itself cannot be produced in-process without
+// descheduling the loop, so the recorded result time is rewound directly.
+func TestProbeHealthyRunRestartsAfterAGapInResults(t *testing.T) {
+	device := &fakeProbeDevice{}
+	p, err := NewProbe(device, 10*time.Millisecond, 20*time.Millisecond, 3, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.recordSuccess(sbdprotocol.PerNodeHeartbeat{Sequence: 1})
+	first := p.Status().HealthySince
+	if first.IsZero() {
+		t.Fatal("a successful probe must start a healthy run")
+	}
+
+	// The host went away: the previous result is older than Timeout+Interval.
+	p.mu.Lock()
+	p.lastResult = time.Now().Add(-time.Hour)
+	p.mu.Unlock()
+
+	p.recordSuccess(sbdprotocol.PerNodeHeartbeat{Sequence: 2})
+	second := p.Status().HealthySince
+	if !second.After(first) {
+		t.Fatalf("a result after a long gap must restart the healthy run: first=%v second=%v", first, second)
+	}
+	if status := p.Status(); !status.Healthy || status.Failures != 0 {
+		t.Fatalf("the probe is answering again and must read healthy: %+v", status)
+	}
+}
+
+// RHWA-2076: the healthy run a caller reads must be fresh. Once no result has
+// arrived for longer than a probe can take, Status reports no healthy run at
+// all, so the recovery window cannot be advanced on evidence that stopped
+// arriving.
+func TestProbeStatusDropsAHealthyRunWithNoRecentResult(t *testing.T) {
+	device := &fakeProbeDevice{}
+	p, err := NewProbe(device, 10*time.Millisecond, 20*time.Millisecond, 3, testProducer())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.recordSuccess(sbdprotocol.PerNodeHeartbeat{Sequence: 1})
+	if p.Status().HealthySince.IsZero() {
+		t.Fatal("a fresh success must report a healthy run")
+	}
+
+	// One nanosecond inside the window: still fresh.
+	p.mu.Lock()
+	p.lastResult = time.Now().Add(-(p.Timeout + p.Interval) + 5*time.Millisecond)
+	p.mu.Unlock()
+	if p.Status().HealthySince.IsZero() {
+		t.Fatal("a result inside the window must keep the healthy run")
+	}
+
+	// Past the window: no healthy run is reported.
+	p.mu.Lock()
+	p.lastResult = time.Now().Add(-(p.Timeout + p.Interval) - time.Millisecond)
+	p.mu.Unlock()
+	if got := p.Status().HealthySince; !got.IsZero() {
+		t.Fatalf("HealthySince = %v, want none: no result arrived in time", got)
+	}
+}
