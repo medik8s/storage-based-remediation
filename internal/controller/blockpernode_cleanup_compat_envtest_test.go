@@ -56,6 +56,11 @@ var _ = Describe("BlockPerNode bounded cleanup: shared modes and manifests", fun
 				CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 				ErrorIfCRDPathMissing: true,
 			}
+			// Use the suite's binary lookup so IDE and bare go test runs work
+			// without KUBEBUILDER_ASSETS.
+			if getFirstFoundEnvTestBinaryDir() != "" {
+				environment.BinaryAssetsDirectory = getFirstFoundEnvTestBinaryDir()
+			}
 			restConfig, err := environment.Start()
 			Expect(err).NotTo(HaveOccurred())
 			defer func() {
