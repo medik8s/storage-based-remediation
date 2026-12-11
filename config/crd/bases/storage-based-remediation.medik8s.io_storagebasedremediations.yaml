@@ -154,7 +154,7 @@ spec:
               oosConfirmedAt:
                 description: |-
                   OOSConfirmedAt records the first peer confirmation of this request's exact OutOfService taint.
-                  Peers preserve this time throughout the five-minute wait. The value cannot change or be removed after assignment.
+                  Peers preserve this time throughout the three-minute cleanup observation window. The value cannot change or be removed after assignment.
                 format: date-time
                 type: string
             type: object

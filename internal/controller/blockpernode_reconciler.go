@@ -120,6 +120,8 @@ func (r *SBRRemediationReconciler) SetBlockPerNode(apiReader client.Reader, node
 	r.blockPerNode = true
 	r.apiReader = apiReader
 	r.nodeWriter = nodeWriter
+	r.cleanupScans = newCleanupScanRegistry()
+	r.cleanupReports = newCleanupReporter(apiReader, r.Client, r.cleanupRecorderOf)
 }
 
 // liveNode returns the Node with the name, read live.
@@ -372,12 +374,49 @@ func (r *SBRRemediationReconciler) reconcileBlockPerNode(
 ) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx).WithValues("request", client.ObjectKeyFromObject(remediation))
 
+	// Read the request live before any phase is chosen: the cache can lag,
+	// and a stale copy must neither authorize a scan nor delay a release.
+	live, err := r.liveCleanupRequest(ctx, remediation)
+	if err != nil {
+		if errors.Is(err, errCannotAct) {
+			// The request is gone or was replaced under its name: its key
+			// has nothing left to do.
+			logger.Info("Holding the request", "reason", err.Error())
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	*remediation = *live
+
 	nodeName := targetNodeName(remediation)
 
 	// A deleting request releases the restrictions it owns and lets its
-	// deletion finish. Restrictions owned by another request are not touched.
+	// deletion finish. This runs before the Node lookup, the assignment
+	// lookup, any delay check, and any scan. Restrictions owned by another
+	// request are not touched.
 	if !remediation.DeletionTimestamp.IsZero() {
 		return r.releaseBlockPerNode(ctx, remediation)
+	}
+
+	// An accepted, bound peer request runs the cleanup path: the delayed
+	// OutOfService confirmation and the bounded workload observation. The
+	// dispatch runs before the assignment resolution, and it never checks
+	// NHC origin. An accepted request without saved bindings stays pending
+	// here: the claim path below supplies them before acceptance. A peer
+	// request that lost its SBR finalizer recovers it before the cleanup:
+	// without it, the cleanup gate would hold the request forever, and a
+	// later deletion would release nothing. The recovery repeats the claim
+	// path's own write.
+	if shouldCleanupAsPeer(remediation, r.ownNodeName) {
+		if !hasFinalizer(remediation) {
+			patch := client.MergeFromWithOptions(remediation.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			controllerutil.AddFinalizer(remediation, SBRRemediationFinalizer)
+			if err := r.Patch(ctx, remediation, patch); err != nil {
+				return requeueOnConflict(err)
+			}
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return r.cleanupBlockPerNode(ctx, remediation)
 	}
 
 	// Bind the request to the live Node UID on first observation, before any
