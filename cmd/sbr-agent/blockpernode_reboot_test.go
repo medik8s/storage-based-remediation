@@ -37,6 +37,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
+	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 )
 
 // bpnJournal opens a real journal over a temp state dir, like openNodeJournal.
@@ -401,4 +402,103 @@ func TestStartBlockPerNodeRebootManagerGateOnlyWithBootUnit(t *testing.T) {
 	if manager == nil || manager.CreateFlag == nil {
 		t.Fatal("with the boot unit enabled the arming gate must be wired")
 	}
+}
+
+// bpnSpentBudgetManager builds a reboot manager whose journal already records
+// this outage's autonomous attempt as spent, bound to this Node.
+func bpnSpentBudgetManager(t *testing.T) *blockpernode.RebootManager {
+	t.Helper()
+	journal := bpnJournal(t)
+	charged := time.Now().Add(-time.Hour)
+	spent := budget.State{
+		SchemaVersion: budget.SchemaVersion,
+		HistoryKnown:  true,
+		CurrentEpoch: &budget.Epoch{
+			ID: "local-epoch-1", OpenedAt: charged, LastChargeAt: charged,
+			AutonomousCharged: true,
+		},
+		Attempts: []budget.Attempt{{
+			ID: "incident-1", EpochID: "local-epoch-1", Kind: budget.KindAutonomous,
+			NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID, Counted: true, TS: charged,
+		}},
+	}
+	ctx := context.Background()
+	if err := journal.WriteBudgetState(ctx, func(*budget.State) (*budget.State, error) {
+		next := spent
+		return &next, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: bpnTestNodeUID, ConfigUID: bpnTestConfigUID,
+		BootID: func() string { return readBootID().String() },
+		Log:    logr.Discard(), Now: time.Now,
+	}
+	if err := manager.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if manager.ReportReason() != budget.ReasonBudgetExhausted {
+		t.Fatalf("seeded manager reason = %q, want %q",
+			manager.ReportReason(), budget.ReasonBudgetExhausted)
+	}
+	return manager
+}
+
+// RHWA-2076: "Failed or expired probes and gaps in fresh observations restart
+// it", and "interrupted recovery does not clear an unresolved epoch".
+//
+// A frozen host is the hard case. Nothing runs during the freeze: no probe
+// answers, no failure is recorded, and the start of the healthy run is left
+// exactly where it was. When the host comes back, the whole frozen period
+// would otherwise be credited as healthy storage and hand the node its
+// autonomous attempt back on evidence nobody ever collected.
+func TestBlockPerNodeRebootLoopDoesNotCreditTimeTheProbeNeverAnswered(t *testing.T) {
+	const period = 5 * time.Minute
+
+	t.Run("a long gap with no probe answer keeps the attempt spent", func(t *testing.T) {
+		manager := bpnSpentBudgetManager(t)
+		// The probe last started three minutes ago and never came back: the
+		// host was frozen. The claimed healthy run is an hour old, which on
+		// its own would clear the epoch several times over.
+		status := func() blockpernode.ProbeStatus {
+			return blockpernode.ProbeStatus{
+				Healthy:       true,
+				HealthySince:  time.Now().Add(-time.Hour),
+				LastAttemptAt: time.Now().Add(-3 * time.Minute),
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
+			1, 10*time.Millisecond, period, nil, logr.Discard())
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+
+		if manager.ReportReason() != budget.ReasonBudgetExhausted {
+			t.Fatalf("reason = %q, want the attempt to stay spent: a gap nobody "+
+				"observed is not healthy storage", manager.ReportReason())
+		}
+	})
+
+	t.Run("an answering probe does restore the attempt", func(t *testing.T) {
+		manager := bpnSpentBudgetManager(t)
+		// Same claimed healthy run, but the probe is answering now, so the
+		// evidence is real and the recovery period is satisfied.
+		status := func() blockpernode.ProbeStatus {
+			return blockpernode.ProbeStatus{
+				Healthy:       true,
+				HealthySince:  time.Now().Add(-time.Hour),
+				LastAttemptAt: time.Now(),
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go runBlockPerNodeRebootLoop(ctx, manager, nil, status,
+			1, 10*time.Millisecond, period, nil, logr.Discard())
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+
+		if manager.ReportReason() != "" {
+			t.Fatalf("reason = %q, want the attempt restored after observed "+
+				"healthy storage", manager.ReportReason())
+		}
+	})
 }
