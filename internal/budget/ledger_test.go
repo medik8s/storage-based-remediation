@@ -656,3 +656,139 @@ func TestMutationProceedsWhileAWriteIsHung(t *testing.T) {
 	<-first
 	<-secondPublished
 }
+
+// RHWA-2076: "A requested reboot neither consumes nor restores the autonomous
+// allowance." Not consuming it is not enough. If a requested charge also moves
+// the start of the recovery window, the node waits a second full period for an
+// allowance the request never touched. The window belongs to the autonomous
+// charge that opened it.
+func TestRequestedChargeDoesNotDelayTheAutonomousRecovery(t *testing.T) {
+	const period = 5 * time.Minute
+	l := newTestLedger(t, nil)
+	now := fixedTime()
+
+	if err := l.Charge(autonomousAttempt("incident-1", "local-epoch-1"), now); err != nil {
+		t.Fatal(err)
+	}
+	// A remediation CR arrives one minute into the same outage and is served.
+	if err := l.Charge(requestedAttempt("cr-uid-1", "local-epoch-1"), now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Storage has been healthy since the autonomous charge, so a full period
+	// after that charge the epoch must clear.
+	l.ObserveHealthySince(now, now.Add(period), period)
+	if !l.PermitsAutonomous() {
+		t.Fatal("the requested charge pushed the autonomous recovery window out")
+	}
+}
+
+// RHWA-2076: "Do not add a node-level requested reboot limit. Distinct valid
+// CR UIDs can each request a reboot." Every distinct CR is charged, none of
+// them is refused, and none of them touches the autonomous allowance.
+func TestRequestedChargesAreNotLimitedPerNode(t *testing.T) {
+	l := newTestLedger(t, nil)
+	now := fixedTime()
+
+	for i, id := range []string{"cr-uid-1", "cr-uid-2", "cr-uid-3", "cr-uid-4"} {
+		if err := l.Charge(requestedAttempt(id, "local-epoch-1"), now.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("requested charge %q was refused: %v", id, err)
+		}
+		if !l.PermitsAutonomous() {
+			t.Fatalf("requested charge %q consumed the autonomous allowance", id)
+		}
+	}
+
+	state := l.State()
+	if got := len(state.Attempts); got != 4 {
+		t.Fatalf("recorded attempts = %d, want 4 distinct requested charges", got)
+	}
+	if state.CurrentEpoch == nil || state.CurrentEpoch.AutonomousCharged {
+		t.Fatalf("epoch = %+v, want one open epoch with the allowance untouched", state.CurrentEpoch)
+	}
+	// The autonomous attempt is still there to be spent, once.
+	if err := l.Charge(autonomousAttempt("incident-1", "local-epoch-1"), now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if l.PermitsAutonomous() {
+		t.Fatal("the autonomous attempt after the requested ones must consume the allowance")
+	}
+}
+
+// RHWA-2076: "Preserve known autonomous history when configurations change."
+// Only a different Node object starts a clean budget (the cluster deletes the
+// Node object to evacuate it). A replaced configuration on the SAME Node is a
+// restart of the same host, so its spent attempt stays spent.
+func TestConfigurationChangeKeepsTheSpentAttempt(t *testing.T) {
+	l := NewLedger(nil, nil)
+	now := fixedTime()
+	charge := autonomousAttempt("incident-1", "local-epoch-1")
+	charge.NodeUID = "node-uid"
+	charge.ConfigUID = "config-uid-old"
+	if err := l.Charge(charge, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// The agent restarts under a replacement configuration, same Node.
+	recovered := l.State()
+	restarted := NewLedger(&recovered, nil)
+	if restarted.DropForeignEpoch("node-uid") {
+		t.Fatal("a configuration change must not drop the epoch")
+	}
+	if restarted.PermitsAutonomous() {
+		t.Fatal("a configuration change handed the node a fresh autonomous attempt")
+	}
+	if restarted.HistoryUnknown() {
+		t.Fatal("a configuration change erased the known history")
+	}
+
+	// A different Node object is the one case that does start clean.
+	replacement := NewLedger(&recovered, nil)
+	if !replacement.DropForeignEpoch("other-node-uid") {
+		t.Fatal("a replacement Node must start without the predecessor's spent budget")
+	}
+	if !replacement.PermitsAutonomous() {
+		t.Fatal("the replacement Node must get its own autonomous attempt")
+	}
+}
+
+// RHWA-2076 AC: "Wall-clock changes [...] do not clear an unresolved epoch",
+// and its mirror: a stored charge time cannot keep one alive either. The
+// recovery window is measured from this process's own charge and the health
+// clock its caller supplies, never from a timestamp the journal happens to
+// hold, which a clock jump can put anywhere.
+func TestAJournaledChargeTimeCannotMoveTheRecoveryWindow(t *testing.T) {
+	const period = 5 * time.Minute
+	now := fixedTime()
+
+	// The journal records a charge an hour in the FUTURE: the host's clock
+	// jumped while the epoch was open, and the agent then restarted.
+	recovered := State{
+		SchemaVersion: SchemaVersion,
+		HistoryKnown:  true,
+		CurrentEpoch: &Epoch{
+			ID: "local-epoch-1", OpenedAt: now, LastChargeAt: now.Add(time.Hour),
+			AutonomousCharged: true,
+		},
+		Attempts: []Attempt{{
+			ID: "incident-1", EpochID: "local-epoch-1", Kind: KindAutonomous,
+			Counted: true, TS: now,
+		}},
+	}
+	l := NewLedger(&recovered, nil)
+	if l.PermitsAutonomous() {
+		t.Fatal("the recovered epoch must still be spent")
+	}
+
+	// Short of the period: still spent.
+	l.ObserveHealthySince(now, now.Add(period-time.Second), period)
+	if l.PermitsAutonomous() {
+		t.Fatal("one second short of the period restored the allowance")
+	}
+
+	// A full period of healthy storage clears it, whatever the journal holds.
+	l.ObserveHealthySince(now, now.Add(period), period)
+	if !l.PermitsAutonomous() {
+		t.Fatal("the stored charge time blocked the recovery window")
+	}
+}
