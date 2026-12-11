@@ -93,6 +93,8 @@ type Probe struct {
 	lastError    string
 	lastAttempt  time.Time
 	lastFailure  time.Time
+	// lastResult is when the last probe result (success or failure) was recorded.
+	lastResult time.Time
 }
 
 type probeResult struct {
@@ -125,6 +127,10 @@ func NewProbe(device ProbeIODevice, interval, timeout time.Duration, maxFailures
 func (p *Probe) Status() ProbeStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// No result for longer than a probe can take: the healthy streak is not fresh.
+	if !p.lastResult.IsZero() && time.Since(p.lastResult) > p.Timeout+p.Interval {
+		p.healthySince = time.Time{}
+	}
 	return ProbeStatus{
 		Healthy: p.healthy, Failures: p.failures, Reason: p.reason, Cause: p.cause,
 		HealthySince: p.healthySince,
@@ -270,12 +276,18 @@ func (p *Probe) recordSuccess(frame sbdprotocol.PerNodeHeartbeat) {
 	// it happened.
 	p.completed = frame.Sequence
 	// The successful streak starts when health is re-established after a
-	// failure. A process that starts healthy keeps its startup time: the
-	// fresh observation at startup satisfies the observation standard, and
-	// the recovery clocks treat this process's own evidence as the window.
-	if !p.healthy || p.healthySince.IsZero() {
+	// failure, or after no result arrived for longer than a probe can take.
+	// A process that starts healthy keeps its startup time: the fresh
+	// observation at startup satisfies the observation standard, and the
+	// recovery clocks treat this process's own evidence as the window.
+	now := time.Now()
+	stale := !p.lastResult.IsZero() && now.Sub(p.lastResult) > p.Timeout+p.Interval
+
+	if !p.healthy || p.healthySince.IsZero() || stale {
 		p.healthySince = time.Now()
 	}
+	p.lastResult = now
+
 	p.failures = 0
 	p.healthy = true
 	p.reason = ""
@@ -295,6 +307,7 @@ func (p *Probe) recordFailure(reason string, err error) {
 		return
 	}
 	p.lastFailure = now
+	p.lastResult = now
 	p.failures++
 	p.healthy = false
 	p.healthySince = time.Time{}
