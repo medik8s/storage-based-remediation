@@ -148,6 +148,21 @@ func (w Writer) Release(ctx context.Context, nodeName string, nodeUID, crUID typ
 	return w.update(ctx, nodeName, nodeUID, crUID, check, (*Record).release)
 }
 
+// ReleaseOrphaned removes the bookkeeping that the CR with UID crUID owns,
+// and its owners, while a keyed cordon of the boot unit stays in place. The
+// keyed cordon carries no CR owner UID: it belongs to the rejoin protocol,
+// which releases it after sustained health when no CR claims the Node. That
+// rejoin release applies to a nonempty key value only: a key with an empty
+// value stays under the known rejoin deferral. The release therefore clears
+// a stale cordon owner but preserves spec.unschedulable while the boot key
+// is present - the key counts as present whatever its value is. A Node
+// without the key is uncordoned exactly as Release does, and the taint
+// follows Release too: an owned exact taint is removed, a taint of another
+// CR stays with its owner.
+func (w Writer) ReleaseOrphaned(ctx context.Context, nodeName string, nodeUID, crUID types.UID, check Eligible) error {
+	return w.update(ctx, nodeName, nodeUID, crUID, check, releasePreservingKeyedCordon)
+}
+
 // The episode operations apply the current-episode assumption: an unreadable
 // ownership record is treated as a leftover of a previous episode. Only a
 // live eligible episode write may use them - the caller's eligibility check
@@ -332,6 +347,28 @@ func (r *Record) release(node *corev1.Node, crUID types.UID) error {
 	if r.CordonOwnerUID == crUID {
 		node.Spec.Unschedulable = false
 		r.CordonOwnerUID = ""
+	}
+	if r.OOSOwnerUID == crUID {
+		node.Spec.Taints = slices.DeleteFunc(node.Spec.Taints, isOutOfServiceTaint)
+		r.OOSOwnerUID = ""
+	}
+	return nil
+}
+
+// releasePreservingKeyedCordon removes the restrictions that crUID owns, and
+// their owners, while a keyed cordon of the boot unit keeps the cordon it
+// explains. The keyed cordon belongs to the rejoin protocol, not to any CR,
+// so this release clears a stale cordon owner but never uncordons what the
+// boot key still claims. The rejoin release applies to a nonempty key value
+// only: a key with an empty value stays under the known rejoin deferral.
+// The key counts as present whatever its value is; without it, the cordon
+// is released exactly as Record.release does.
+func releasePreservingKeyedCordon(r *Record, node *corev1.Node, crUID types.UID) error {
+	if r.CordonOwnerUID == crUID {
+		r.CordonOwnerUID = ""
+		if _, keyed := node.Annotations[bootunit.RejoinCordonAnnotation]; !keyed {
+			node.Spec.Unschedulable = false
+		}
 	}
 	if r.OOSOwnerUID == crUID {
 		node.Spec.Taints = slices.DeleteFunc(node.Spec.Taints, isOutOfServiceTaint)

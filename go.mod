@@ -130,4 +130,4 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.2 // indirect
 )
 
-replace github.com/medik8s/common => github.com/medik8s/common v1.18.1-0.20261207194740-93647fbdaff7
+replace github.com/medik8s/common => github.com/pranavgaikwad/common v1.18.1-0.20261212045801-33f52b51d806

@@ -98,12 +98,18 @@ func (r *SBRRemediationReconciler) reconcileOrphanNode(ctx context.Context, node
 	return ctrl.Result{}, nil
 }
 
-// releaseOrphanedOwner releases the restriction of one saved owner that no
-// live remediation CR carries. Owner absence is confirmed live before the
-// attempt, and the writer's eligibility check repeats the complete
-// owner-absence check plus the Node identity and matching-owner checks after
-// every fresh Node read. A failed or incomplete request list is unknown
-// absence: it stops the release instead of permitting one.
+// releaseOrphanedOwner releases the bookkeeping of one saved owner that no
+// live remediation CR carries, preserving a keyed cordon of the boot unit:
+// that cordon belongs to the rejoin protocol, which releases it after
+// sustained health when no CR claims the Node - a release that applies to a
+// nonempty key value only, because a key with an empty value stays under
+// the known rejoin deferral - so this release clears the stale owner
+// without uncordoning what the boot key still explains.
+// Owner absence is confirmed live before the attempt, and the writer's
+// eligibility check repeats the complete owner-absence check plus the Node
+// identity and matching-owner checks after every fresh Node read. A failed
+// or incomplete request list is unknown absence: it stops the release
+// instead of permitting one.
 func (r *SBRRemediationReconciler) releaseOrphanedOwner(
 	ctx context.Context, nodeName string, nodeUID, ownerUID types.UID,
 ) error {
@@ -133,7 +139,7 @@ func (r *SBRRemediationReconciler) releaseOrphanedOwner(
 		}
 		return nil
 	}
-	if err := r.nodeWriter.Release(ctx, nodeName, nodeUID, ownerUID, check); err != nil {
+	if err := r.nodeWriter.ReleaseOrphaned(ctx, nodeName, nodeUID, ownerUID, check); err != nil {
 		if errors.Is(err, noderestrictions.ErrNodeReplaced) {
 			// Live read-side evidence from the writer's own read: the name
 			// carries another Node, so nothing of the orphaned episode

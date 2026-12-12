@@ -17,7 +17,7 @@ limitations under the License.
 package controller
 
 // The orphan specs of the "BlockPerNode release and access" group: cases
-// A34 through A41 at the approved API boundary. Each spec uses the dedicated
+// A34 through A42 at the approved API boundary. Each spec uses the dedicated
 // production-scope fixture: its own API server, its own configuration,
 // request, and workload namespaces, and a real manager whose cache has the
 // production cluster-wide scope. The specs change API objects only and
@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
+	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/noderestrictions"
 )
 
@@ -498,5 +499,34 @@ var _ = Describe("BlockPerNode release and access: orphaned owners", func() {
 		}, 30*time.Second, 300*time.Millisecond).Should(BeTrue(),
 			"the initial informer list schedules the release without a later object change")
 		Expect(scope.releaseRecord(node.Name)).To(Equal(noderestrictions.Record{}))
+	})
+
+	It("A42: keeps the boot unit's keyed cordon while it clears the bookkeeping of an absent owner", func() {
+		scope := startReleaseScope()
+		node := scope.releaseNode(releaseName("node"))
+		absent := goneOwner(scope)
+		scope.startManager(false)
+
+		// The Node carries the boot unit's keyed cordon and a cordon owner
+		// that no live CR carries anywhere: an episode write adopted the
+		// keyed cordon's bookkeeping, and the episode is gone. Only the
+		// rejoin protocol may release the key, never this route. The boot
+		// key is seeded FIRST: seeded the other way around, the route can
+		// correctly release the not-yet-keyed cordon between the two
+		// writes, and the spec would race its own seed.
+		scope.releaseSeedBoot(node.Name, "incident-42", false)
+		scope.releaseSeedRestrictions(node.Name,
+			noderestrictions.Record{CordonOwnerUID: absent}, true, nil)
+
+		Eventually(func() bool {
+			return scope.releaseRecord(node.Name) == (noderestrictions.Record{})
+		}, 20*time.Second, 200*time.Millisecond).Should(BeTrue(),
+			"the orphan release clears the absent owner's bookkeeping")
+		Consistently(func() bool {
+			fresh := scope.releaseLiveNode(node.Name)
+			return fresh.Spec.Unschedulable &&
+				fresh.Annotations[bootunit.RejoinCordonAnnotation] == "incident-42"
+		}, 3*time.Second, 200*time.Millisecond).Should(BeTrue(),
+			"the keyed cordon stays cordoned with the rejoin protocol that owns it")
 	})
 })
