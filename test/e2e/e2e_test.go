@@ -989,6 +989,10 @@ func testFakeRemediation() {
 func testNodeRemediation(cluster ClusterInfo) {
 	By("Setting up SBR configuration for node remediation test")
 	testBasicStorageBasedRemediationConfiguration()
+	testNodeRemediationRequest(cluster, operatorNamespace.Name)
+}
+
+func testNodeRemediationRequest(cluster ClusterInfo, requestNamespace string) {
 	var nodeName string
 	if selected.Metadata.Name != "" {
 		nodeName = selected.Metadata.Name
@@ -1014,7 +1018,7 @@ func testNodeRemediation(cluster ClusterInfo) {
 	sbrRemediation := &medik8sv1alpha1.StorageBasedRemediation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      nodeName,
-			Namespace: operatorNamespace.Name,
+			Namespace: requestNamespace,
 		},
 		Spec: medik8sv1alpha1.StorageBasedRemediationSpec{},
 	}
@@ -1042,7 +1046,7 @@ func testNodeRemediation(cluster ClusterInfo) {
 	By("Verifying SBR remediation is triggered and processed for the disrupted node")
 	Eventually(func() bool {
 		remediations := &medik8sv1alpha1.StorageBasedRemediationList{}
-		err := k8sClient.List(ctx, remediations, client.InNamespace(operatorNamespace.Name))
+		err := k8sClient.List(ctx, remediations, client.InNamespace(sbrRemediation.Namespace))
 		if err != nil {
 			return false
 		}
@@ -1141,6 +1145,10 @@ func testNodeRemediation(cluster ClusterInfo) {
 
 	By("Deleting StorageBasedRemediation CR to trigger cleanup")
 	Expect(k8sClient.Delete(ctx, sbrRemediation)).To(Succeed())
+	Eventually(func() bool {
+		return errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(sbrRemediation),
+			&medik8sv1alpha1.StorageBasedRemediation{}))
+	}, time.Minute*2, time.Second*5).Should(BeTrue(), "remediation finalizer did not release the request")
 
 	By("Waiting for node to become schedulable (unschedulable cleared)")
 	Eventually(func() bool {
