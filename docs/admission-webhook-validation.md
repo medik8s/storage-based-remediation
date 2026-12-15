@@ -29,14 +29,10 @@ It rejects changes to `sharedStorageVolumeMode`.
 
 ## Error Messages
 
-When validation fails, you'll see descriptive error messages:
+The config webhook rejects `sharedStorageClass: INVALID_CLASS` with this spec validation error:
 
-```bash
-$ kubectl apply -f overlapping-storagebasedremediationconfig.yaml
-error validating data: ValidationError(StorageBasedRemediationConfig): 
-node selector validation failed: StorageBasedRemediationConfig node selector overlaps with existing StorageBasedRemediationConfig 'existing-config' in namespace 'sbr-operator-system'. 
-Each node can only be managed by one StorageBasedRemediationConfig to prevent slot assignment conflicts. 
-Current selector: map[node-role.kubernetes.io/worker:], Conflicting selector: map[node-role.kubernetes.io/worker:]
+```text
+StorageBasedRemediationConfig spec validation failed: shared storage PVC validation failed: shared storage class name must contain only lowercase letters, numbers, hyphens, and dots
 ```
 
 ## Configuration
