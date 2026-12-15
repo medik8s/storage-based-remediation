@@ -84,6 +84,11 @@ func testGatedReconciler(t *testing.T, obj client.Object, finalizer string,
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).Build()
 	gate, recorder := testBoundaryGate(t, c, "", finalizer)
+	checkErr := gate.Check(t.Context(), obj.DeepCopyObject().(client.Object))
+	if trusted := gate.Trust().IsTrusted(obj.GetNamespace()); (checkErr == nil) != trusted ||
+		(!trusted && !errors.Is(checkErr, boundary.ErrUntrustedNamespace)) {
+		t.Fatalf("direct Gate check returned %v for trusted=%v", checkErr, trusted)
+	}
 	calls := 0
 	next := reconcile.Func(func(context.Context, ctrl.Request) (ctrl.Result, error) {
 		calls++
