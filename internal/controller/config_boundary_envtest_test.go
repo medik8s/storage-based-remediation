@@ -62,9 +62,20 @@ var _ = Describe("Cluster-wide authorization boundary", func() {
 		Expect(configReconciler.SetupWithManager(mgr)).To(Succeed())
 		remediationReconciler := registerBoundaryRemediationController(mgr, trust, operatorNS, suffix)
 
+		var trustedConfigs []*medik8sv1alpha1.StorageBasedRemediationConfig
+		for _, namespace := range []string{operatorNS, platformNS} {
+			config := configFixture.DeepCopy()
+			config.Namespace = namespace
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+			config.Status.StorageValidation = &medik8sv1alpha1.StorageValidationStatus{ConcurrentWriteable: new(true)}
+			Expect(k8sClient.Status().Update(ctx, config)).To(Succeed())
+			trustedConfigs = append(trustedConfigs, config)
+		}
 		foreignConfig := configFixture.DeepCopy()
 		foreignConfig.Namespace = foreignNS
-		foreignRequest, foreignNode := createBoundaryRemediation(foreignNS, "boundary-foreign-"+suffix)
+		foreignRequest, foreignNode := createBoundaryRemediation(foreignNS, "boundary-target-"+suffix)
+		_, err = remediationReconciler.nodeManager.GetNodeIDForNode(foreignNode.Name)
+		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Create(ctx, foreignConfig)).To(Succeed())
 		configVersion, requestVersion := foreignConfig.ResourceVersion, foreignRequest.ResourceVersion
 		report, err := boundary.Preflight(ctx, mgr.GetAPIReader(), trust,
@@ -91,34 +102,7 @@ var _ = Describe("Cluster-wide authorization boundary", func() {
 		}
 		DeferCleanup(stopManager)
 		Expect(mgr.GetCache().WaitForCacheSync(runCtx)).To(BeTrue())
-		expectBoundaryWarning(foreignConfig)
-		expectBoundaryWarning(foreignRequest)
-		Consistently(func(g Gomega) {
-			assertForeignConfigInactive(g, foreignConfig)
-			assertForeignRemediationInactive(g, remediationReconciler, foreignRequest, foreignNode)
-		}, time.Second, 100*time.Millisecond).Should(Succeed())
-		checkBoundaryFinalizerRelease(foreignNS, suffix, remediationReconciler, configFixture)
-		assertForeignConfigInactive(NewWithT(GinkgoT()), foreignConfig)
-		assertForeignRemediationInactive(NewWithT(GinkgoT()), remediationReconciler, foreignRequest, foreignNode)
-
-		for _, namespace := range []string{operatorNS, platformNS} {
-			config := configFixture.DeepCopy()
-			config.Namespace = namespace
-			Expect(k8sClient.Create(ctx, config)).To(Succeed())
-			job := &batchv1.Job{}
-			Eventually(func() error {
-				return k8sClient.Get(ctx, client.ObjectKey{Name: config.Name + "-sbr-device-init", Namespace: namespace}, job)
-			}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
-			job.Status.Succeeded = 1
-			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
-			ds := &appsv1.DaemonSet{}
-			Eventually(func() error {
-				return k8sClient.Get(ctx, client.ObjectKey{Name: "sbr-agent-" + config.Name, Namespace: namespace}, ds)
-			}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
-			Expect(ds.Namespace).To(Equal(namespace))
-			Expect(ds.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
-				Name: "DEPLOYMENT_NAMESPACE", Value: operatorNS,
-			}))
+		for _, config := range trustedConfigs {
 			DeferCleanup(func() {
 				stopManager()
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(Succeed())
@@ -126,8 +110,35 @@ var _ = Describe("Cluster-wide authorization boundary", func() {
 				Expect(k8sClient.Update(ctx, config)).To(Succeed())
 				Expect(k8sClient.Delete(ctx, config)).To(Succeed())
 			})
+			job := &batchv1.Job{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, client.ObjectKey{Name: config.Name + "-sbr-device-init", Namespace: config.Namespace}, job)
+			}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
+			job.Status.Succeeded = 1
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+			ds := &appsv1.DaemonSet{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, client.ObjectKey{Name: "sbr-agent-" + config.Name, Namespace: config.Namespace}, ds)
+			}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
+			Expect(ds.Namespace).To(Equal(config.Namespace))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(Succeed())
+			Expect(config.Spec).To(Equal(foreignConfig.Spec))
+			Expect(config.Status.StorageValidation.ConcurrentWriteable).To(Equal(new(true)))
+			Expect(ds.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
+				Name: "DEPLOYMENT_NAMESPACE", Value: operatorNS,
+			}))
 		}
-		proveTrustedRemediationEffects(remediationReconciler, operatorNS, platformNS, suffix)
+		expectBoundaryWarning(foreignConfig)
+		expectBoundaryWarning(foreignRequest)
+		Consistently(func(g Gomega) {
+			assertForeignConfigInactive(g, foreignConfig)
+			assertForeignRemediationInactive(g, remediationReconciler, foreignRequest, foreignNode)
+		}, time.Second, 100*time.Millisecond).Should(Succeed())
+		checkBoundaryFinalizerRelease(foreignNS, suffix, remediationReconciler, configFixture)
+		checkBoundaryRestrictedNodeFinalizerRelease(foreignNS, suffix, remediationReconciler)
+		assertForeignConfigInactive(NewWithT(GinkgoT()), foreignConfig)
+		assertForeignRemediationInactive(NewWithT(GinkgoT()), remediationReconciler, foreignRequest, foreignNode)
+		proveTrustedRemediationEffects(remediationReconciler, operatorNS, platformNS, foreignRequest, foreignNode)
 	})
 })
 

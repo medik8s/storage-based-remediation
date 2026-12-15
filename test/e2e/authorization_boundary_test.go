@@ -130,14 +130,27 @@ var _ = Describe("Authorization boundary", Serial, Label("e2e", "authorization-b
 			checkBoundaryStartupReport(config, request)
 			assertBoundaryNodeUnchanged(NewWithT(GinkgoT()), node)
 			checkFence(NewWithT(GinkgoT()))
+			restrictedNode := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "sbr-boundary-restricted-"},
+				Spec: corev1.NodeSpec{Unschedulable: true, Taints: []corev1.Taint{
+					{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute},
+					{Key: "boundary-test.medik8s.io/preserve", Value: "test", Effect: corev1.TaintEffectNoSchedule},
+				}},
+			}
+			Expect(k8sClient.Create(ctx, restrictedNode)).To(Succeed())
+			fixture.add(func() { Expect(k8sClient.Delete(ctx, restrictedNode)).To(Succeed()) })
+			restrictedRequest := boundaryForeignRequest(ns.Name, restrictedNode.Name)
+			Expect(k8sClient.Create(ctx, restrictedRequest)).To(Succeed())
+			fixture.add(func() { cleanupBoundaryForeignObject(restrictedRequest) })
+			waitBoundaryEvent(restrictedRequest)
 			for _, entry := range []struct {
 				object    client.Object
 				finalizer string
 			}{
 				{config, controller.StorageBasedRemediationConfigFinalizerName},
-				{request, controller.SBRRemediationFinalizer},
+				{restrictedRequest, controller.SBRRemediationFinalizer},
 			} {
-				checkBoundaryFinalizers(entry.object, entry.finalizer)
+				checkBoundaryFinalizers(entry.object, entry.finalizer, restrictedNode)
 				assertBoundaryNodeUnchanged(NewWithT(GinkgoT()), node)
 				checkFence(NewWithT(GinkgoT()))
 			}
@@ -429,7 +442,7 @@ func boundaryFenceSnapshot(config *medik8sv1alpha1.StorageBasedRemediationConfig
 	}
 }
 
-func checkBoundaryFinalizers(obj client.Object, owned string) {
+func checkBoundaryFinalizers(obj client.Object, owned string, restrictedNode *corev1.Node) {
 	GinkgoHelper()
 	prototype := obj.DeepCopyObject().(client.Object)
 	for _, unrelated := range []bool{true, false} {
@@ -446,6 +459,12 @@ func checkBoundaryFinalizers(obj client.Object, owned string) {
 		}
 		Expect(k8sClient.Delete(ctx, obj)).To(Succeed())
 		Eventually(func(g Gomega) {
+			currentNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restrictedNode), currentNode)).To(Succeed())
+			g.Expect(currentNode.Spec.Unschedulable).To(BeTrue())
+			for _, taint := range restrictedNode.Spec.Taints {
+				g.Expect(currentNode.Spec.Taints).To(ContainElement(taint))
+			}
 			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 			if !unrelated {
 				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())

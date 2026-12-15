@@ -126,25 +126,65 @@ func checkBoundaryFinalizerRelease(namespace, suffix string, r *SBRRemediationRe
 	}
 }
 
-func proveTrustedRemediationEffects(r *SBRRemediationReconciler, operatorNS, platformNS, suffix string) {
+func checkBoundaryRestrictedNodeFinalizerRelease(namespace, suffix string, r *SBRRemediationReconciler) {
 	GinkgoHelper()
-	config := &medik8sv1alpha1.StorageBasedRemediationConfig{}
-	Eventually(func() error {
-		if err := k8sClient.Get(ctx, client.ObjectKey{Name: "boundary-config", Namespace: operatorNS}, config); err != nil {
-			return err
+	for _, retainUnrelated := range []bool{true, false} {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("boundary-restricted-%t-%s", retainUnrelated, suffix)},
+			Spec: corev1.NodeSpec{Unschedulable: true, Taints: []corev1.Taint{
+				outOfServiceTaint, {Key: "example.com/preserve", Value: "test", Effect: corev1.TaintEffectNoSchedule},
+			}},
 		}
-		config.Status.StorageValidation = &medik8sv1alpha1.StorageValidationStatus{ConcurrentWriteable: new(true)}
-		return k8sClient.Status().Update(ctx, config)
-	}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
-	for index, namespace := range []string{operatorNS, platformNS} {
-		name := fmt.Sprintf("boundary-trusted-%d-%s", index, suffix)
-		_, err := r.nodeManager.GetNodeIDForNode(name)
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+		_, err := r.nodeManager.GetNodeIDForNode(node.Name)
+		Expect(err).NotTo(HaveOccurred())
+		request := &medik8sv1alpha1.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{
+			Name: node.Name, Namespace: namespace, Finalizers: []string{SBRRemediationFinalizer},
+		}}
+		if retainUnrelated {
+			request.Finalizers = append(request.Finalizers, "example.com/unrelated")
+		}
+		Expect(k8sClient.Create(ctx, request)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, request)).To(Succeed())
+		Eventually(func(g Gomega) {
+			currentNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), currentNode)).To(Succeed())
+			g.Expect(currentNode.Spec).To(Equal(node.Spec))
+			current := &medik8sv1alpha1.StorageBasedRemediation{}
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(request), current)
+			if retainUnrelated {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(current.Finalizers).To(ConsistOf("example.com/unrelated"))
+			} else {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+		Expect(r.fenceDevice.(*boundaryFenceDevice).writes.Load()).To(BeZero())
+		if retainUnrelated {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(request), request)).To(Succeed())
+			request.Finalizers = nil
+			Expect(k8sClient.Update(ctx, request)).To(Succeed())
+		}
+	}
+}
+
+func proveTrustedRemediationEffects(r *SBRRemediationReconciler, operatorNS, platformNS string,
+	foreignRequest *medik8sv1alpha1.StorageBasedRemediation, node *corev1.Node) {
+	GinkgoHelper()
+	for _, namespace := range []string{operatorNS, platformNS} {
+		_, err := r.nodeManager.LookupNodeIDForNode(node.Name)
 		Expect(err).NotTo(HaveOccurred())
 		previousWrites := r.fenceDevice.(*boundaryFenceDevice).writes.Load()
-		request, node := createBoundaryRemediation(namespace, name)
+		request := &medik8sv1alpha1.StorageBasedRemediation{
+			ObjectMeta: metav1.ObjectMeta{Name: foreignRequest.Name, Namespace: namespace},
+			Spec:       foreignRequest.Spec,
+		}
+		Expect(k8sClient.Create(ctx, request)).To(Succeed())
 		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
-			g.Expect(node.Spec.Unschedulable).To(BeTrue())
+			currentNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), currentNode)).To(Succeed())
+			g.Expect(currentNode.Spec.Unschedulable).To(BeTrue())
 			g.Expect(r.fenceDevice.(*boundaryFenceDevice).writes.Load()).To(BeNumerically(">", previousWrites))
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(request), request)).To(Succeed())
 			g.Expect(request.IsFencingInProgress() || request.IsFencingSucceeded()).To(BeTrue())
@@ -154,5 +194,10 @@ func proveTrustedRemediationEffects(r *SBRRemediationReconciler, operatorNS, pla
 			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(request),
 				&medik8sv1alpha1.StorageBasedRemediation{}))
 		}, 10*time.Second, 100*time.Millisecond).Should(BeTrue())
+		Eventually(func(g Gomega) {
+			currentNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), currentNode)).To(Succeed())
+			g.Expect(currentNode.Spec).To(Equal(node.Spec))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	}
 }
