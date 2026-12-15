@@ -82,10 +82,26 @@ func TestTrustedRemediationDecisionMatrix(t *testing.T) {
 }
 
 func runBoundaryHeartbeatRecovery(agent *SBRAgent) {
-	ctx, cancel := context.WithTimeout(agent.ctx, 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(agent.ctx)
 	defer cancel()
 	agent.ctx = ctx
+	agent.heartbeatDevice = &boundaryRecoveryDevice{BlockDeviceInterface: agent.heartbeatDevice, cancel: cancel}
 	agent.heartbeatLoop()
+}
+
+type boundaryRecoveryDevice struct {
+	mocks.BlockDeviceInterface
+	cancel context.CancelFunc
+	writes int
+}
+
+func (d *boundaryRecoveryDevice) WriteAt(data []byte, offset int64) (int, error) {
+	d.writes++
+	if d.writes > 1 {
+		d.cancel()
+		return 0, context.Canceled
+	}
+	return d.BlockDeviceInterface.WriteAt(data, offset)
 }
 
 func TestRemediationSearchPagesAndErrors(t *testing.T) {
