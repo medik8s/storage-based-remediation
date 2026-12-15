@@ -23,7 +23,10 @@ import (
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 )
 
-func testBoundaryGate(t testing.TB, c client.Client, kind, finalizer string) (*boundary.Gate, *record.FakeRecorder) {
+func testBoundaryGate(t interface {
+	Helper()
+	Fatal(...any)
+}, c client.Client, kind, finalizer string) (*boundary.Gate, *record.FakeRecorder) {
 	t.Helper()
 	trust, err := boundary.NewTrust("sbr-operator-system")
 	if err != nil {

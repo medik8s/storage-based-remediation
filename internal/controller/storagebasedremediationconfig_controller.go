@@ -608,6 +608,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildBlockInitJob(
 						{
 							Name:  "sbr-device-init",
 							Image: agentImage,
+							Env: []corev1.EnvVar{{
+								Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+							}},
 							Args: []string{
 								fmt.Sprintf("--%s=true", agent.FlagInit),
 								fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, agent.SharedStorageBlockDevicePath),
@@ -687,6 +690,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildFSInitJob(
 						{
 							Name:  "sbr-device-init",
 							Image: agentImage,
+							Env: []corev1.EnvVar{{
+								Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+							}},
 							Args: []string{
 								fmt.Sprintf("--%s=true", agent.FlagInit),
 								fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, mountPath),
@@ -1131,8 +1137,11 @@ func (r *StorageBasedRemediationConfigReconciler) runNodeMapCleanupJob(
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{
 						{
-							Name:    "sbr-cleanup",
-							Image:   "registry.access.redhat.com/ubi9/ubi-minimal:9.8",
+							Name:  "sbr-cleanup",
+							Image: "registry.access.redhat.com/ubi9/ubi-minimal:9.8",
+							Env: []corev1.EnvVar{{
+								Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+							}},
 							Command: []string{"sh", "-c"},
 							Args: []string{
 								fmt.Sprintf(`
@@ -1474,6 +1483,9 @@ func (r *StorageBasedRemediationConfigReconciler) buildDaemonSet(sbrConfig *medi
 								},
 							},
 							Env: []corev1.EnvVar{
+								{
+									Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace(),
+								},
 								{
 									Name: "NODE_NAME",
 									ValueFrom: &corev1.EnvVarSource{
