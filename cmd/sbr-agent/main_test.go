@@ -77,9 +77,7 @@ func testBoundaryTrust() *boundary.Trust {
 	return trust
 }
 
-// failingRemediationGetClient wraps a client.Client and returns a fixed error for Get
-// when the object is StorageBasedRemediation and the key matches the given namespace/name.
-// Used to simulate API unreachable in tests.
+// failingRemediationGetClient simulates API failures during the live remediation search.
 type failingRemediationGetClient struct {
 	delegate      client.Client
 	failNamespace string
@@ -95,6 +93,9 @@ func (c *failingRemediationGetClient) Get(ctx context.Context, key client.Object
 }
 
 func (c *failingRemediationGetClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*medik8sv1alpha1.StorageBasedRemediationList); ok {
+		return c.err
+	}
 	return c.delegate.List(ctx, list, opts...)
 }
 
@@ -1363,7 +1364,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 
 		When("StorageBasedRemediation CR exists for this node", func() {
 			BeforeEach(func() {
-				controllerNamespace = createManagerPrefix()
+				controllerNamespace = "openshift-workload-availability-" + createManagerPrefix()
 				By("Creating namespace for remediation CR (CR created before agent, CR created after SBR is healthy)")
 				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: controllerNamespace}}
 				Expect(k8sClient.Create(ctx, ns)).To(Succeed())
@@ -1398,7 +1399,7 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 		When("remediation CR check fails (API error)", func() {
 			BeforeEach(func() {
 				controllerNamespace = createManagerPrefix()
-				By("Wrapping k8s client to fail Get(StorageBasedRemediation) for this node (simulate API unreachable)")
+				By("Wrapping k8s client to fail List(StorageBasedRemediation) (simulate API unreachable)")
 				failingClient := &failingRemediationGetClient{
 					delegate:      k8sClient,
 					failNamespace: controllerNamespace,

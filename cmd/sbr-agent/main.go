@@ -42,7 +42,6 @@ import (
 
 	// Kubernetes imports for StorageBasedRemediation CR watching
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -1136,23 +1135,33 @@ func (s *SBRAgent) isSBRHealthy() bool {
 	return s.sbrHealthy
 }
 
-// remediationExistsForThisNode checks if a StorageBasedRemediation CR exists for this node.
-// Uses a short timeout to avoid blocking the watchdog loop. Returns (true, nil) if the CR
-// exists, (false, nil) if it does not (IsNotFound), and (false, err) on API errors or timeout.
-// Used when SBR is unhealthy: if we have API access and no CR exists, we pet the watchdog
-// and let NHC decide (e.g. too many nodes down); only skip petting when CR exists or no API access.
+// One timeout bounds the live cluster-wide search. Only a complete successful search
+// can establish that no trusted request exists.
 func (s *SBRAgent) remediationExistsForThisNode() (bool, error) {
+	if s.trust == nil {
+		return false, fmt.Errorf("remediation search requires boundary trust")
+	}
 	checkCtx, cancel := context.WithTimeout(s.ctx, RemediationCheckTimeout)
 	defer cancel()
-	remediation := &v1alpha1.StorageBasedRemediation{}
-	err := s.k8sClient.Get(checkCtx, client.ObjectKey{Namespace: s.controllerNamespace, Name: s.nodeName}, remediation)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
+	continueToken := ""
+	for {
+		list := &v1alpha1.StorageBasedRemediationList{}
+		if err := s.k8sClient.List(checkCtx, list, client.Limit(500), client.Continue(continueToken)); err != nil {
+			return false, err
+		}
+		if err := checkCtx.Err(); err != nil {
+			return false, err
+		}
+		for _, remediation := range list.Items {
+			if remediation.Name == s.nodeName && s.trust.IsTrusted(remediation.Namespace) {
+				return true, nil
+			}
+		}
+		continueToken = list.Continue
+		if continueToken == "" {
 			return false, nil
 		}
-		return false, err
 	}
-	return true, nil
 }
 
 func (s *SBRAgent) getNextHeartbeatSequence() uint64 {
@@ -2830,7 +2839,7 @@ func main() {
 	}
 	// Stale age for SBRStorageUnhealthy=True: (MaxConsecutiveFailures+1)*heartbeatInterval + RemediationCheckTimeout
 	// so we wait for the unhealthy node to have had time to self-fence plus one heartbeat buffer, plus time for
-	// the remediation CR check (Get with RemediationCheckTimeout) before setting condition to Unknown.
+	// the remediation CR search (List with RemediationCheckTimeout) before setting condition to Unknown.
 	sbrUnhealthyConditionStaleAge = time.Duration(MaxConsecutiveFailures+1)*heartbeatInterval + RemediationCheckTimeout
 
 	// Validate required parameters
