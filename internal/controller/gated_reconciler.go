@@ -20,6 +20,7 @@ type GatedConfigReconciler struct {
 	Next   reconcile.Reconciler
 }
 
+//nolint:dupl // Keep both CR wrappers explicit for security review and backports.
 func (r *GatedConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if r.Gate == nil || r.Reader == nil || r.Next == nil {
 		return ctrl.Result{}, fmt.Errorf("config boundary requires a gate, live reader, and delegate")
@@ -46,6 +47,7 @@ type GatedRemediationReconciler struct {
 	Next   reconcile.Reconciler
 }
 
+//nolint:dupl // Keep both CR wrappers explicit for security review and backports.
 func (r *GatedRemediationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if r.Gate == nil || r.Reader == nil || r.Next == nil {
 		return ctrl.Result{}, fmt.Errorf("remediation boundary requires a gate, live reader, and delegate")

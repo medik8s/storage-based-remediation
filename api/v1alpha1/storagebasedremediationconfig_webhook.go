@@ -51,7 +51,6 @@ func (v *StorageBasedRemediationConfigValidator) ValidateCreate(ctx context.Cont
 	}
 
 	// TODO: Add node selector overlap validation once we can access the client
-	// For now, the validation logic is in the controller
 	sbrConfigLog.V(1).Info("Admission webhook validation passed", "name", sbrConfig.Name)
 
 	return nil, nil
@@ -81,7 +80,6 @@ func (v *StorageBasedRemediationConfigValidator) ValidateUpdate(
 	}
 
 	// TODO: Add node selector overlap validation once we can access the client
-	// For now, the validation logic is in the controller
 	sbrConfigLog.V(1).Info("Admission webhook validation passed", "name", sbrConfig.Name)
 
 	return nil, nil

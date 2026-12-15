@@ -831,8 +831,7 @@ func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context,
 		return ctrl.Result{}, fmt.Errorf("StorageBasedRemediationConfig validation failed: %w", err)
 	}
 
-	// Note: Node selector overlap validation is now handled by the admission webhook
-	// to provide immediate feedback and prevent invalid configurations from being created
+	// Administrators must avoid overlapping config selectors. Neither controller nor admission checks overlap.
 
 	// Ensure the service account and RBAC resources exist with retry logic
 	// Deploy in the same namespace as the StorageBasedRemediationConfig CR

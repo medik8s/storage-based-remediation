@@ -179,7 +179,6 @@ It waits for the server rollout and Service endpoints.
 It checks a TLS admission response before it applies admission configuration.
 The config webhook uses `Fail`.
 The remediation webhook uses `Ignore`.
-The existing source-deployment RBAC limitation above also applies to this overlay.
 
 Create a valid config in `sbr-operator-system` after deployment.
 Use an available RWX StorageClass and supported watchdog settings.

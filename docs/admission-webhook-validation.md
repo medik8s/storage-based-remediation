@@ -6,68 +6,19 @@ The SBR Operator includes a ValidatingAdmissionWebhook that performs validation 
 
 ### Node Selector Overlap Prevention
 
-The webhook prevents multiple StorageBasedRemediationConfigs from having overlapping node selectors, which could cause conflicts in slot assignment and SBD device management.
+Neither the config controller nor its webhook checks whether node selectors overlap.
+Administrators must check selectors before creating additional configs in any trusted namespace.
+This security fix does not add overlap checks.
 
-#### Why This Validation Is Important
-
-In SBD (STONITH Block Device) coordination, each node must be assigned a unique slot ID in the shared storage device. If multiple StorageBasedRemediationConfigs select the same nodes, this could lead to:
-
-- **Slot assignment conflicts**: Multiple StorageBasedRemediationConfigs trying to assign different slot IDs to the same node
-- **Split-brain scenarios**: Conflicting remediation decisions from different StorageBasedRemediationConfigs
-- **Data corruption**: Overlapping writes to SBD device slots
-
-#### Validation Logic
-
-The webhook considers two node selectors as overlapping if they could potentially select the same set of nodes:
-
-1. **Empty selectors**: If either selector is empty (matches all nodes), there's overlap
-2. **Identical selectors**: Selectors with the same key-value pairs overlap
-3. **Compatible selectors**: Selectors that don't contradict each other may overlap
-4. **Contradictory selectors**: Selectors with different values for the same key don't overlap
-
-#### Examples
-
-**✅ Non-overlapping (allowed):**
-
-```yaml
-# StorageBasedRemediationConfig 1
-nodeSelector:
-  node-role.kubernetes.io/worker: ""
-
-# StorageBasedRemediationConfig 2  
-nodeSelector:
-  node-role.kubernetes.io/control-plane: ""
-```
-
-**❌ Overlapping (rejected):**
-
-```yaml
-# StorageBasedRemediationConfig 1
-nodeSelector:
-  node-role.kubernetes.io/worker: ""
-
-# StorageBasedRemediationConfig 2
-nodeSelector:
-  node-role.kubernetes.io/worker: ""
-```
-
-**❌ Overlapping with empty selector (rejected):**
-
-```yaml
-# StorageBasedRemediationConfig 1
-nodeSelector: {}  # Empty = matches all nodes
-
-# StorageBasedRemediationConfig 2
-nodeSelector:
-  zone: "us-west-2a"
-```
+Overlapping configs can assign different storage slots to the same node.
+They can also issue conflicting remediation actions.
+Keep the selected node sets separate when you use multiple configs.
 
 ### Spec Validation
 
-The webhook also validates the StorageBasedRemediationConfig spec fields, ensuring:
-- Required fields are present (e.g., `watchdogPath`)
-- Field values are within valid ranges
-- Configuration consistency
+The CRD schema checks field types and configured ranges.
+The config webhook also checks the StorageClass name and block-mode storage requirements.
+It rejects changes to `sharedStorageVolumeMode`.
 
 ## Benefits of Admission-Time Validation
 
