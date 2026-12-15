@@ -90,12 +90,22 @@ Current selector: map[node-role.kubernetes.io/worker:], Conflicting selector: ma
 
 ## Configuration
 
-The webhook is automatically deployed with the operator. The webhook configuration includes:
+The default deployment and OLM bundle do not install webhooks.
+Use `make deploy-webhook` for the separate test overlay.
+The controller Gates enforce trusted namespaces with or without admission.
+See [deployment modes and certificate recovery](../README.md#deployment-modes-for-boundary-tests).
+The config webhook includes these settings:
 
 - **Path**: `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediationconfig`
 - **Operations**: CREATE, UPDATE
 - **Failure Policy**: Fail (rejects on webhook failures)
 - **Side Effects**: None
+
+The remediation webhook checks the same trusted namespaces.
+Its path is `/validate-storage-based-remediation-medik8s-io-v1alpha1-storagebasedremediation`.
+It uses `Ignore` for its failure policy.
+Both validators permit updates to terminating old foreign objects for namespace validation.
+Config spec and mode checks still apply to those updates.
 
 ## Certificates
 
@@ -134,7 +144,7 @@ See the [cert-manager documentation](https://cert-manager.io/) for production ce
 1. Verify webhook service exists:
 
    ```bash
-   kubectl get service -n sbr-operator-system webhook-service
+    kubectl get service -n sbr-operator-system sbr-operator-webhook-service
    ```
 
 2. Check certificate secret:
@@ -143,15 +153,10 @@ See the [cert-manager documentation](https://cert-manager.io/) for production ce
    kubectl get secret -n sbr-operator-system webhook-server-certs
    ```
 
-### Bypassing Validation (Emergency)
+### Certificate recovery
 
-If the webhook is preventing legitimate operations, you can temporarily disable it:
-
-```bash
-kubectl delete validatingwebhookconfiguration vstoragebasedremediationconfig.kb.io
-```
-
-**⚠️ Warning**: This disables validation entirely. Re-enable as soon as possible.
+Follow the [certificate recovery procedures](../README.md#webhook-certificates-and-repeated-deployment).
+Do not delete the active Fail-policy webhook to recover certificates.
 
 ## Implementation Details
 

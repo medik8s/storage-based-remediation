@@ -581,6 +581,13 @@ deploy: manifests kustomize envsubst ## Deploy controller to the K8s cluster spe
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default | $(ENVSUBST) | $(KUBECTL) apply -f -
 
+.PHONY: deploy-webhook
+deploy-webhook: manifests kustomize envsubst yq ## Deploy the separate webhook-enabled test installation.
+	@test -n "$(AGENT_IMG)" && ! [[ '$(AGENT_IMG)' == *'$${'* ]] || { echo "AGENT_IMG must resolve to an image" >&2; exit 1; }
+	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+	KUBECTL="$(KUBECTL)" KUSTOMIZE="$(KUSTOMIZE)" ENVSUBST="$(ENVSUBST)" YQ="$(YQ)" \
+		bash scripts/deploy-webhook.sh
+
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
