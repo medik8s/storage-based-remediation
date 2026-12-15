@@ -47,6 +47,7 @@ import (
 
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
+	"github.com/medik8s/storage-based-remediation/v5/internal/utils"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	// +kubebuilder:scaffold:imports
 )
@@ -108,6 +109,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	trust, err := utils.NewBoundaryTrustFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to resolve deployment identity")
+		os.Exit(1)
+	}
 
 	// Log build information at startup
 	setupLog.Info("SBR Operator starting", "buildInfo", version.GetFormattedBuildInfo())
@@ -297,6 +304,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	configGate, err := setupBoundary(mgr, trust)
+	if err != nil {
+		setupLog.Error(err, "unable to construct config boundary")
+		os.Exit(1)
+	}
+
 	// Create controllers with EventRecorder
 	// Note: SBR fencing is now handled by agents directly via integrated SBRRemediationReconciler
 
@@ -308,6 +321,7 @@ func main() {
 	}
 
 	if err := (&controller.StorageBasedRemediationConfigReconciler{
+		Gate:     configGate,
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorderFor("sbr-config-controller"),
@@ -375,6 +389,7 @@ func main() {
 	}
 
 	setupLog.Info("starting manager")
+	runBoundaryPreflight(mgrCtx, mgr, trust)
 	if err := mgr.Start(mgrCtx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

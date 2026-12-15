@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -135,6 +136,7 @@ const (
 // StorageBasedRemediationConfigReconciler reconciles a StorageBasedRemediationConfig object
 type StorageBasedRemediationConfigReconciler struct {
 	client.Client
+	Gate     *boundary.Gate
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
@@ -2066,6 +2068,9 @@ func (r *StorageBasedRemediationConfigReconciler) filterEvents() predicate.Predi
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Gate == nil {
+		return fmt.Errorf("config controller requires a boundary gate")
+	}
 	logger := mgr.GetLogger().WithName("setup").WithValues("controller", "StorageBasedRemediationConfig")
 
 	logger.Info("Setting up StorageBasedRemediationConfig controller")
@@ -2089,7 +2094,7 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 		Owns(&batchv1.Job{}).
 		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(networkPolicyPredicates)).
 		Named("sbrconfig").
-		Complete(r)
+		Complete(&GatedConfigReconciler{Gate: r.Gate, Reader: mgr.GetAPIReader(), Next: r})
 
 	//	WithEventFilter(r.filterEvents()).
 

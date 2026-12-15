@@ -287,7 +287,7 @@ create-ns: ## Create namespace
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	./hack/build.sh -o bin/manager ./cmd/main.go
+	./hack/build.sh -o bin/manager ./cmd
 
 .PHONY: manager
 manager: build ## Alias for building the manager binary
@@ -351,19 +351,19 @@ build-tools: setup-odf-storage setup-shared-storage validate-sbr-consistency
 
 .PHONY: run
 run: manifests generate fmt vet webhook-certs ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: run-dev
 run-dev: manifests generate fmt vet webhook-certs-staging ## Run a controller from your host with staging certificates.
 	@echo "Starting controller with Let's Encrypt staging certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go --leader-elect=false
+	go run ./cmd --leader-elect=false
 
 .PHONY: run-prod
 run-prod: manifests generate fmt vet webhook-certs-letsencrypt ## Run a controller from your host with production certificates.
 	@echo "Starting controller with Let's Encrypt production certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: webhook-certs
 webhook-certs: ## Generate certificates for webhook development (uses Let's Encrypt by default).
