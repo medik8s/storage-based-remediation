@@ -36,6 +36,13 @@ var _ = Describe("Cluster-wide authorization boundary", func() {
 			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, ns)).To(Succeed()) })
 		}
+		GinkgoT().Setenv("RELATED_IMAGE_AGENT", testAgentImage)
+		sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "boundary-sc-" + suffix},
+			Provisioner: "openshift-storage.cephfs.csi.ceph.com"}
+		Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, sc)).To(Succeed()) })
+		configFixture := defaultStorageBasedRemediationConfig("boundary-config", operatorNS)
+		configFixture.Spec.SharedStorageClass = sc.Name
 		trust, err := boundary.NewTrust(operatorNS)
 		Expect(err).NotTo(HaveOccurred())
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -55,7 +62,8 @@ var _ = Describe("Cluster-wide authorization boundary", func() {
 		Expect(configReconciler.SetupWithManager(mgr)).To(Succeed())
 		remediationReconciler := registerBoundaryRemediationController(mgr, trust, operatorNS, suffix)
 
-		foreignConfig := defaultStorageBasedRemediationConfig("boundary-config", foreignNS)
+		foreignConfig := configFixture.DeepCopy()
+		foreignConfig.Namespace = foreignNS
 		foreignRequest, foreignNode := createBoundaryRemediation(foreignNS, "boundary-foreign-"+suffix)
 		Expect(k8sClient.Create(ctx, foreignConfig)).To(Succeed())
 		configVersion, requestVersion := foreignConfig.ResourceVersion, foreignRequest.ResourceVersion
@@ -89,18 +97,13 @@ var _ = Describe("Cluster-wide authorization boundary", func() {
 			assertForeignConfigInactive(g, foreignConfig)
 			assertForeignRemediationInactive(g, remediationReconciler, foreignRequest, foreignNode)
 		}, time.Second, 100*time.Millisecond).Should(Succeed())
-		checkBoundaryFinalizerRelease(foreignNS, suffix, remediationReconciler)
+		checkBoundaryFinalizerRelease(foreignNS, suffix, remediationReconciler, configFixture)
 		assertForeignConfigInactive(NewWithT(GinkgoT()), foreignConfig)
 		assertForeignRemediationInactive(NewWithT(GinkgoT()), remediationReconciler, foreignRequest, foreignNode)
 
-		sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "boundary-sc-" + suffix},
-			Provisioner: "openshift-storage.cephfs.csi.ceph.com"}
-		Expect(k8sClient.Create(ctx, sc)).To(Succeed())
-		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, sc)).To(Succeed()) })
-		GinkgoT().Setenv("RELATED_IMAGE_AGENT", testAgentImage)
 		for _, namespace := range []string{operatorNS, platformNS} {
-			config := defaultStorageBasedRemediationConfig("boundary-config", namespace)
-			config.Spec.SharedStorageClass = sc.Name
+			config := configFixture.DeepCopy()
+			config.Namespace = namespace
 			Expect(k8sClient.Create(ctx, config)).To(Succeed())
 			job := &batchv1.Job{}
 			Eventually(func() error {

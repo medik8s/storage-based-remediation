@@ -86,13 +86,17 @@ func assertForeignRemediationInactive(g Gomega, r *SBRRemediationReconciler,
 	g.Expect(bytes.Equal(data, make([]byte, len(data)))).To(BeTrue(), "foreign requests must not write a fence message")
 }
 
-func checkBoundaryFinalizerRelease(namespace, suffix string, r *SBRRemediationReconciler) {
+func checkBoundaryFinalizerRelease(namespace, suffix string, r *SBRRemediationReconciler,
+	configFixture *medik8sv1alpha1.StorageBasedRemediationConfig) {
 	GinkgoHelper()
 	for _, retainUnrelated := range []bool{true, false} {
 		for _, configKind := range []bool{true, false} {
 			name := "boundary-delete-" + suffix
 			owned := StorageBasedRemediationConfigFinalizerName
-			var obj client.Object = defaultStorageBasedRemediationConfig(name, namespace)
+			config := configFixture.DeepCopy()
+			config.Name = name
+			config.Namespace = namespace
+			var obj client.Object = config
 			if !configKind {
 				// The Gate must precede the own-node shortcut as well as deletion handling.
 				obj = &medik8sv1alpha1.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{Name: r.ownNodeName, Namespace: namespace}}
