@@ -101,7 +101,7 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.BoolVar(&enableWebhooks, "enable-webhooks", true,
-		"If set, admission webhooks will be enabled for StorageBasedRemediationConfig validation")
+		"If set, admission webhooks will validate SBR config and remediation requests")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -339,7 +339,12 @@ func main() {
 			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediationConfig")
 			os.Exit(1)
 		}
-		setupLog.Info("Admission webhooks enabled for StorageBasedRemediationConfig validation")
+		sbrValidator := &medik8sv1alpha1.StorageBasedRemediationValidator{}
+		if err := sbrValidator.SetupWithManager(mgr, trust); err != nil {
+			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediation")
+			os.Exit(1)
+		}
+		setupLog.Info("Admission webhooks enabled for SBR config and remediation validation")
 	} else {
 		setupLog.Info("Admission webhooks disabled - validation will be skipped")
 	}
