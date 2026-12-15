@@ -34,6 +34,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
+	"github.com/medik8s/common/pkg/boundary"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -60,6 +61,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
+	"github.com/medik8s/storage-based-remediation/v5/internal/utils"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
 )
@@ -475,6 +477,7 @@ func generateFenceDevicePath(heartbeatDevicePath string) string {
 
 // SBRAgent represents the main SBR agent with self-fencing capabilities
 type SBRAgent struct {
+	trust               *boundary.Trust
 	recorderObject      runtime.Object
 	recorder            record.EventRecorder
 	watchdog            mocks.WatchdogInterface
@@ -602,7 +605,11 @@ func NewSBRAgentWithWatchdog(
 	restConfig *rest.Config,
 	controllerNamespace string,
 	detectOnlyMode bool,
+	trust *boundary.Trust,
 ) (*SBRAgent, error) {
+	if trust == nil {
+		return nil, fmt.Errorf("agent requires boundary trust")
+	}
 	// Input validation
 	if wd == nil {
 		return nil, fmt.Errorf("watchdog interface cannot be nil")
@@ -663,6 +670,7 @@ func NewSBRAgentWithWatchdog(
 	}
 
 	sbrAgent := &SBRAgent{
+		trust:               trust,
 		watchdog:            wd,
 		heartbeatDevicePath: heartbeatDevicePath,
 		fenceDevicePath:     fenceDevicePath,
@@ -2535,7 +2543,7 @@ func (s *SBRAgent) initializeControllerManager() error {
 	options := ctrl.Options{
 		Scheme: s.getScheme(),
 	}
-	// Note: Namespace filtering is handled by the reconciler's RBAC and client configuration
+	// CR watches remain cluster-wide so the Gate can report and release foreign objects.
 
 	// Create controller-runtime manager
 	mgr, err := ctrl.NewManager(config, options)
@@ -2544,6 +2552,7 @@ func (s *SBRAgent) initializeControllerManager() error {
 	}
 
 	s.controllerManager = mgr
+	runBoundaryPreflight(s.ctx, mgr, s.trust)
 
 	// Add StorageBasedRemediation controller to the manager
 	if err := s.addSBRRemediationController(); err != nil {
@@ -2568,8 +2577,13 @@ func (s *SBRAgent) getScheme() *runtime.Scheme {
 
 // addSBRRemediationController adds the StorageBasedRemediation controller to the controller manager
 func (s *SBRAgent) addSBRRemediationController() error {
+	gate, err := setupBoundary(s.controllerManager, s.trust)
+	if err != nil {
+		return err
+	}
 	// Create StorageBasedRemediation reconciler
 	reconciler := &controller.SBRRemediationReconciler{
+		Gate:     gate,
 		Client:   s.controllerManager.GetClient(),
 		Scheme:   s.controllerManager.GetScheme(),
 		Recorder: s.controllerManager.GetEventRecorderFor("sbr-agent-remediation"),
@@ -2716,6 +2730,12 @@ func main() {
 	// Initialize structured logger first
 	if err := initializeLogger(*logLevel); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to initialize logger: %v\n", err)
+		os.Exit(1)
+	}
+
+	trust, err := utils.NewBoundaryTrustFromEnv()
+	if err != nil {
+		logger.Error(err, "Failed to resolve deployment identity")
 		os.Exit(1)
 	}
 
@@ -2917,6 +2937,7 @@ func main() {
 		nil,
 		os.Getenv("POD_NAMESPACE"),
 		*detectOnlyMode,
+		trust,
 	)
 	if err != nil {
 		logger.Error(err, "Failed to create SBR agent",

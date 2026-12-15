@@ -58,6 +58,23 @@ func TestGatedConfigReconciler(t *testing.T) {
 	}
 }
 
+func TestGatedRemediationReconciler(t *testing.T) {
+	for _, namespace := range []string{"sbr-operator-system", "openshift-workload-availability",
+		"openshift-workload-availability-eu", "sbr-tenant", "openshift-workload-availabilityevil"} {
+		t.Run(namespace, func(t *testing.T) {
+			obj := &medik8sv1alpha1.StorageBasedRemediation{ObjectMeta: metav1.ObjectMeta{
+				Name: "node", Namespace: namespace,
+			}}
+			testGatedReconciler(t, obj, SBRRemediationFinalizer, func(g *boundary.Gate, c client.Reader, next reconcile.Reconciler) reconcile.Reconciler {
+				return &GatedRemediationReconciler{Gate: g, Reader: c, Next: next}
+			})
+		})
+	}
+	if err := (&SBRRemediationReconciler{}).SetupWithManager(nil, ""); err == nil {
+		t.Fatal("registration without a gate must fail")
+	}
+}
+
 func testGatedReconciler(t *testing.T, obj client.Object, finalizer string,
 	wrap func(*boundary.Gate, client.Reader, reconcile.Reconciler) reconcile.Reconciler) {
 	t.Helper()

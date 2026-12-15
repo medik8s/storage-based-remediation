@@ -39,3 +39,29 @@ func (r *GatedConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	return r.Next.Reconcile(ctx, req)
 }
+
+type GatedRemediationReconciler struct {
+	Gate   *boundary.Gate
+	Reader client.Reader
+	Next   reconcile.Reconciler
+}
+
+func (r *GatedRemediationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Gate == nil || r.Reader == nil || r.Next == nil {
+		return ctrl.Result{}, fmt.Errorf("remediation boundary requires a gate, live reader, and delegate")
+	}
+	if req.Namespace == "" || req.Name == "" {
+		return ctrl.Result{}, fmt.Errorf("remediation boundary requires a namespace and name")
+	}
+	obj := &medik8sv1alpha1.StorageBasedRemediation{}
+	if err := r.Reader.Get(ctx, req.NamespacedName, obj); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if err := r.Gate.Check(ctx, obj); err != nil {
+		if errors.Is(err, boundary.ErrUntrustedNamespace) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return r.Next.Reconcile(ctx, req)
+}
