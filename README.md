@@ -161,9 +161,26 @@ The administrator recovery procedure remains separate work.
 
 ### Deployment modes for boundary tests
 
-The OLM bundle and `config/default` omit admission resources.
-`make deploy` keeps webhooks disabled.
-Both Gates remain active in this mode.
+The OLM bundle serves only the remediation webhook.
+Its `Ignore` policy admits requests when the webhook cannot respond.
+The controller Gates remain active regardless of admission availability.
+The config webhook stays disabled in production.
+
+The CSV declares one validating webhook through `spec.webhookdefinitions`.
+OLM creates its Service and admission configuration.
+OLM creates the self-signed certificates and injects the CA bundle.
+It mounts the certificates at `/tmp/k8s-webhook-server/serving-certs` in the operator deployment.
+OLM rotates certificates every two years and automatically redeploys the operator.
+The operator adds no certificate-management code for this installation.
+This certificate flow applies on any cluster that runs OLM.
+
+The live OLM installation must confirm the mounted certificate filename.
+The OLM documentation names `tls.cert`, while kubebuilder expects `tls.crt`.
+The expected key filename is `tls.key`.
+
+`config/default` omits admission resources and enables neither webhook.
+`make deploy` uses this mode.
+The flags `--enable-remediation-webhook` and `--enable-config-webhook` both default to false.
 
 Use a disposable cluster for the webhook-enabled test installation:
 
@@ -172,6 +189,7 @@ make deploy-webhook IMG=<operator-image> AGENT_IMG=<agent-image>
 ```
 
 The target uses `config/dev-webhook`.
+It enables both webhook flags.
 It creates the namespace before the certificate Secret.
 It checks installed certificates before changing the Secret or admission configuration.
 It checks the rendered and applied agent image.
@@ -208,6 +226,9 @@ They restore the selectors after each test.
 This checks the Gate while the webhook server remains active.
 
 ### Webhook certificates and repeated deployment
+
+The procedure below applies only to the development overlay.
+OLM manages production certificates separately.
 
 Run `make deploy-webhook` twice during live verification.
 Valid installed certificate and key bytes must remain unchanged.

@@ -37,7 +37,11 @@ StorageBasedRemediationConfig spec validation failed: shared storage PVC validat
 
 ## Configuration
 
-The default deployment and OLM bundle do not install webhooks.
+The default deployment does not install webhooks.
+The OLM bundle declares only remediation admission through CSV `spec.webhookdefinitions`.
+OLM creates its Service, admission configuration, and certificates.
+The `Ignore` policy admits requests when the webhook cannot respond.
+The config webhook stays disabled in production.
 Use `make deploy-webhook` for the separate test overlay.
 The controller Gates enforce trusted namespaces with or without admission.
 See [deployment modes and certificate recovery](../README.md#deployment-modes-for-boundary-tests).
@@ -56,13 +60,18 @@ Config spec and mode checks still apply to those updates.
 
 ## Certificates
 
-The webhook requires TLS certificates for secure communication with the Kubernetes API server. These can be managed through:
+Production OLM installations use OLM-managed self-signed certificates.
+OLM injects the CA bundle and mounts the certificate files at `/tmp/k8s-webhook-server/serving-certs`.
+It rotates the certificates every two years and automatically redeploys the operator.
+The operator adds no certificate-management code for this installation.
+The controller Gates enforce trusted namespaces regardless of webhook health.
 
-1. **Self-signed certificates** (development/testing)
-2. **cert-manager** (recommended for production)
-3. **Manual certificate management**
+The live installation must confirm the actual mounted certificate filename.
+The OLM documentation names `tls.cert`, while kubebuilder expects `tls.crt`.
+The expected key filename is `tls.key`.
 
-See the [cert-manager documentation](https://cert-manager.io/) for production certificate management.
+The development overlay retains its script-managed certificates.
+See the [README certificate procedure](../README.md#webhook-certificates-and-repeated-deployment) for repeated deployment and certificate recovery.
 
 ## Troubleshooting
 
