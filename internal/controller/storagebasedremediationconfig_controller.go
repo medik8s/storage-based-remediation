@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/medik8s/common/pkg/boundary"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -142,6 +143,7 @@ const (
 
 // StorageBasedRemediationConfigReconciler reconciles a StorageBasedRemediationConfig object
 type StorageBasedRemediationConfigReconciler struct {
+	Gate *boundary.Gate
 	client.Client
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
@@ -658,6 +660,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildBlockInitJob(
 						{
 							Name:  "sbr-device-init",
 							Image: agentImage,
+							Env:   []corev1.EnvVar{{Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace()}},
 							Args: []string{
 								fmt.Sprintf("--%s=true", agent.FlagInit),
 								fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, agent.SharedStorageBlockDevicePath),
@@ -737,6 +740,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildFSInitJob(
 						{
 							Name:  "sbr-device-init",
 							Image: agentImage,
+							Env:   []corev1.EnvVar{{Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace()}},
 							Args: []string{
 								fmt.Sprintf("--%s=true", agent.FlagInit),
 								fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, mountPath),
@@ -1206,6 +1210,7 @@ func (r *StorageBasedRemediationConfigReconciler) runNodeMapCleanupJob(
 					Containers: []corev1.Container{
 						{
 							Name:    "sbr-cleanup",
+							Env:     []corev1.EnvVar{{Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace()}},
 							Image:   "registry.access.redhat.com/ubi9/ubi-minimal:9.8",
 							Command: []string{"sh", "-c"},
 							Args: []string{
@@ -1770,6 +1775,7 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentEnv(
 	sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig,
 ) []corev1.EnvVar {
 	env := []corev1.EnvVar{
+		{Name: boundary.DefaultOperatorNamespaceEnv, Value: r.Gate.Trust().OperatorNamespace()},
 		{
 			Name: "NODE_NAME",
 			ValueFrom: &corev1.EnvVarSource{
@@ -2332,6 +2338,9 @@ func (r *StorageBasedRemediationConfigReconciler) filterEvents() predicate.Predi
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Gate == nil {
+		return fmt.Errorf("config controller requires a boundary gate")
+	}
 	logger := mgr.GetLogger().WithName("setup").WithValues("controller", "StorageBasedRemediationConfig")
 
 	logger.Info("Setting up StorageBasedRemediationConfig controller")
@@ -2367,7 +2376,7 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 		Watches(&appsv1.DaemonSet{}, r.blockPerNodeEvents()).
 		Watches(&medik8sv1alpha1.StorageBasedRemediationConfig{}, r.blockPerNodeEvents(), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("sbrconfig").
-		Complete(r)
+		Complete(&GatedConfigReconciler{Gate: r.Gate, Reader: mgr.GetAPIReader(), Next: r})
 
 	//	WithEventFilter(r.filterEvents()).
 

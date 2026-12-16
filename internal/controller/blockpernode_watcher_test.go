@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medik8s/common/pkg/boundary"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -55,7 +57,9 @@ func watcherReconciler(objects ...client.Object) *StorageBasedRemediationConfigR
 		objects = append(objects, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "rwx", UID: "rwx-class-uid"}, Provisioner: "csi.test"})
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&corev1.Event{}, "involvedObject.uid", func(o client.Object) []string { return []string{string(o.(*corev1.Event).InvolvedObject.UID)} }).WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} }).WithStatusSubresource(&api.StorageBasedRemediationConfig{}, &corev1.Node{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{}).WithObjects(objects...).Build()
-	return &StorageBasedRemediationConfigReconciler{Client: c, Scheme: scheme, isOpenShift: ptr.To(false)}
+	trust, _ := boundary.NewTrust("ns")
+	gate, _ := boundary.NewGate(trust, boundary.WithClient(c), boundary.WithOwnedFinalizers(StorageBasedRemediationConfigFinalizerName))
+	return &StorageBasedRemediationConfigReconciler{Gate: gate, Client: c, Scheme: scheme, isOpenShift: ptr.To(false)}
 }
 
 func ownerFor(config *api.StorageBasedRemediationConfig, node *corev1.Node, group string) {
@@ -800,7 +804,7 @@ func TestWatcherRequiresOneConfigurationAcrossNamespaces(t *testing.T) {
 			ctx := context.Background()
 			config, other := watcherConfig(), watcherConfig()
 			config.Finalizers = nil
-			other.Namespace, other.UID = "other", "other-uid"
+			other.Namespace, other.UID = "openshift-workload-availability-other", "other-uid"
 			other.Spec.NodeSelector = map[string]string{"pool": "other"}
 			other.Spec.SharedStorageVolumeMode = &mode
 			node := watcherNode("target")
@@ -1334,7 +1338,7 @@ func TestBlockPerNodeEventHandlerFiltersBeforeLiveList(t *testing.T) {
 		check(before, 1, 1)
 	}
 	other := watcherConfig()
-	other.Namespace, other.UID = "other", "other-uid"
+	other.Namespace, other.UID = "openshift-workload-availability-other", "other-uid"
 	if err := r.Create(ctx, other); err != nil {
 		t.Fatal(err)
 	}

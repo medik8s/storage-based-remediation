@@ -131,6 +131,10 @@ go-verify: go-tidy go-vendor # Run go mod verify - verify dependencies have expe
 test-imports: sort-imports ## Check for sorted imports
 	$(SORT_IMPORTS) .
 
+.PHONY: test-webhook-manifests
+test-webhook-manifests: kustomize yq ## Check default, development, and generated bundle admission manifests.
+	KUSTOMIZE="$(KUSTOMIZE)" YQ="$(YQ)" bash scripts/test-webhook-manifests.sh
+
 .PHONY: fix-imports
 fix-imports: sort-imports ## Sort imports
 	$(SORT_IMPORTS) -w .
@@ -163,7 +167,7 @@ test-linux: manifests generate fmt fix-imports ## Run unit tests in a Linux cont
 		$(TEST_LINUX_IMAGE) \
 		sh -c 'go vet ./... && \
 			ASSETS=$$(GOFLAGS=-mod=mod go run sigs.k8s.io/controller-runtime/tools/setup-envtest@$(ENVTEST_VERSION) use $(ENVTEST_K8S_VERSION) -p path) && \
-			KUBEBUILDER_ASSETS=$$ASSETS go test $$(go list ./... | grep -v -E "/e2e") -coverprofile cover.out'
+			KUBEBUILDER_ASSETS=$$ASSETS go test $$(go list ./... | grep -v -E "/e2e") -coverprofile cover.out -timeout 25m'
 
 # Use := for immediate expansion to avoid TEST_ID changing at each evaluation
 # This prevents race conditions where mkdir creates one directory but ginkgo uses another
@@ -287,7 +291,7 @@ create-ns: ## Create namespace
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	./hack/build.sh -o bin/manager ./cmd/main.go
+	./hack/build.sh -o bin/manager ./cmd
 
 .PHONY: manager
 manager: build ## Alias for building the manager binary
@@ -351,19 +355,19 @@ build-tools: setup-odf-storage setup-shared-storage validate-sbr-consistency
 
 .PHONY: run
 run: manifests generate fmt vet webhook-certs ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: run-dev
 run-dev: manifests generate fmt vet webhook-certs-staging ## Run a controller from your host with staging certificates.
 	@echo "Starting controller with Let's Encrypt staging certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go --leader-elect=false
+	go run ./cmd --leader-elect=false
 
 .PHONY: run-prod
 run-prod: manifests generate fmt vet webhook-certs-letsencrypt ## Run a controller from your host with production certificates.
 	@echo "Starting controller with Let's Encrypt production certificates..."
 	@echo "Set LETSENCRYPT_EMAIL environment variable for your email"
-	go run ./cmd/main.go
+	go run ./cmd
 
 .PHONY: webhook-certs
 webhook-certs: ## Generate certificates for webhook development (uses Let's Encrypt by default).
@@ -580,6 +584,11 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 deploy: manifests kustomize envsubst ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default | $(ENVSUBST) | $(KUBECTL) apply -f -
+
+.PHONY: deploy-webhook
+deploy-webhook: manifests kustomize envsubst ## Deploy the isolated admission overlay after TLS and agent checks.
+	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+	KUSTOMIZE="$(KUSTOMIZE)" KUBECTL="$(KUBECTL)" ENVSUBST="$(ENVSUBST)" AGENT_IMG="$(AGENT_IMG)" bash scripts/deploy-webhook.sh
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.

@@ -112,6 +112,7 @@ func cleanupNamespace(tn *utils.TestNamespace) error {
 
 // CleanupStorageBasedRemediationConfig deletes an StorageBasedRemediationConfig and waits for cleanup to complete
 func cleanupStorageBasedRemediationConfig(tn *utils.TestNamespace, sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig) error {
+	tn = tn.OperatorNamespace()
 	err := tn.Clients.Client.Delete(tn.Clients.Context, sbrConfig)
 	if err != nil && !errors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete StorageBasedRemediationConfig %s: %w", sbrConfig.Name, err)
@@ -1481,6 +1482,7 @@ func (sav *sbrAgentValidator) validateNoNodeReboots(opts validateAgentDeployment
 }
 
 func cleanupStorageBasedRemediationConfigs(testNamespace *utils.TestNamespace) {
+	testNamespace = testNamespace.OperatorNamespace()
 	By("Cleaning up SBR configuration and waiting for agents to terminate")
 	sbrConfigs := &medik8sv1alpha1.StorageBasedRemediationConfigList{}
 	err := testNamespace.Clients.Client.List(
@@ -1558,7 +1560,7 @@ func suiteSetup(prefix string) (*utils.TestNamespace, error) {
 	testNamespace, err := testClients.CreateTestNamespace(namespace)
 	Expect(err).NotTo(HaveOccurred(), "Failed to create test namespace")
 
-	if !utils.SkipCertManagerInstall() {
+	if !boundaryScopedRun() && !utils.SkipCertManagerInstall() {
 		By("checking if cert manager is installed already")
 		utils.SetCertManagerAlreadyInstalled(utils.IsCertManagerCRDsInstalled())
 		if !utils.IsCertManagerAlreadyInstalled() {

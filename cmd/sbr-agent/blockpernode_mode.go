@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
+	"github.com/medik8s/common/pkg/boundary"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -90,12 +91,16 @@ func newBlockPerNodeClient(restConfig *rest.Config) (client.Client, error) {
 // until the host owner calls it, and a process without the host lock never
 // does.
 func startBlockPerNodePeerManager(
+	trust *boundary.Trust,
 	ctx context.Context,
 	restConfig *rest.Config,
 	nodeID uint16,
 	nodeName, configName, namespace string,
 	log logr.Logger,
 ) (func(*blockpernode.RequestedExecutor), error) {
+	if trust == nil {
+		return nil, fmt.Errorf("peer manager requires namespace trust")
+	}
 	if restConfig == nil {
 		var err error
 		restConfig, err = ctrl.GetConfig()
@@ -112,7 +117,13 @@ func startBlockPerNodePeerManager(
 	if err != nil {
 		return nil, fmt.Errorf("create peer manager: %w", err)
 	}
+	gate, err := setupRemediationBoundary(mgr, trust)
+	if err != nil {
+		return nil, err
+	}
+	runRemediationPreflight(mgr, trust)
 	reconciler := &controller.SBRRemediationReconciler{
+		Gate:   gate,
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 		// The deprecated recorder API matches the rest of the codebase; the
@@ -220,6 +231,7 @@ func closeBlockPerNodeWatchdogOnShutdown(
 // A probe open or I/O failure is reported but never cancels the peer manager;
 // the probe is retried while the process remains alive.
 func runBlockPerNodeMode(
+	trust *boundary.Trust,
 	ctx context.Context,
 	restConfig *rest.Config,
 	devicePath, watchdogPath, nodeName, configName, namespace string,
@@ -230,6 +242,9 @@ func runBlockPerNodeMode(
 	rebootMethod string,
 	log logr.Logger,
 ) error {
+	if trust == nil {
+		return fmt.Errorf("BlockPerNode runtime requires namespace trust")
+	}
 	if configName == "" {
 		configName = strings.TrimSpace(os.Getenv("SBR_CONFIG_NAME"))
 	}
@@ -240,7 +255,7 @@ func runBlockPerNodeMode(
 			return fmt.Errorf("get Kubernetes config: %w", err)
 		}
 	}
-	activateRequested, err := startBlockPerNodePeerManager(ctx, restConfig, nodeID, nodeName, configName, namespace, log)
+	activateRequested, err := startBlockPerNodePeerManager(trust, ctx, restConfig, nodeID, nodeName, configName, namespace, log)
 	if err != nil {
 		return err
 	}
@@ -455,7 +470,7 @@ func runBlockPerNodeMode(
 		enroll := func() string {
 			return setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
 		}
-		startBlockPerNodeRejoin(ctx, observationClient, nodeName, journal,
+		startBlockPerNodeRejoin(trust, ctx, observationClient, nodeName, journal,
 			bootUnitNodeUID, enroll, probe.Status, log)
 		<-ctx.Done()
 		<-probeDone
@@ -1320,6 +1335,7 @@ func setupBlockPerNodeBootUnit(
 // UID and let it uncordon a cordon that was never placed for that Node. A
 // missing binding postpones the release until enroll re-establishes it.
 func startBlockPerNodeRejoin(
+	trust *boundary.Trust,
 	ctx context.Context,
 	c client.Client,
 	nodeName string,
@@ -1337,6 +1353,7 @@ func startBlockPerNodeRejoin(
 		armingClearer = journal
 	}
 	releaser := &blockpernode.RejoinReleaser{
+		Trust:  trust,
 		Client: c, NodeName: nodeName, NodeUID: enrolledNodeUID,
 		Journal: armingClearer, RecoveryPeriod: *autonomousRebootRecoveryPeriodFlag,
 		BootID: currentHostBootID,
