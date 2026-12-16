@@ -12,7 +12,8 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
-        - --enable-webhooks=true
+        - --enable-remediation-webhook=true
+        - --enable-config-webhook=true
         volumeMounts:
         - name: cert
           mountPath: /tmp/k8s-webhook-server/serving-certs

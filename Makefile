@@ -14,11 +14,11 @@ QUAY_AGENT_IMG ?= $(IMAGE_REGISTRY)/$(AGENT_NAME)
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=5.8.1)
 # - use environment variables to overwrite this value (e.g export VERSION=5.8.1)
-DEFAULT_VERSION := 5.8.0
+DEFAULT_VERSION := 5.8.1
 VERSION ?= $(DEFAULT_VERSION)
 # The version this build replaces in the upgrade graph. Defaults to the last GA release
 # so the generated catalog always has a valid upgrade edge (override for point releases).
-PREVIOUS_VERSION ?= 0.3.1
+PREVIOUS_VERSION ?= 5.8.0
 # Lower bound for the skipRange field, should be set to the oldest supported version.
 SKIP_RANGE_LOWER ?= 0.3.0
 export VERSION
@@ -109,7 +109,7 @@ generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and
 
 .PHONY: fmt
 fmt: goimports ## Run go goimports against code - goimports = go fmt + fixing imports.
-	$(GOIMPORTS) -w ./api ./cmd ./internal ./test ./tools/setup-shared-storage ./tools/validate-sbr-consistency ./tools/watchdog-demo
+	$(GOIMPORTS) -w ./api ./cmd ./config ./internal ./test ./tools/setup-shared-storage ./tools/validate-sbr-consistency ./tools/watchdog-demo
 
 .PHONY: vet
 vet: ## Run go vet against code.
@@ -130,6 +130,10 @@ go-verify: go-tidy go-vendor # Run go mod verify - verify dependencies have expe
 .PHONY: test-imports
 test-imports: sort-imports ## Check for sorted imports
 	$(SORT_IMPORTS) .
+
+.PHONY: test-webhook-manifests
+test-webhook-manifests: kustomize ## Check webhook deployment modes and the generated bundle.
+	KUSTOMIZE="$(KUSTOMIZE)" bash hack/verify-webhook-manifests.sh
 
 .PHONY: fix-imports
 fix-imports: sort-imports ## Sort imports
@@ -744,6 +748,8 @@ CSV ?= ./bundle/manifests/$(OPERATOR_NAME).clusterserviceversion.yaml
 bundle: manifests operator-sdk kustomize yq ## Generate OLM bundle manifests and metadata, then validate
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	$(KUSTOMIZE) build config/manifests | envsubst '$$AGENT_IMG' | $(OPERATOR_SDK) generate bundle -q --manifests --metadata --overwrite --version $(VERSION) $(BUNDLE_METADATA_OPTS)
+	# OLM creates the Service, so the SDK cannot infer the deployment and ports from a Service input.
+	$(YQ) -i '.spec.install.spec.deployments[0].name as $$deployment | .spec.webhookdefinitions[] |= (.deploymentName = $$deployment | .containerPort = 443 | .targetPort = 9443)' $(CSV)
 	$(MAKE) bundle-validate
 
 .PHONY: bundle-validate

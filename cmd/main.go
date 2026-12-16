@@ -77,7 +77,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var enableWebhooks bool
+	var enableRemediationWebhook, enableConfigWebhook bool
 	var tlsOpts []func(*tls.Config)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -100,8 +100,10 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.BoolVar(&enableWebhooks, "enable-webhooks", true,
-		"If set, admission webhooks will validate SBR config and remediation requests")
+	flag.BoolVar(&enableRemediationWebhook, "enable-remediation-webhook", false,
+		"Enable admission validation for SBR remediation requests")
+	flag.BoolVar(&enableConfigWebhook, "enable-config-webhook", false,
+		"Enable admission validation for SBR config requests")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -203,6 +205,7 @@ func main() {
 	webhookTLSOpts := tlsOpts
 	var webhookServer webhook.Server
 
+	enableWebhooks := enableRemediationWebhook || enableConfigWebhook
 	if enableWebhooks {
 		if len(webhookCertPath) > 0 {
 			setupLog.Info(
@@ -332,22 +335,12 @@ func main() {
 
 	// Note: SBRRemediationReconciler is now run as part of the SBR agent, not the main operator
 
-	// Set up admission webhooks (only if enabled)
-	if enableWebhooks {
-		sbrConfigValidator := &medik8sv1alpha1.StorageBasedRemediationConfigValidator{}
-		if err := sbrConfigValidator.SetupWithManager(mgr, trust); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediationConfig")
-			os.Exit(1)
-		}
-		sbrValidator := &medik8sv1alpha1.StorageBasedRemediationValidator{}
-		if err := sbrValidator.SetupWithManager(mgr, trust); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "StorageBasedRemediation")
-			os.Exit(1)
-		}
-		setupLog.Info("Admission webhooks enabled for SBR config and remediation validation")
-	} else {
-		setupLog.Info("Admission webhooks disabled - validation will be skipped")
+	if err := setupWebhooks(mgr, trust, enableRemediationWebhook, enableConfigWebhook); err != nil {
+		setupLog.Error(err, "unable to create admission webhooks")
+		os.Exit(1)
 	}
+	setupLog.Info("Admission webhook registration",
+		"remediation", enableRemediationWebhook, "config", enableConfigWebhook)
 
 	// Set up the TLS security profile watcher controller.
 	// This will trigger a graceful shutdown when the TLS profile changes
