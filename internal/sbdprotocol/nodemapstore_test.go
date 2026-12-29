@@ -23,7 +23,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -638,5 +640,225 @@ func TestNodeManager_AtomicSyncConflictRetries(t *testing.T) {
 	}
 	if _, found := table.GetNodeIDForNode("second-node"); !found {
 		t.Error("second-node not found in persisted table")
+	}
+}
+
+// failingSaveStore is a NodeMapStore whose Save returns saveErr while it is set.
+type failingSaveStore struct {
+	mockConflictStore
+	saveErr error
+}
+
+func (m *failingSaveStore) Save(data []byte) error {
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	return m.mockConflictStore.Save(data)
+}
+
+// A refresh that could not be saved leaves a table that is older than the stored map. The
+// next Sync or Close must not write it, or a node that registered in between is erased.
+func TestNodeManager_FailedRefreshDoesNotOverwriteMap(t *testing.T) {
+	for name, saveErr := range map[string]error{
+		"all retries conflict": &mockConflictError{msg: "mock write-verify conflict"},
+		"write error":          errors.New("mock write error"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &failingSaveStore{}
+			newManager := func(nodeName string) *NodeManager {
+				nm, err := NewNodeManager(NewMockSBDDevice("", SBD_SLOT_SIZE*10), NodeManagerConfig{
+					ClusterName:  "stale-table-test",
+					Logger:       logr.Discard(),
+					NodeMapStore: store,
+				})
+				if err != nil {
+					t.Fatalf("NewNodeManager failed: %v", err)
+				}
+				if _, err := nm.GetNodeIDForNode(nodeName); err != nil {
+					t.Fatalf("register %s: %v", nodeName, err)
+				}
+				return nm
+			}
+			nm := newManager("node-a")
+
+			store.saveErr = saveErr
+			if err := nm.atomicUpdateLastSeen("node-a"); err == nil {
+				t.Fatal("refresh should fail while the store rejects every save")
+			}
+			store.saveErr = nil
+			newManager("joiner")
+
+			// The periodic loop calls Sync right after a refresh, and shutdown calls Close.
+			if err := nm.Sync(); err != nil {
+				t.Fatalf("Sync failed: %v", err)
+			}
+			if err := nm.Close(); err != nil {
+				t.Fatalf("Close failed: %v", err)
+			}
+
+			table, err := UnmarshalNodeMapTable(store.data)
+			if err != nil {
+				t.Fatalf("UnmarshalNodeMapTable failed: %v", err)
+			}
+			if _, found := table.GetNodeIDForNode("joiner"); !found {
+				t.Error("joiner was erased from the stored map")
+			}
+		})
+	}
+}
+
+// saveHookStore runs onSave after each save, and returns its error.
+type saveHookStore struct {
+	mockFailStore
+	mutex  sync.Mutex // for data, tests read it while a refresh runs
+	onSave func(previous []byte) error
+}
+
+func (m *saveHookStore) Load() ([]byte, error) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	return m.mockFailStore.Load()
+}
+
+func (m *saveHookStore) Save(data []byte) error {
+	m.mutex.Lock()
+	previous := m.data
+	err := m.mockFailStore.Save(data)
+	m.mutex.Unlock()
+	if err != nil || m.onSave == nil {
+		return err
+	}
+	return m.onSave(previous)
+}
+
+func newSaveHookManager(t *testing.T, store *saveHookStore, staleNodeTimeout time.Duration) *NodeManager {
+	t.Helper()
+	nm, err := NewNodeManager(NewMockSBDDevice("", SBD_SLOT_SIZE*10), NodeManagerConfig{
+		ClusterName:      "save-hook-test",
+		StaleNodeTimeout: staleNodeTimeout,
+		Logger:           logr.Discard(),
+		NodeMapStore:     store,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeManager failed: %v", err)
+	}
+	for _, name := range []string{"node-a", "node-b"} {
+		if _, err := nm.GetNodeIDForNode(name); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+	return nm
+}
+
+func storedEntries(t *testing.T, store *saveHookStore) map[string]*NodeMapEntry {
+	t.Helper()
+	data, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	table, err := UnmarshalNodeMapTable(data)
+	if err != nil {
+		t.Fatalf("UnmarshalNodeMapTable failed: %v", err)
+	}
+	return table.Entries
+}
+
+// An assignment that could not be saved must not be remembered. The next call would return a slot
+// that other agents do not know, and could give to another node.
+func TestNodeManager_FailedAssignmentIsForgotten(t *testing.T) {
+	store := &saveHookStore{}
+	nm := newSaveHookManager(t, store, 0)
+	store.failSave = true
+	if _, err := nm.GetNodeIDForNode("node-c"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if _, err := nm.LookupNodeIDForNode("node-c"); err == nil {
+		t.Error("found an assignment that was not saved")
+	}
+	store.failSave = false
+
+	nodeID, err := nm.GetNodeIDForNode("node-c")
+	if err != nil {
+		t.Fatalf("second attempt failed: %v", err)
+	}
+	if entry := storedEntries(t, store)["node-c"]; entry == nil || entry.NodeID != nodeID {
+		t.Errorf("stored entry = %+v, want node ID %d", entry, nodeID)
+	}
+}
+
+// Other agents replace the first saves, and build on the last one. The refresh is stored then,
+// so it did not fail.
+func TestNodeManager_LastRetryFindsRefreshStored(t *testing.T) {
+	store := &saveHookStore{}
+	nm := newSaveHookManager(t, store, 0)
+	before := storedEntries(t, store)["node-a"].LastSeen
+	saves := 0
+	store.onSave = func(previous []byte) error {
+		if saves++; saves < MaxAtomicRetries {
+			store.data = previous
+		}
+		return &mockConflictError{msg: "mock write-verify conflict"}
+	}
+	if err := nm.atomicUpdateLastSeen("node-a"); err != nil {
+		t.Errorf("refresh failed: %v", err)
+	}
+	if saves != MaxAtomicRetries {
+		t.Errorf("saved %d times, want %d", saves, MaxAtomicRetries)
+	}
+	if !storedEntries(t, store)["node-a"].LastSeen.After(before) {
+		t.Error("the refresh is not stored")
+	}
+}
+
+// The random delay before the first refresh must not make a live node look stale.
+func TestNodeManager_FirstRefreshBeforeStale(t *testing.T) {
+	const staleNodeTimeout = 40 * time.Second // little more than the sync interval
+	for range 50 {                            // the delay is random
+		synctest.Test(t, func(t *testing.T) {
+			store := &saveHookStore{}
+			nm := newSaveHookManager(t, store, staleNodeTimeout)
+			nm.SetOwnNodeName("node-a")
+			stop := nm.StartPeriodicSync()
+			oldest := time.Duration(0)
+			for range 120 {
+				time.Sleep(time.Second)
+				synctest.Wait()
+				oldest = max(oldest, time.Since(storedEntries(t, store)["node-a"].LastSeen))
+			}
+			close(stop)
+			time.Sleep(time.Minute) // let a running refresh finish before the simulated clock stops
+			if oldest >= staleNodeTimeout {
+				t.Errorf("LastSeen was up to %s old, stale after %s", oldest, staleNodeTimeout)
+			}
+		})
+	}
+}
+
+// A reload that starts while a slot is being assigned must wait for it, and neither may block
+// the other until the file lock times out.
+func TestNodeManager_ReloadDuringAssignment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "device")
+	store := &saveHookStore{}
+	nm, err := NewNodeManager(NewMockSBDDevice(path, SBD_SLOT_SIZE*10), NodeManagerConfig{
+		ClusterName:        "lock-order-test",
+		Logger:             logr.Discard(),
+		NodeMapStore:       store,
+		FileLockingEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeManager failed: %v", err)
+	}
+	reloaded := make(chan error, 1)
+	store.onSave = func([]byte) error {
+		store.onSave = nil
+		go func() { reloaded <- nm.ReloadFromDevice() }()
+		time.Sleep(150 * time.Millisecond) // the reload waits for the file lock now
+		return nil
+	}
+	if _, err := nm.GetNodeIDForNode("node-a"); err != nil {
+		t.Errorf("assignment failed: %v", err)
+	}
+	if err := <-reloaded; err != nil {
+		t.Errorf("reload failed: %v", err)
 	}
 }

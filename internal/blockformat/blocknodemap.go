@@ -17,6 +17,7 @@ limitations under the License.
 package blockformat
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -160,7 +161,22 @@ func (s *BlockNodeMapStore) Save(data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.saveAttempt(data)
+	return s.saveAttempt(data, nil)
+}
+
+// SaveOver is Save for data that was made from the stored payload base. If the
+// newest buffer holds another payload, it writes nothing and returns a
+// *ConflictError. Otherwise data would silently drop the entries of a writer
+// that saved in the meantime, or of the newest buffer if Load could not read it.
+func (s *BlockNodeMapStore) SaveOver(base, data []byte) error {
+	if len(data) > nmMaxPayloadSize {
+		return fmt.Errorf("payload too large: %d bytes, max %d", len(data), nmMaxPayloadSize)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.saveAttempt(data, func(stored []byte) bool { return bytes.Equal(stored, base) })
 }
 
 // ConflictError indicates a write-verify conflict: another writer
@@ -179,7 +195,9 @@ func IsConflictError(err error) bool {
 	return errors.As(err, &ce)
 }
 
-func (s *BlockNodeMapStore) saveAttempt(data []byte) error {
+// saveAttempt runs the write-verify protocol once. If mayReplace is set, it decides
+// whether the newest stored payload, nil if there is none, may be replaced.
+func (s *BlockNodeMapStore) saveAttempt(data []byte, mayReplace func(stored []byte) bool) error {
 	// Step 1: Read both buffers to determine current state
 	stateA := s.readBuffer(s.bufA, "A")
 	stateB := s.readBuffer(s.bufB, "B")
@@ -190,6 +208,7 @@ func (s *BlockNodeMapStore) saveAttempt(data []byte) error {
 	}
 
 	var activeGen uint64
+	var activePayload []byte
 	var targetBuf *OffsetDevice
 	var targetName string
 
@@ -210,13 +229,17 @@ func (s *BlockNodeMapStore) saveAttempt(data []byte) error {
 		targetBuf = s.bufA
 		targetName = "A"
 	} else if stateA.valid && (!stateB.valid || stateA.generation >= stateB.generation) {
-		activeGen = stateA.generation
+		activeGen, activePayload = stateA.generation, stateA.payload
 		targetBuf = s.bufB
 		targetName = "B"
 	} else {
-		activeGen = stateB.generation
+		activeGen, activePayload = stateB.generation, stateB.payload
 		targetBuf = s.bufA
 		targetName = "A"
+	}
+
+	if mayReplace != nil && !mayReplace(activePayload) {
+		return &ConflictError{msg: fmt.Sprintf("the stored node map changed before the write (generation %d)", activeGen)}
 	}
 
 	// Step 2: Write to inactive buffer

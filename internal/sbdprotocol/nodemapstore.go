@@ -46,6 +46,12 @@ type NodeMapStore interface {
 	Save(data []byte) error
 }
 
+// conditionalStore is a NodeMapStore for storage without locks. SaveOver saves data only if the
+// store still holds base, the bytes that data was made from, and otherwise returns a conflict.
+type conditionalStore interface {
+	SaveOver(base, data []byte) error
+}
+
 // FileNodeMapStore implements NodeMapStore using filesystem operations.
 // It uses write-to-temp-then-rename for crash-safe atomic writes.
 type FileNodeMapStore struct {
