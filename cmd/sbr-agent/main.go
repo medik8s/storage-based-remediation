@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -279,13 +280,35 @@ var (
 	})
 )
 
+// currentDevice forwards I/O to the block device that is open now.
+type currentDevice struct {
+	dev atomic.Pointer[blockdevice.Device]
+}
+
+func (c *currentDevice) ReadAt(p []byte, off int64) (int, error) { return c.dev.Load().ReadAt(p, off) }
+func (c *currentDevice) WriteAt(p []byte, off int64) (int, error) {
+	return c.dev.Load().WriteAt(p, off)
+}
+func (c *currentDevice) Sync() error { return c.dev.Load().Sync() }
+
 // peerStatus represents the status of a peer node
 type peerStatus struct {
 	NodeID        uint16    `json:"nodeId"`
 	LastTimestamp uint64    `json:"lastTimestamp"`
 	LastSequence  uint64    `json:"lastSequence"`
 	LastSeen      time.Time `json:"lastSeen"`
+	LastRead      time.Time `json:"lastRead"`   // when we last read the slot
+	Unread        bool      `json:"unread"`     // the last read of the slot failed
+	Grace         bool      `json:"grace"`      // got a new timeout after failed reads, no new heartbeat since
+	Heartbeats    uint64    `json:"heartbeats"` // new heartbeats since we first saw the peer
 	IsHealthy     bool      `json:"isHealthy"`
+}
+
+// reportSighting is an SBRStorageUnhealthy condition as this agent first saw it.
+type reportSighting struct {
+	status     corev1.ConditionStatus
+	transition time.Time
+	heartbeats uint64 // peerStatus.Heartbeats at that time
 }
 
 // peerMonitor manages tracking of peer node states
@@ -345,9 +368,10 @@ func (pm *peerMonitor) updatePeer(nodeID uint16, timestamp, sequence uint64) {
 			"sequence", sequence)
 	}
 
-	// Check if this is a newer heartbeat
+	// Check if this is a newer heartbeat. Only the peer writes to its slot, so any other timestamp is
+	// new, also an earlier one after the clock of the peer was set back.
 	isNewer := false
-	if timestamp > peer.LastTimestamp {
+	if timestamp != peer.LastTimestamp {
 		isNewer = true
 	} else if timestamp == peer.LastTimestamp && sequence > peer.LastSequence {
 		isNewer = true
@@ -356,6 +380,10 @@ func (pm *peerMonitor) updatePeer(nodeID uint16, timestamp, sequence uint64) {
 	if isNewer {
 		// Update peer status
 		wasHealthy := peer.IsHealthy
+		if exists {
+			peer.Heartbeats++
+		}
+		peer.Grace = false
 		peer.LastTimestamp = timestamp
 		peer.LastSequence = sequence
 		peer.LastSeen = now
@@ -391,7 +419,12 @@ func (pm *peerMonitor) checkPeerLiveness() {
 	timeout := heartbeatInterval * time.Duration(MaxConsecutiveFailures)
 
 	for peerNodeID, peer := range pm.peers {
-		timeSinceLastSeen := now.Sub(peer.LastSeen)
+		// A peer is silent only up to our last look at its slot. Reading the other slots can take long.
+		asOf := peer.LastRead
+		if asOf.IsZero() {
+			asOf = now
+		}
+		timeSinceLastSeen := asOf.Sub(peer.LastSeen)
 		wasHealthy := peer.IsHealthy
 
 		// Consider peer unhealthy if we haven't seen a heartbeat within timeout
@@ -419,6 +452,37 @@ func (pm *peerMonitor) checkPeerLiveness() {
 	}
 }
 
+// recordRead keeps the time in which this agent did not see a peer's slot from counting as silence
+// of the peer. Silence is measured up to the last successful read. After failed reads for longer
+// than maxGap, a healthy peer gets a full timeout from the first read that works, but only once until
+// it writes a new heartbeat. Otherwise read errors now and then would hide a dead peer. In all other
+// cases at most maxGap counts, because reads of other slots can make the round slow.
+func (pm *peerMonitor) recordRead(nodeID uint16, failed bool, maxGap time.Duration) {
+	pm.peersMutex.Lock()
+	defer pm.peersMutex.Unlock()
+
+	peer, exists := pm.peers[nodeID]
+	if !exists {
+		return
+	}
+	if failed {
+		peer.Unread = true
+		return
+	}
+	now := time.Now()
+	newHeartbeat := peer.LastSeen.After(peer.LastRead)
+	if unseen := now.Sub(peer.LastRead) - maxGap; unseen > 0 && !newHeartbeat {
+		if peer.Unread && peer.IsHealthy && !peer.Grace {
+			peer.LastSeen = now
+			peer.Grace = true
+		} else {
+			peer.LastSeen = peer.LastSeen.Add(unseen)
+		}
+	}
+	peer.LastRead = now
+	peer.Unread = false
+}
+
 // getPeerStatus returns a copy of the current peer status map
 func (pm *peerMonitor) getPeerStatus() map[uint16]*peerStatus {
 	pm.peersMutex.RLock()
@@ -432,6 +496,10 @@ func (pm *peerMonitor) getPeerStatus() map[uint16]*peerStatus {
 			LastTimestamp: peer.LastTimestamp,
 			LastSequence:  peer.LastSequence,
 			LastSeen:      peer.LastSeen,
+			LastRead:      peer.LastRead,
+			Unread:        peer.Unread,
+			Grace:         peer.Grace,
+			Heartbeats:    peer.Heartbeats,
 			IsHealthy:     peer.IsHealthy,
 		}
 	}
@@ -547,6 +615,10 @@ type SBRAgent struct {
 	// Nil in filesystem mode. Never call Close() on rawDevice directly —
 	// use deviceCloser instead.
 	rawDevice *blockdevice.Device
+
+	// nodeMapDevice is the same device as rawDevice, for the node map store. The store lives
+	// as long as the agent, while the device is reopened after storage failures.
+	nodeMapDevice currentDevice
 
 	// deviceCloser manages the shared close for the underlying block device.
 	// All adapters (heartbeatDevice, fenceDevice) and cleanup code use this
@@ -931,6 +1003,7 @@ func (s *SBRAgent) initializeBlockModeDevices(sb *blockformat.Superblock) error 
 	// Set state only after successful initialization
 	s.blockMode = true
 	s.rawDevice = dev
+	s.nodeMapDevice.dev.Store(dev)
 	s.deviceCloser = closer
 
 	logger.Info("Block mode detected: using superblock-based device layout",
@@ -1067,7 +1140,7 @@ func (s *SBRAgent) initializeNodeManagers(clusterName string, fileLockingEnabled
 	// In block mode, use BlockNodeMapStore for on-device node map persistence
 	// and disable file locking (the write-verify protocol handles coordination).
 	if s.blockMode && s.rawDevice != nil {
-		config.NodeMapStore = blockformat.NewBlockNodeMapStore(s.rawDevice,
+		config.NodeMapStore = blockformat.NewBlockNodeMapStore(&s.nodeMapDevice,
 			logger.WithName("block-node-map-store"))
 		config.FileLockingEnabled = false
 		logger.Info("Block mode: using BlockNodeMapStore for node map persistence")
@@ -1729,6 +1802,7 @@ func (s *SBRAgent) peerMonitorLoop() {
 	if err := s.cleanOwnFenceSlotIfPresent(logger); err != nil {
 		logger.Info("Error cleaning own fence slot", "error", err)
 	}
+	sightings := make(map[uint16]reportSighting)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -1754,10 +1828,12 @@ func (s *SBRAgent) peerMonitorLoop() {
 					continue
 				}
 
-				if err := s.readPeerHeartbeat(peerNodeID); err != nil {
+				err := s.readPeerHeartbeat(peerNodeID)
+				if err != nil {
 					logger.Info("Error reading peer heartbeat", "peerNodeID", peerNodeID, "error", err)
 					// Continue with other peers even if one fails
 				}
+				s.peerMonitor.recordRead(peerNodeID, err != nil, 3*s.peerCheckInterval)
 			}
 
 			// Check liveness of all tracked peers
@@ -1776,6 +1852,11 @@ func (s *SBRAgent) peerMonitorLoop() {
 					continue
 				}
 
+				// We know nothing new about a peer whose slot we could not read
+				if peer.Unread {
+					continue
+				}
+
 				// Resolve node name
 				peerNodeName, ok := s.resolveNodeName(peer.NodeID)
 				if !ok || peerNodeName == "" {
@@ -1783,16 +1864,32 @@ func (s *SBRAgent) peerMonitorLoop() {
 					continue
 				}
 
-				currentStatus, lastTransition, hasCond := s.getSBRStorageUnhealthyCondition(peerNodeName)
+				node, currentStatus, lastTransition, hasCond := s.getSBRStorageUnhealthyCondition(peerNodeName)
+				if node == nil {
+					continue // try again in the next round
+				}
 				now := time.Now()
 
+				seen := sightings[peer.NodeID]
+				if seen.status != currentStatus || !seen.transition.Equal(lastTransition) {
+					seen = reportSighting{currentStatus, lastTransition, peer.Heartbeats}
+					sightings[peer.NodeID] = seen
+				}
+
 				if peer.IsHealthy {
-					// Node regained health: remove condition (set False) if it was True or Unknown
-					if currentStatus == corev1.ConditionTrue || currentStatus == corev1.ConditionUnknown {
-						if err := s.setNodeConditionSBRStorageUnhealthyStatus(peerNodeName, corev1.ConditionFalse, "Recovered", "SBR peer heartbeats resumed"); err != nil {
+					// Node regained health: remove condition (set False) if it was True or Unknown. Only a heartbeat
+					// written after the condition was set proves that. An agent that just started or got its storage
+					// back also sees a dead peer as healthy, until the timeout has passed. The first new heartbeat may
+					// be older than the condition. The second was written after we read the first, so it is newer.
+					// Comparing the times would not do, because the clocks of the nodes differ.
+					reported := currentStatus == corev1.ConditionTrue || currentStatus == corev1.ConditionUnknown
+					if reported && peer.Heartbeats >= seen.heartbeats+2 {
+						if err := s.setNodeConditionSBRStorageUnhealthyStatus(node, corev1.ConditionFalse, "Recovered", "SBR peer heartbeats resumed"); err != nil {
 							logger.Error(err, "Failed to clear SBRStorageUnhealthy condition for recovered peer",
 								"peerNodeID", peer.NodeID, "peerNodeName", peerNodeName)
 						} else {
+							// The next report can have the same transition time, because the clocks differ.
+							delete(sightings, peer.NodeID)
 							logger.V(1).Info("Cleared SBRStorageUnhealthy condition for recovered peer",
 								"peerNodeID", peer.NodeID, "peerNodeName", peerNodeName)
 						}
@@ -1813,7 +1910,7 @@ func (s *SBRAgent) peerMonitorLoop() {
 
 				// Condition has been True too long: set Unknown (same as old "delete stale remediation") so NHC removes remediation and agent can report healthy
 				if currentStatus == corev1.ConditionTrue && now.Sub(lastTransition) > sbrUnhealthyConditionStaleAge {
-					if err := s.setNodeConditionSBRStorageUnhealthyStatus(peerNodeName, corev1.ConditionUnknown, "GivingAgentChance", "Condition stale; set Unknown so NHC removes remediation and agent can report healthy"); err != nil {
+					if err := s.setNodeConditionSBRStorageUnhealthyStatus(node, corev1.ConditionUnknown, "GivingAgentChance", "Condition stale; set Unknown so NHC removes remediation and agent can report healthy"); err != nil {
 						logger.Error(err, "Failed to set SBRStorageUnhealthy to Unknown for stale condition", "peerNodeName", peerNodeName)
 					} else {
 						logger.Info("Set SBRStorageUnhealthy to Unknown (stale); NHC will remove remediation", "peerNodeName", peerNodeName)
@@ -1824,7 +1921,7 @@ func (s *SBRAgent) peerMonitorLoop() {
 				// Condition is Unknown: after grace period set True again if still unhealthy
 				if currentStatus == corev1.ConditionUnknown {
 					if now.Sub(lastTransition) > SBRAgentRemediationGracePeriod {
-						if err := s.setNodeConditionSBRStorageUnhealthyStatus(peerNodeName, corev1.ConditionTrue, v1alpha1.SBRStorageUnhealthyReasonHeartbeatTimeout, "SBR peer heartbeat timeout"); err != nil {
+						if err := s.setNodeConditionSBRStorageUnhealthyStatus(node, corev1.ConditionTrue, v1alpha1.SBRStorageUnhealthyReasonHeartbeatTimeout, "SBR peer heartbeat timeout"); err != nil {
 							logger.Error(err, "Failed to set SBRStorageUnhealthy condition after grace period", "peerNodeID", peer.NodeID, "peerNodeName", peerNodeName)
 						} else {
 							logger.Info("Set SBRStorageUnhealthy condition after grace period (node still unhealthy)", "peerNodeID", peer.NodeID, "peerNodeName", peerNodeName)
@@ -1835,7 +1932,7 @@ func (s *SBRAgent) peerMonitorLoop() {
 
 				// Condition False or absent: set True so NHC can create remediation
 				if currentStatus == corev1.ConditionFalse || !hasCond {
-					if err := s.setNodeConditionSBRStorageUnhealthy(peerNodeName, true, v1alpha1.SBRStorageUnhealthyReasonHeartbeatTimeout, "SBR peer heartbeat timeout"); err != nil {
+					if err := s.setNodeConditionSBRStorageUnhealthy(node, true, v1alpha1.SBRStorageUnhealthyReasonHeartbeatTimeout, "SBR peer heartbeat timeout"); err != nil {
 						logger.Error(err, "Failed to set SBRStorageUnhealthy condition for unhealthy peer", "peerNodeID", peer.NodeID, "peerNodeName", peerNodeName)
 					} else {
 						logger.Info("Set SBRStorageUnhealthy condition for unhealthy peer", "peerNodeID", peer.NodeID, "peerNodeName", peerNodeName)
@@ -1905,21 +2002,18 @@ func (s *SBRAgent) resolveNodeName(nodeID uint16) (string, bool) {
 
 // setNodeConditionSBRStorageUnhealthy sets or clears the SBRStorageUnhealthy condition on the node's status.
 // When unhealthy is true, NHC can watch this condition and create a StorageBasedRemediation.
-func (s *SBRAgent) setNodeConditionSBRStorageUnhealthy(nodeName string, unhealthy bool, reason, message string) error {
+func (s *SBRAgent) setNodeConditionSBRStorageUnhealthy(node *corev1.Node, unhealthy bool, reason, message string) error {
 	status := corev1.ConditionFalse
 	if unhealthy {
 		status = corev1.ConditionTrue
 	}
-	return s.setNodeConditionSBRStorageUnhealthyStatus(nodeName, status, reason, message)
+	return s.setNodeConditionSBRStorageUnhealthyStatus(node, status, reason, message)
 }
 
 // setNodeConditionSBRStorageUnhealthyStatus sets the SBRStorageUnhealthy condition to the given status (True, False, or Unknown).
 // Unknown is used to signal NHC to remove its remediation so the node agent can run and report healthy; after a grace period we set True again if still unhealthy.
-func (s *SBRAgent) setNodeConditionSBRStorageUnhealthyStatus(nodeName string, status corev1.ConditionStatus, reason, message string) error {
-	node := &corev1.Node{}
-	if err := s.k8sClient.Get(s.ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
-		return fmt.Errorf("get node %s: %w", nodeName, err)
-	}
+// The node must be the object that the decision is based on. If it changed since, the update fails with a conflict.
+func (s *SBRAgent) setNodeConditionSBRStorageUnhealthyStatus(node *corev1.Node, status corev1.ConditionStatus, reason, message string) error {
 	now := metav1.NewTime(time.Now().UTC())
 	cond := s.findOrAppendSBRStorageUnhealthyCondition(node)
 	if cond.Status == status {
@@ -1931,25 +2025,29 @@ func (s *SBRAgent) setNodeConditionSBRStorageUnhealthyStatus(nodeName string, st
 	cond.LastTransitionTime = now
 	cond.LastHeartbeatTime = now
 	if err := s.k8sClient.Status().Update(s.ctx, node); err != nil {
-		return fmt.Errorf("update node %s status (SBRStorageUnhealthy): %w", nodeName, err)
+		return fmt.Errorf("update node %s status (SBRStorageUnhealthy): %w", node.Name, err)
 	}
 	return nil
 }
 
-// getSBRStorageUnhealthyCondition returns the current SBRStorageUnhealthy condition status and last transition time for the node.
-// If the condition is not present, returns (ConditionFalse, zero time, false).
-func (s *SBRAgent) getSBRStorageUnhealthyCondition(nodeName string) (corev1.ConditionStatus, time.Time, bool) {
+// getSBRStorageUnhealthyCondition returns the node with its current SBRStorageUnhealthy condition status and last transition time.
+// If the condition is not present, returns (node, ConditionFalse, zero time, false).
+// If the node cannot be read, it is nil.
+func (s *SBRAgent) getSBRStorageUnhealthyCondition(nodeName string) (
+	*corev1.Node, corev1.ConditionStatus, time.Time, bool,
+) {
 	node := &corev1.Node{}
 	if err := s.k8sClient.Get(s.ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
-		return corev1.ConditionFalse, time.Time{}, false
+		logger.Error(err, "Failed to get node for SBRStorageUnhealthy condition", "nodeName", nodeName)
+		return nil, corev1.ConditionFalse, time.Time{}, false
 	}
 	for i := range node.Status.Conditions {
 		c := &node.Status.Conditions[i]
 		if c.Type == v1alpha1.NodeConditionSBRStorageUnhealthy {
-			return c.Status, c.LastTransitionTime.Time, true
+			return node, c.Status, c.LastTransitionTime.Time, true
 		}
 	}
-	return corev1.ConditionFalse, time.Time{}, false
+	return node, corev1.ConditionFalse, time.Time{}, false
 }
 
 // findOrAppendSBRStorageUnhealthyCondition returns the existing condition or appends a new one and returns it.
