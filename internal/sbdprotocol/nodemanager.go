@@ -216,35 +216,26 @@ func (nm *NodeManager) atomicAssignSlot(nodeName string) (uint16, error) {
 
 	for attempt := 0; attempt < MaxAtomicRetries; attempt++ {
 		// Step 1: Load current state from device with recovery
-		nm.mutex.Lock()
-		if err := nm.loadFromDeviceWithRecovery(); err != nil {
-			nm.mutex.Unlock()
+		table, err := nm.loadForUpdate()
+		if err != nil {
 			return 0, fmt.Errorf("failed to load node mapping: %w", err)
 		}
-		nm.mutex.Unlock()
 
 		// Step 2: Check if node already exists (another node might have assigned it)
-		nm.mutex.RLock()
-		if slot, found := nm.table.GetNodeIDForNode(nodeName); found {
-			nm.mutex.RUnlock()
+		if slot, found := table.GetNodeIDForNode(nodeName); found {
 			nm.logger.Info("Node found in mapping during atomic assignment", "nodeName", nodeName, "slotID", slot)
 			return slot, nil
 		}
-		originalVersion := nm.table.Version
-		nm.mutex.RUnlock()
+		originalVersion := table.Version
 
 		// Step 3: Assign slot locally
-		nm.mutex.Lock()
-		slot, err := nm.table.AssignSlot(nodeName, nm.hasher)
+		slot, err := table.AssignSlot(nodeName, nm.hasher)
 		if err != nil {
-			nm.mutex.Unlock()
 			return 0, fmt.Errorf("failed to assign slot for node %s: %w", nodeName, err)
 		}
-		nm.dirty = true
-		nm.mutex.Unlock()
 
 		// Step 4: Attempt atomic write with version check
-		if err := nm.atomicSyncToDeviceWithLock(originalVersion, lockFile); err != nil {
+		if err := nm.atomicSyncToDeviceWithLock(table, originalVersion, lockFile); err != nil {
 			if errors.Is(err, ErrVersionMismatch) {
 				nm.logger.V(1).Info("Version mismatch during atomic assignment, retrying",
 					"nodeName", nodeName,
@@ -269,7 +260,7 @@ func (nm *NodeManager) atomicAssignSlot(nodeName string) (uint16, error) {
 
 		// Success!
 		nm.logger.Info("Assigned new slot to node atomically",
-			"nodeName", nodeName, "nodeID", slot, "entries", len(nm.table.Entries))
+			"nodeName", nodeName, "nodeID", slot, "entries", len(table.Entries))
 		return slot, nil
 	}
 
@@ -279,27 +270,32 @@ func (nm *NodeManager) atomicAssignSlot(nodeName string) (uint16, error) {
 
 // atomicUpdateLastSeen updates the last seen timestamp using atomic operations
 func (nm *NodeManager) atomicUpdateLastSeen(nodeName string) error {
-	for attempt := 0; attempt < MaxAtomicRetries; attempt++ {
+	var written time.Time // LastSeen of our latest save attempt
+	for attempt := 0; ; attempt++ {
 		// Step 1: Load current state
-		nm.mutex.Lock()
-		if err := nm.loadFromDeviceWithRecovery(); err != nil {
-			nm.mutex.Unlock()
+		table, err := nm.loadForUpdate()
+		if err != nil {
 			return fmt.Errorf("failed to load current state: %w", err)
 		}
-		originalVersion := nm.table.Version
-		nm.mutex.Unlock()
+		// A conflict only says that another agent saved after us. If it built on our save, the
+		// stored map already holds our timestamp. Saving again would then supersede that agent's
+		// save, and the two could keep doing this to each other until both run out of retries.
+		if entry, found := table.Entries[nodeName]; found && attempt > 0 && !entry.LastSeen.Before(written) {
+			return nil
+		}
+		if attempt == MaxAtomicRetries {
+			return fmt.Errorf("%w: failed to update last seen for node %s", ErrMaxRetriesExceeded, nodeName)
+		}
+		originalVersion := table.Version
 
 		// Step 2: Update timestamp locally
-		nm.mutex.Lock()
-		if err := nm.table.UpdateLastSeen(nodeName); err != nil {
-			nm.mutex.Unlock()
+		if err := table.UpdateLastSeen(nodeName); err != nil {
 			return err
 		}
-		nm.dirty = true
-		nm.mutex.Unlock()
+		written = table.Entries[nodeName].LastSeen
 
 		// Step 3: Attempt atomic write
-		if err := nm.atomicSyncToDevice(originalVersion); err != nil {
+		if err := nm.atomicSyncToDevice(table, originalVersion); err != nil {
 			if errors.Is(err, ErrVersionMismatch) {
 				time.Sleep(AtomicRetryDelay)
 				continue
@@ -309,8 +305,6 @@ func (nm *NodeManager) atomicUpdateLastSeen(nodeName string) error {
 
 		return nil
 	}
-
-	return fmt.Errorf("%w: failed to update last seen for node %s", ErrMaxRetriesExceeded, nodeName)
 }
 
 // GetNodeForNodeID returns the node name for a given slot ID
@@ -319,21 +313,6 @@ func (nm *NodeManager) GetNodeForNodeID(slotID uint16) (string, bool) {
 	defer nm.mutex.RUnlock()
 
 	return nm.table.GetNodeForNodeID(slotID)
-}
-
-// RemoveNode removes a node from the mapping table
-func (nm *NodeManager) RemoveNode(nodeName string) error {
-	nm.mutex.Lock()
-	defer nm.mutex.Unlock()
-
-	if err := nm.table.RemoveNode(nodeName); err != nil {
-		return err
-	}
-
-	nm.dirty = true
-	nm.logger.Info("Removed node from mapping", "nodeName", nodeName)
-
-	return nil
 }
 
 // GetActiveNodes returns a list of nodes that have been seen recently
@@ -368,11 +347,12 @@ func (nm *NodeManager) Sync() error {
 
 // ReloadFromDevice forces a reload of the node mapping table from the device
 func (nm *NodeManager) ReloadFromDevice() error {
-	nm.mutex.Lock()
-	defer nm.mutex.Unlock()
-
-	// Use coordinated read with file locking to prevent reading during writes
+	// Use coordinated read with file locking to prevent reading during writes.
+	// The mutex comes after the file lock, as in atomicAssignSlot. The other way round, both could wait
+	// for each other until the file lock times out.
 	return nm.ReadWithLock("reload node mapping", func() error {
+		nm.mutex.Lock()
+		defer nm.mutex.Unlock()
 		return nm.loadFromDeviceWithRecovery()
 	})
 }
@@ -381,27 +361,21 @@ func (nm *NodeManager) ReloadFromDevice() error {
 func (nm *NodeManager) CleanupStaleNodes() ([]string, error) {
 	for attempt := 0; attempt < MaxAtomicRetries; attempt++ {
 		// Step 1: Load current state from device with recovery
-		nm.mutex.Lock()
-		if err := nm.loadFromDeviceWithRecovery(); err != nil {
-			nm.mutex.Unlock()
+		table, err := nm.loadForUpdate()
+		if err != nil {
 			return nil, fmt.Errorf("failed to load current state for cleanup: %w", err)
 		}
-		originalVersion := nm.table.Version
-		nm.mutex.Unlock()
+		originalVersion := table.Version
 
 		// Step 2: Clean up stale nodes locally
-		nm.mutex.Lock()
-		removedNodes := nm.table.CleanupStaleNodes(nm.staleNodeTimeout)
+		removedNodes := table.CleanupStaleNodes(nm.staleNodeTimeout)
 		if len(removedNodes) == 0 {
 			// No nodes to clean up
-			nm.mutex.Unlock()
 			return removedNodes, nil
 		}
-		nm.dirty = true
-		nm.mutex.Unlock()
 
 		// Step 3: Attempt atomic write
-		if err := nm.atomicSyncToDevice(originalVersion); err != nil {
+		if err := nm.atomicSyncToDevice(table, originalVersion); err != nil {
 			if errors.Is(err, ErrVersionMismatch) {
 				nm.logger.V(1).Info("Version mismatch during cleanup, retrying",
 					"attempt", attempt+1,
@@ -426,6 +400,17 @@ func (nm *NodeManager) StartPeriodicSync() chan struct{} {
 	stopChan := make(chan struct{})
 
 	go func() {
+		// Agents that a rollout starts together would otherwise write the shared map at the
+		// same moment in every interval, and use up their retries against each other. The first
+		// refresh comes right after the delay, so it is never later than without the delay.
+		firstTick := min(nm.syncInterval, nm.staleNodeTimeout/2)
+		select {
+		case <-stopChan:
+			return
+		case <-time.After(time.Duration(rand.Int63n(int64(firstTick)))):
+		}
+		nm.refreshOwnLastSeen()
+
 		ticker := time.NewTicker(nm.syncInterval)
 		defer ticker.Stop()
 
@@ -805,22 +790,38 @@ func (nm *NodeManager) GetLastSync() time.Time {
 	return nm.lastSync
 }
 
-// atomicSyncToDevice writes the node mapping table to the SBD device with version checking
-// This implements Compare-and-Swap semantics to prevent race conditions
-func (nm *NodeManager) atomicSyncToDevice(expectedVersion uint64) error {
-	return nm.atomicSyncToDeviceWithLock(expectedVersion, nil)
+// loadForUpdate loads the stored table and returns a private copy of it to change. The table that others
+// see keeps the stored state until atomicSyncToDevice has saved the copy. A change that could not be
+// saved is therefore neither seen nor written later, over nodes that were added in the meantime.
+func (nm *NodeManager) loadForUpdate() (*NodeMapTable, error) {
+	nm.mutex.Lock()
+	defer nm.mutex.Unlock()
+
+	if err := nm.loadFromDeviceWithRecovery(); err != nil {
+		return nil, err
+	}
+	nm.dirty = false // an empty table that the recovery made is saved with the change
+	data, err := nm.table.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return UnmarshalNodeMapTable(data)
 }
 
-// atomicSyncToDeviceWithLock writes the node mapping table to the SBD device with version checking
+// atomicSyncToDevice writes a table from loadForUpdate to the SBD device with version checking
+// This implements Compare-and-Swap semantics to prevent race conditions
+func (nm *NodeManager) atomicSyncToDevice(table *NodeMapTable, expectedVersion uint64) error {
+	return nm.atomicSyncToDeviceWithLock(table, expectedVersion, nil)
+}
+
+// atomicSyncToDeviceWithLock writes a table from loadForUpdate to the SBD device with version checking
 // using an optional existing lockFile. If lockFile is nil, a new lock will be acquired.
 // This implements Compare-and-Swap semantics to prevent race conditions
-func (nm *NodeManager) atomicSyncToDeviceWithLock(expectedVersion uint64, lockFile *os.File) error {
-	if !nm.dirty {
-		return nil // Nothing to sync
-	}
-
+func (nm *NodeManager) atomicSyncToDeviceWithLock(
+	table *NodeMapTable, expectedVersion uint64, lockFile *os.File,
+) error {
 	// Marshal the table
-	data, err := nm.table.Marshal()
+	data, err := table.Marshal()
 	if err != nil {
 		return fmt.Errorf("failed to marshal node mapping table: %w", err)
 	}
@@ -868,6 +869,7 @@ func (nm *NodeManager) atomicSyncToDeviceWithLock(expectedVersion uint64, lockFi
 			// Re-read and try again
 			retryData, retryErr := nm.store.Load()
 			if retryErr == nil && len(retryData) > 0 {
+				currentFileData = retryData
 				currentTable, err = UnmarshalNodeMapTable(retryData)
 				if err != nil {
 					nm.logger.Info("Corruption persists after retry, proceeding with write to clear it", "error", err)
@@ -888,7 +890,12 @@ func (nm *NodeManager) atomicSyncToDeviceWithLock(expectedVersion uint64, lockFi
 		}
 	}
 
-	if err := nm.store.Save(data); err != nil {
+	if store, ok := nm.store.(conditionalStore); ok {
+		err = store.SaveOver(currentFileData, data) // another agent may have saved since the check above
+	} else {
+		err = nm.store.Save(data)
+	}
+	if err != nil {
 		if isSaveConflict(err) {
 			nm.logger.V(1).Info("Write-verify conflict during atomic save, treating as version mismatch", "error", err)
 			return ErrVersionMismatch
@@ -896,13 +903,17 @@ func (nm *NodeManager) atomicSyncToDeviceWithLock(expectedVersion uint64, lockFi
 		return fmt.Errorf("failed to save node mapping: %w", err)
 	}
 
+	nm.mutex.Lock()
+	if table.Version >= nm.table.Version { // a reload may have read a newer one already
+		nm.table = table
+	}
 	nm.lastSync = time.Now()
-	nm.dirty = false
+	nm.mutex.Unlock()
 
 	nm.logger.V(1).Info("Synced node mapping to device atomically",
 		"dataSize", len(data),
-		"nodeCount", len(nm.table.Entries),
-		"version", nm.table.Version)
+		"nodeCount", len(table.Entries),
+		"version", table.Version)
 
 	return nil
 }

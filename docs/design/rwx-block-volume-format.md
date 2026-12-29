@@ -308,7 +308,9 @@ map being non-authoritative (see Safety Analysis).
 ### Algorithm
 
 1. **Prepare:** Node reads both buffers, verifies CRCs, selects the one
-   with the highest Generation.
+   with the highest Generation. If that buffer does not hold the map that the
+   node's change is based on, the node writes nothing. It reloads the map and
+   applies its change again.
 2. **Write:** Node increments the generation (`Gen = Gen + 1`), generates a
    random WriterUUID, constructs the 64 KB block, and writes it to the
    *inactive* buffer via `WriteAt()`.
@@ -326,6 +328,9 @@ map being non-authoritative (see Safety Analysis).
    - If CRC is valid AND Generation matches AND WriterUUID matches: success.
    - If mismatch: another node wrote concurrently. Back off with randomized
      jitter (50–200 ms) and retry from step 1.
+   - A node that refreshes its own LastSeen first reloads the map. If the
+     concurrent writer built on its write, the map already holds the new
+     timestamp and the node does not write again.
 
 ### Crash Consistency (Torn Write Protection)
 
