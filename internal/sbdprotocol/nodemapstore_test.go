@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -444,6 +445,142 @@ func TestNodeManager_CorruptStoreDataRecovery(t *testing.T) {
 	if table.ClusterName != "corrupt-mock-test" {
 		t.Errorf("wrong cluster name after recovery: expected corrupt-mock-test, got %s", table.ClusterName)
 	}
+}
+
+// flakyLoadStore is a NodeMapStore whose next failLoads loads fail.
+type flakyLoadStore struct {
+	mockFailStore
+	failLoads int
+}
+
+func (m *flakyLoadStore) Load() ([]byte, error) {
+	if m.failLoads > 0 {
+		m.failLoads--
+		return nil, errors.New("mock read error")
+	}
+	return m.mockFailStore.Load()
+}
+
+// A read error says nothing about the stored map. However many reads fail before the storage
+// works again, the map must never be replaced with an empty one, and the names that were read
+// before must stay available.
+func TestNodeManager_ReadErrorKeepsNodeMap(t *testing.T) {
+	config := NodeManagerConfig{ClusterName: "read-error-test", Logger: logr.Discard()}
+	hasNode := func(t *testing.T, store *flakyLoadStore) bool {
+		t.Helper()
+		table, err := UnmarshalNodeMapTable(store.data)
+		if err != nil {
+			t.Fatalf("stored map is invalid: %v", err)
+		}
+		_, found := table.GetNodeIDForNode("node-a")
+		return found
+	}
+
+	for failLoads := 1; failLoads <= 8; failLoads++ {
+		t.Run(fmt.Sprintf("%d failed reads", failLoads), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &flakyLoadStore{}
+				config.NodeMapStore = store
+				device := NewMockSBDDevice("", SBD_SLOT_SIZE*10)
+				nm, err := NewNodeManager(device, config)
+				if err != nil {
+					t.Fatalf("NewNodeManager failed: %v", err)
+				}
+				if _, err := nm.GetNodeIDForNode("node-a"); err != nil {
+					t.Fatalf("GetNodeIDForNode failed: %v", err)
+				}
+
+				store.failLoads = failLoads
+				_ = nm.ReloadFromDevice() // an error is fine, a lost map is not
+				if !hasNode(t, store) {
+					t.Error("reload replaced the stored map")
+				}
+				if _, err := nm.LookupNodeIDForNode("node-a"); err != nil {
+					t.Errorf("reload dropped the names in memory: %v", err)
+				}
+
+				// An agent that starts while reads fail
+				store.failLoads = failLoads
+				if nm, err := NewNodeManager(device, config); err == nil {
+					_ = nm.Close()
+				}
+				if !hasNode(t, store) {
+					t.Error("agent start replaced the stored map")
+				}
+			})
+		})
+	}
+}
+
+// After a save conflict and failed reads, the map in memory is older than the stored one. It must
+// not be saved later, because that would erase a node that another agent added.
+func TestNodeManager_FailedReloadDoesNotOverwriteMap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := NodeManagerConfig{ClusterName: "failed-reload-test", Logger: logr.Discard()}
+		store := &conflictThenUnreadableStore{}
+		config.NodeMapStore = store
+		device := NewMockSBDDevice("", SBD_SLOT_SIZE*10)
+		nm, err := NewNodeManager(device, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nm.GetNodeIDForNode("node-a"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Another agent adds a node at the same time, and wins
+		store.onConflict = func() {
+			other := config
+			other.NodeMapStore = &mockConflictStore{data: store.data}
+			winner, err := NewNodeManager(device, other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := winner.GetNodeIDForNode("node-new"); err != nil {
+				t.Fatal(err)
+			}
+			store.data = other.NodeMapStore.(*mockConflictStore).data
+		}
+		nm.dirty = true
+		if err := nm.Sync(); err == nil {
+			t.Fatal("expected an error")
+		}
+
+		store.unreadable = false
+		if err := nm.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		table, err := UnmarshalNodeMapTable(store.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, found := table.GetNodeIDForNode("node-new"); !found {
+			t.Error("the node that another agent added was erased")
+		}
+	})
+}
+
+// conflictThenUnreadableStore loses one save against another agent and cannot be read afterwards.
+type conflictThenUnreadableStore struct {
+	mockFailStore
+	onConflict func()
+	unreadable bool
+}
+
+func (m *conflictThenUnreadableStore) Load() ([]byte, error) {
+	if m.unreadable {
+		return nil, errors.New("mock read error")
+	}
+	return m.mockFailStore.Load()
+}
+
+func (m *conflictThenUnreadableStore) Save(data []byte) error {
+	if m.onConflict == nil {
+		return m.mockFailStore.Save(data)
+	}
+	m.onConflict()
+	m.onConflict, m.unreadable = nil, true
+	return &mockConflictError{msg: "mock write-verify conflict"}
 }
 
 // mockConflictError satisfies the isSaveConflict duck-type interface.

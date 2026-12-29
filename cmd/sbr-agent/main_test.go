@@ -1186,9 +1186,10 @@ var _ = Describe("Fence flow with real SBR agent", func() {
 
 				// Scenario: peer heartbeats return; condition should clear to False.
 				By("Simulating worker-2 recovering (write heartbeats again)")
-				ts2 := uint64(time.Now().UnixNano())
 				for round := 0; round < 3; round++ {
-					Expect(mockHeartbeatDevice.WritePeerHeartbeat(worker2ID, ts2+uint64(round), uint64(round+100))).To(Succeed())
+					ts2 := uint64(time.Now().UnixNano())
+					Expect(mockHeartbeatDevice.WritePeerHeartbeat(worker2ID, ts2, uint64(round+100))).To(Succeed())
+					time.Sleep(heartbeat) // as a running agent does
 				}
 
 				By("Waiting for SBRStorageUnhealthy condition to become False (recovered)")

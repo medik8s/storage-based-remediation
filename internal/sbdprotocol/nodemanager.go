@@ -39,6 +39,10 @@ import (
 var (
 	ErrVersionMismatch    = errors.New("version mismatch during atomic update")
 	ErrMaxRetriesExceeded = errors.New("maximum retry attempts exceeded")
+
+	// errNodeMapUnreadable means that the stored node map could not be read. That says nothing
+	// about its content, so recovery must not replace it.
+	errNodeMapUnreadable = errors.New("node mapping could not be read")
 )
 
 // Constants for atomic operations
@@ -158,7 +162,9 @@ func NewNodeManager(device SBDDevice, config NodeManagerConfig) (*NodeManager, e
 	}
 
 	// Try to load existing mapping table from file
-	if err := manager.loadFromDeviceWithRecovery(); err != nil {
+	if err := manager.loadFromDeviceWithRecovery(); errors.Is(err, errNodeMapUnreadable) {
+		return nil, err
+	} else if err != nil {
 		manager.logger.Info("Failed to load existing node mapping even after recovery, creating new table", "error", err)
 		manager.table = NewNodeMapTable(config.ClusterName)
 		manager.dirty = true
@@ -478,7 +484,7 @@ func (nm *NodeManager) loadFromDevice() error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("node mapping does not exist (store %T)", nm.store)
 		}
-		return fmt.Errorf("failed to read node mapping via %T: %w", nm.store, err)
+		return fmt.Errorf("%w via %T: %w", errNodeMapUnreadable, nm.store, err)
 	}
 
 	// Unmarshal the data
@@ -513,6 +519,10 @@ func (nm *NodeManager) loadFromDeviceWithRecovery() error {
 
 		// Attempt recovery strategies
 		if recoveryErr := nm.attemptTableRecovery(err); recoveryErr != nil {
+			if errors.Is(recoveryErr, errNodeMapUnreadable) {
+				return recoveryErr // keep both the stored map and the last one we read
+			}
+
 			nm.logger.Error(recoveryErr, "All recovery attempts failed, creating new table")
 
 			// Last resort: create a new clean table
@@ -548,6 +558,8 @@ func (nm *NodeManager) attemptTableRecovery(originalErr error) error {
 	if err := nm.diagnoseAndFixCorruption(); err == nil {
 		nm.logger.Info("Recovery successful: corruption was detected and fixed")
 		return nil
+	} else if errors.Is(err, errNodeMapUnreadable) {
+		return err
 	}
 
 	// Strategy 3: Clear the corrupted slot and start fresh
@@ -589,7 +601,7 @@ func (nm *NodeManager) diagnoseAndFixCorruption() error {
 			nm.dirty = true
 			return nil
 		}
-		return fmt.Errorf("failed to read node mapping via %T for diagnosis: %w", nm.store, err)
+		return fmt.Errorf("%w via %T for diagnosis: %w", errNodeMapUnreadable, nm.store, err)
 	}
 
 	// Check if it's completely empty
@@ -689,6 +701,9 @@ func (nm *NodeManager) syncToDevice() error {
 	if err := nm.store.Save(data); err != nil {
 		if isSaveConflict(err) {
 			nm.logger.Info("Write-verify conflict in syncToDevice, reloading device state", "error", err)
+			// The local changes are dropped, also if the reload fails. Saving them later would
+			// overwrite the map of the agent that won.
+			nm.dirty = false
 			if loadErr := nm.loadFromDeviceWithRecovery(); loadErr != nil {
 				return fmt.Errorf("failed to reload after write conflict: %w", loadErr)
 			}
@@ -867,6 +882,9 @@ func (nm *NodeManager) atomicSyncToDeviceWithLock(expectedVersion uint64, lockFi
 
 			// Re-read and try again
 			retryData, retryErr := nm.store.Load()
+			if retryErr != nil && !errors.Is(retryErr, fs.ErrNotExist) {
+				return fmt.Errorf("failed to read current node mapping for version check: %w", retryErr)
+			}
 			if retryErr == nil && len(retryData) > 0 {
 				currentTable, err = UnmarshalNodeMapTable(retryData)
 				if err != nil {

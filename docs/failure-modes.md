@@ -101,6 +101,7 @@ This document describes failure scenarios, how they are detected, what the syste
 
 - **Failure:** `nodeManager` has no mapping for the peer's slot.
 - **Outcome:** Condition update skipped for that peer from this agent.
+- **Read errors:** If the node map cannot be read, the agent keeps the last map it read. It never replaces the stored map because of a read error.
 
 ### 2.5 Stale `SBRStorageUnhealthy=True` condition
 
@@ -116,6 +117,13 @@ This document describes failure scenarios, how they are detected, what the syste
 
 - **Failure:** Empty slot, invalid type, unmarshal error on peer header.
 - **Outcome:** Return `nil` without updating peer state or incrementing counters — effectively ignored until next tick.
+
+### 2.8 This agent cannot read a peer's slot
+
+- **Failure:** The read of the slot fails, for example because this node lost its storage.
+- **Response:** The silence of a peer is measured up to the last successful read (`peerMonitor.recordRead`). The peer's condition is not changed in a round in which its slot could not be read. If only other slots fail and slow the round down, the silence of this peer still counts, up to three check intervals per read. A peer that was already unhealthy stays unhealthy.
+- **Outcome:** After failed reads for longer than three check intervals, a healthy peer has a full liveness timeout from the first read that works. It gets this only once until it writes a new heartbeat, so repeated read errors do not hide a dead peer. Shorter gaps count as silence. The device is reopened and the node map is read from it again, so no restart is needed.
+- **Existing condition:** An agent clears the condition only after it has read two new heartbeats since it saw the condition. The first one may be older than the condition, the second one is not. If the Node changed since the agent read it, the update fails and is tried again in the next round.
 
 ---
 
